@@ -833,10 +833,57 @@ pub fn parse_commands_tolerant(text: &str) -> TolerantParseOutcome {
 /// between the final verification and the rename (a window of
 /// a few syscalls, after the whole tmp write) can still be
 /// clobbered — the application-binary and hard-link re-checks
-/// in that same window still apply.
+/// in that same window still apply. The parent directory
+/// itself is pinned by identity (unix) and, on Linux/macOS,
+/// held open so the tmp creation, rename and cleanup are
+/// fd-relative inside it: a parent renamed away and replaced
+/// at its spelling is refused before the rename (tmp removed
+/// where it lives, replacement untouched), and a swap in the
+/// final window is caught by a post-rename identity check
+/// and reported instead of success. Where the parent cannot
+/// be opened or the platform has no fd-relative form, the
+/// identity checks still apply on unix and the spelling
+/// behaviour is otherwise unchanged.
 #[derive(Debug, Clone)]
 pub struct CompileOutputExpectation {
     state: CompileOutputState,
+    /// Identity (device, inode) of the landing path's parent
+    /// directory when the snapshot was taken, unix only. The
+    /// landing spelling alone cannot see the parent directory
+    /// itself being renamed away and replaced by a fresh
+    /// directory at the same spelling: the spelling compares
+    /// equal against itself, a confirmed file in the renamed
+    /// directory read as "deleted since confirmation", and
+    /// the exe silently landed in the replacement. Pinning
+    /// the parent identity makes that a clean refusal like a
+    /// retargeted link. `None` when no snapshot path was
+    /// given ([`CompileOutputExpectation::any`]), the parent
+    /// did not exist / could not be stat'ed at capture, or
+    /// the platform is not unix (behaviour there is
+    /// unchanged); the compile-start landing check in
+    /// `CompileLanding` still pins the parent from compile
+    /// start on unix.
+    parent_identity: Option<(u64, u64)>,
+}
+
+/// Identity of `effective`'s parent directory, unix only
+/// (see [`CompileOutputExpectation::parent_identity`]).
+fn compile_parent_identity(effective: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let parent = match effective.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let md = std::fs::metadata(parent).ok()?;
+        md.is_dir().then_some((md.dev(), md.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = effective;
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -912,24 +959,31 @@ impl CompileOutputExpectation {
     /// a swap while the user reads it is also caught — and pass
     /// the snapshot to [`compile_commands_with_expectation`].
     pub fn capture(output: &Path) -> Self {
+        let mut parent_identity = None;
         let state = match resolve_compile_landing(output) {
-            Ok(effective) => match std::fs::metadata(&effective) {
-                Ok(md) => CompileOutputState::Existing {
-                    identity: file_identity(&effective, &md),
-                    len: md.len(),
-                    modified: md.modified().ok(),
-                    effective,
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    CompileOutputState::Missing { effective }
+            Ok(effective) => {
+                parent_identity = compile_parent_identity(&effective);
+                match std::fs::metadata(&effective) {
+                    Ok(md) => CompileOutputState::Existing {
+                        identity: file_identity(&effective, &md),
+                        len: md.len(),
+                        modified: md.modified().ok(),
+                        effective,
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        CompileOutputState::Missing { effective }
+                    }
+                    Err(_) => CompileOutputState::Unknown {
+                        effective: Some(effective),
+                    },
                 }
-                Err(_) => CompileOutputState::Unknown {
-                    effective: Some(effective),
-                },
-            },
+            }
             Err(_) => CompileOutputState::Unknown { effective: None },
         };
-        Self { state }
+        Self {
+            state,
+            parent_identity,
+        }
     }
 
     /// No identity check: replace whatever occupies the output.
@@ -941,6 +995,7 @@ impl CompileOutputExpectation {
     pub fn any() -> Self {
         Self {
             state: CompileOutputState::Any { effective: None },
+            parent_identity: None,
         }
     }
 
@@ -951,10 +1006,11 @@ impl CompileOutputExpectation {
     /// instead of the rename landing on the old target while
     /// success is reported for the link.
     pub fn any_for(output: &Path) -> Self {
+        let effective = resolve_compile_landing(output).ok();
+        let parent_identity = effective.as_deref().and_then(compile_parent_identity);
         Self {
-            state: CompileOutputState::Any {
-                effective: resolve_compile_landing(output).ok(),
-            },
+            state: CompileOutputState::Any { effective },
+            parent_identity,
         }
     }
 
@@ -973,6 +1029,22 @@ impl CompileOutputExpectation {
     fn verify(&self, output: &Path) -> Result<(std::path::PathBuf, bool)> {
         let effective = resolve_compile_landing(output)
             .with_context(|| format!("cannot write {}", bounded_path_line(output)))?;
+        // The parent directory itself was renamed away and
+        // replaced at the same spelling since the snapshot:
+        // the landing spelling is unchanged, so only the
+        // pinned parent identity sees it. Refuse for every
+        // form, `--force` included — force pre-authorizes
+        // replacing the file, not landing in a different
+        // directory than the one the decision named.
+        if let Some(pinned_parent) = self.parent_identity {
+            if compile_parent_identity(&effective) != Some(pinned_parent) {
+                bail!(
+                    "output changed since the overwrite check: {} — \
+                     re-run to confirm overwriting the current file",
+                    bounded_path_line(output)
+                );
+            }
+        }
         let (captured_effective, captured) = match &self.state {
             CompileOutputState::Any { effective: pinned }
             | CompileOutputState::Unknown { effective: pinned } => {
@@ -1512,6 +1584,14 @@ fn compile_commands_inner(
     // and never silently create the directory chain, which
     // would report success for a typo'd path.
     ensure_compile_output_parent_exists(&effective_output)?;
+    // Pin where the rename lands (parent identity, and the
+    // parent directory fd on Linux/macOS) before the template
+    // read, so a parent directory renamed away and replaced
+    // at its spelling — since the snapshot, or during the
+    // read/write below — is refused instead of the exe
+    // landing in the replacement or the tmp orphaning in the
+    // renamed directory. See `CompileLanding`.
+    let landing = CompileLanding::open(&effective_output, expectation.parent_identity, output)?;
 
     let payload = eng::serialize_with_trailer(compiled, settings);
     // A caller that already read the template (the compile CLI,
@@ -1549,6 +1629,10 @@ fn compile_commands_inner(
     // failure, not the internal tmp name — "cannot write
     // /no/dir/out.exe.tmp.1234.abcd" sends users hunting for a file
     // they never asked for.
+    // A parent swapped during the template read is refused
+    // before the sweep/tmp creation below can touch the
+    // replacement directory.
+    landing.ensure_parent_unchanged(output)?;
     // Clean up a previous crash's orphan compile tmp for THIS
     // output in the user's directory (exact app pattern, stale
     // stamp and mtime, foreign pid — see the engine sweep).
@@ -1579,7 +1663,8 @@ fn compile_commands_inner(
     // first on unwind and the guard's removal never races an
     // open file (Windows).
     let mut tmp_guard = CompileTmpGuard::new_empty();
-    let (tmp, mut tmp_file) = create_compile_tmp(&effective_output)
+    let (tmp, mut tmp_file) = landing
+        .create_tmp()
         .with_context(|| format!("cannot write {}", bounded_path_line(output)))?;
     // RAII cleanup for every exit between creation and the rename
     // — errors AND panic unwind. The error paths used to remove
@@ -1590,7 +1675,7 @@ fn compile_commands_inner(
     // is an hour stale, its pid is foreign and dead, and the same
     // output is compiled again. A hard kill still orphans it —
     // only the sweep can reclaim that, on its stated terms.
-    tmp_guard.arm(tmp.clone());
+    tmp_guard.arm(&tmp, &landing);
     let write_result = (|| -> std::io::Result<()> {
         use std::io::Write;
         tmp_file.write_all(&exe)?;
@@ -1609,19 +1694,29 @@ fn compile_commands_inner(
         // the write began. The POSIX ACL mask is captured
         // with the mode for the same reason (see
         // `compile_output_mode`).
+        // Read inside the pinned parent directory (see
+        // `CompileLanding::previous_mode`) so a parent
+        // replaced during the write cannot supply the mode.
         #[cfg(unix)]
-        let previous_mode = {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::metadata(&effective_output)
-                .ok()
-                .map(|md| md.permissions().mode() & 0o777)
+        let previous_mode = landing.previous_mode();
+        // The ACL mask and attribute copy are spelling-based
+        // (engine helpers), so only run them while the
+        // spelling still names the pinned parent; a swapped
+        // parent is refused at the pre-rename check below
+        // regardless, and must not have its file's attributes
+        // copied onto the tmp in the meantime.
+        #[cfg(unix)]
+        let previous_acl_mask = if landing.parent_still_same() {
+            eng::posix_acl_access_mask(&effective_output)
+        } else {
+            None
         };
-        #[cfg(unix)]
-        let previous_acl_mask = eng::posix_acl_access_mask(&effective_output);
         // Carry xattrs/ACL/ownership of a previous output onto the
         // tmp before the rename replaces its inode (best-effort;
         // before the mode setting below so the mode stays final).
-        eng::copy_file_attributes_best_effort(&effective_output, &tmp);
+        if landing.parent_still_same() {
+            eng::copy_file_attributes_best_effort(&effective_output, &tmp.path);
+        }
         // The output must be directly executable (the specified
         // `asm.Write` produces a runnable .exe). Set the mode only
         // once the content is durable, so a crash mid-write orphans
@@ -1673,6 +1768,13 @@ fn compile_commands_inner(
             ensure_compile_effective_unchanged(output, &effective_output, &verified_effective)
                 .map(|()| no_replace)
         })
+        // The parent directory itself renamed away and
+        // replaced during the write (the path-less `any()`
+        // form pins no parent in the snapshot; the landing
+        // pinned it at compile start): refuse, with the
+        // guard removing the tmp inside the original
+        // directory and the replacement untouched.
+        .and_then(|no_replace| landing.ensure_parent_unchanged(output).map(|()| no_replace))
     {
         Ok(no_replace) => no_replace,
         // `tmp_guard` removes the tmp on return.
@@ -1687,11 +1789,10 @@ fn compile_commands_inner(
     // fails the rename rather than being clobbered (see
     // `rename_no_replace` for the platform primitives and the
     // fallback where none exists).
-    let rename_result = if no_replace {
-        rename_no_replace(&tmp, &effective_output)
-    } else {
-        std::fs::rename(&tmp, &effective_output)
-    };
+    // Fd-relative inside the pinned parent on Linux/macOS
+    // (see `CompileLanding`), so the rename can never land
+    // in a replacement directory; spelling-based elsewhere.
+    let rename_result = landing.rename_tmp(&tmp, no_replace);
     if let Err(e) = rename_result {
         // `tmp_guard` removes the tmp on return.
         if no_replace && e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -1706,7 +1807,13 @@ fn compile_commands_inner(
     }
     // The tmp IS the output now; the guard must not remove it.
     tmp_guard.disarm();
-    sync_parent_dir(&effective_output);
+    landing.sync_parent();
+    // A parent swapped in the final window between the
+    // pre-rename check and the rename: the exe is in the
+    // original directory and the named path now points at a
+    // different one, so report the change instead of success
+    // for a path that does not name the exe.
+    landing.ensure_parent_unchanged_after_rename(output)?;
 
     Ok(CompileReport {
         total_commands,
@@ -2077,35 +2184,75 @@ fn compile_output_name_is_long(output: &Path) -> bool {
 /// rename lands it on the output. Best-effort: a failed removal
 /// leaves the orphan for the stale sweep, exactly as the manual
 /// removals this replaces did.
+#[derive(Default)]
 struct CompileTmpGuard {
     path: Option<std::path::PathBuf>,
+    /// Parent-directory fd + tmp name, when the tmp was
+    /// created fd-relative (see `CompileLanding`): removal
+    /// then unlinks inside the directory the tmp actually
+    /// lives in, even if that directory has since been
+    /// renamed away and replaced at its spelling — removing
+    /// by spelling would resolve into the replacement and
+    /// orphan the tmp in the renamed directory.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    at: Option<(std::fs::File, std::ffi::OsString)>,
 }
 
 impl CompileTmpGuard {
     #[cfg(test)]
     fn new(path: std::path::PathBuf) -> Self {
-        Self { path: Some(path) }
+        let mut guard = Self::default();
+        guard.path = Some(path);
+        guard
     }
 
     fn new_empty() -> Self {
-        Self { path: None }
+        Self::default()
     }
 
-    fn arm(&mut self, path: std::path::PathBuf) {
-        self.path = Some(path);
+    fn arm(&mut self, tmp: &CompileTmp, landing: &CompileLanding) {
+        self.path = Some(tmp.path.clone());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.at = match (&landing.dir, &tmp.name) {
+                (Some(dir), Some(name)) => dir.try_clone().ok().map(|dir| (dir, name.clone())),
+                _ => None,
+            };
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = landing;
     }
 
     fn disarm(&mut self) {
         self.path = None;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.at = None;
+        }
     }
 }
 
 impl Drop for CompileTmpGuard {
     fn drop(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some((dir, name)) = &self.at {
+            let _ = unlinkat_compile_tmp(dir, name);
+            return;
+        }
         if let Some(path) = &self.path {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// The compile tmp as created: its spelling beside the
+/// landing path, plus — when created fd-relative — the bare
+/// name inside the parent directory fd, which is what the
+/// rename and the guard's removal act on.
+struct CompileTmp {
+    path: std::path::PathBuf,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    name: Option<std::ffi::OsString>,
 }
 
 /// Create the compile tmp sibling exclusively: unique name (pid +
@@ -2116,28 +2263,12 @@ impl Drop for CompileTmpGuard {
 /// accidental) retries with a fresh name instead of failing the
 /// compile; any other error is returned at once.
 fn create_compile_tmp(output: &Path) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
-    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut last_err = None;
     for _ in 0..16 {
-        let suffix = format!(
-            ".tmp.{}.{:x}.{}",
-            std::process::id(),
-            TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        let tmp = if compile_output_name_is_long(output) {
-            let name = format!("{COMPILE_TMP_SHORT_BASE}{suffix}");
-            match output.parent() {
-                Some(dir) if !dir.as_os_str().is_empty() => dir.join(name),
-                _ => std::path::PathBuf::from(name),
-            }
-        } else {
-            let mut tmp_name = output.as_os_str().to_os_string();
-            tmp_name.push(suffix);
-            std::path::PathBuf::from(tmp_name)
+        let name = compile_tmp_name(output);
+        let tmp = match output.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join(&name),
+            _ => std::path::PathBuf::from(&name),
         };
         match open_compile_tmp_exclusive(&tmp) {
             Ok(file) => return Ok((tmp, file)),
@@ -2146,6 +2277,32 @@ fn create_compile_tmp(output: &Path) -> std::io::Result<(std::path::PathBuf, std
         }
     }
     Err(last_err.expect("collision loop always records the error"))
+}
+
+/// One unique compile tmp name for `output` (bare file name,
+/// no directory): `<output-name>.tmp.<pid>.<counter>.<nanos>`,
+/// or the short base for long output names.
+fn compile_tmp_name(output: &Path) -> std::ffi::OsString {
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let suffix = format!(
+        ".tmp.{}.{:x}.{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    if compile_output_name_is_long(output) {
+        std::ffi::OsString::from(format!("{COMPILE_TMP_SHORT_BASE}{suffix}"))
+    } else {
+        let mut name = output
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        name.push(suffix);
+        name
+    }
 }
 
 /// Single exclusive-create attempt for [`create_compile_tmp`].
@@ -2178,6 +2335,497 @@ fn sync_parent_dir(path: &Path) {
     #[cfg(not(unix))]
     let _ = path;
 }
+
+/// Where a compile rename lands, pinned at compile start.
+///
+/// The expectation snapshot pins the landing spelling and
+/// (unix) the parent directory's identity, but spelling-based
+/// tmp creation / rename / cleanup still resolve through
+/// that spelling at each step: a parent directory renamed
+/// away and replaced mid-write orphaned the tmp in the
+/// renamed directory (the guard's removal resolved into the
+/// replacement), and a swap in the final window between
+/// verification and rename could land the exe in the
+/// replacement under a success message. On Linux/macOS this
+/// therefore holds the parent directory open and creates,
+/// renames and removes the tmp fd-relative (`openat` /
+/// `renameat` / `unlinkat`), so every step acts inside the
+/// directory the compile started in, whatever its spelling
+/// later points at; the parent identity is re-checked
+/// against the spelling before the rename (a swap during
+/// the write is a clean refusal, tmp removed where it
+/// lives, replacement untouched) and again after it (a swap
+/// in the final window is reported as an error instead of
+/// success for a path that no longer names the exe).
+///
+/// Fallbacks keep the old spelling-based behaviour, with
+/// the identity checks still applied on unix: a parent
+/// directory that cannot be opened (e.g. write+execute-only,
+/// where spelling-based creation works but `open` needs
+/// read), other unix platforms, and non-unix platforms
+/// (unchanged). A no-replace rename whose primitive the
+/// filesystem rejects likewise falls back to the spelling
+/// form, as `rename_no_replace` already did.
+struct CompileLanding {
+    effective: std::path::PathBuf,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    parent: std::path::PathBuf,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    file_name: std::ffi::OsString,
+    /// Parent identity pinned at compile start (unix; `None`
+    /// when it could not be read, in which case the checks
+    /// below cannot run and spelling behaviour applies).
+    parent_identity: Option<(u64, u64)>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    dir: Option<std::fs::File>,
+}
+
+impl CompileLanding {
+    /// Pin the landing for `effective` (the resolved output
+    /// path). `pinned_parent` is the expectation snapshot's
+    /// parent identity: a parent already swapped since the
+    /// snapshot — including in the window between the
+    /// caller's verification and this open — is refused
+    /// here, before anything is written. `output` names the
+    /// user-facing path in errors.
+    fn open(effective: &Path, pinned_parent: Option<(u64, u64)>, output: &Path) -> Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let parent = match effective.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let dir = std::fs::File::open(&parent)
+            .ok()
+            .filter(|f| f.metadata().is_ok_and(|md| md.is_dir()));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let parent_identity = match &dir {
+            Some(dir) => {
+                use std::os::unix::fs::MetadataExt;
+                dir.metadata().ok().map(|md| (md.dev(), md.ino()))
+            }
+            None => compile_parent_identity(effective),
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let parent_identity = compile_parent_identity(effective);
+        let landing = Self {
+            effective: effective.to_path_buf(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            parent,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            file_name: effective
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_default(),
+            parent_identity,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            dir,
+        };
+        if let Some(pinned) = pinned_parent {
+            if landing.parent_identity != Some(pinned) {
+                bail!(
+                    "output changed since the overwrite check: {} — \
+                     re-run to confirm overwriting the current file",
+                    bounded_path_line(output)
+                );
+            }
+        }
+        // The fd (or the identity just read) must still be
+        // what the spelling names; a swap during the open
+        // itself is the same refusal, not a landing in
+        // whichever directory won the race.
+        landing.ensure_parent_unchanged(output)?;
+        Ok(landing)
+    }
+
+    /// True when the parent spelling still names the pinned
+    /// directory (or no identity could be pinned).
+    fn parent_still_same(&self) -> bool {
+        match self.parent_identity {
+            Some(pinned) => compile_parent_identity(&self.effective) == Some(pinned),
+            None => true,
+        }
+    }
+
+    /// Refuse when the parent directory was renamed away /
+    /// replaced since compile start (or since the snapshot,
+    /// via the pinned identity checked in `open`).
+    fn ensure_parent_unchanged(&self, output: &Path) -> Result<()> {
+        if self.parent_identity.is_some() && !self.parent_still_same() {
+            bail!(
+                "output changed since the overwrite check: {} — \
+                 re-run to confirm overwriting the current file",
+                bounded_path_line(output)
+            );
+        }
+        Ok(())
+    }
+
+    /// Post-rename form: the exe is already in the original
+    /// directory, so a parent swapped in the final window
+    /// must not report success for a spelling that now
+    /// names a different directory (whose own output, if
+    /// any, the fd-relative rename never touched).
+    fn ensure_parent_unchanged_after_rename(&self, output: &Path) -> Result<()> {
+        if self.parent_identity.is_some() && !self.parent_still_same() {
+            bail!(
+                "output directory changed during the compile: {} — \
+                 the compiled exe was written to the original \
+                 directory, which no longer has that name; re-run \
+                 to write it to the current directory",
+                bounded_path_line(output)
+            );
+        }
+        Ok(())
+    }
+
+    /// Create the compile tmp beside the landing path,
+    /// fd-relative when the parent fd is held.
+    fn create_tmp(&self) -> std::io::Result<(CompileTmp, std::fs::File)> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(dir) = &self.dir {
+            let mut last_err = None;
+            for _ in 0..16 {
+                let name = compile_tmp_name(&self.effective);
+                match openat_compile_tmp_exclusive(dir, &name) {
+                    Ok(file) => {
+                        return Ok((
+                            CompileTmp {
+                                path: self.parent.join(&name),
+                                name: Some(name),
+                            },
+                            file,
+                        ));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+                    Err(e) => return Err(e),
+                }
+            }
+            return Err(last_err.expect("collision loop always records the error"));
+        }
+        let (path, file) = create_compile_tmp(&self.effective)?;
+        Ok((
+            CompileTmp {
+                path,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                name: None,
+            },
+            file,
+        ))
+    }
+
+    /// Mode of the output being replaced, read inside the
+    /// pinned parent directory when the fd is held so a
+    /// replacement directory's file cannot widen (or narrow)
+    /// the landed exe's permissions. Follows a final symlink
+    /// like the spelling-based metadata did; a non-regular
+    /// or unreadable previous output yields `None` (fresh
+    /// mode), as before.
+    #[cfg(unix)]
+    fn previous_mode(&self) -> Option<u32> {
+        use std::os::unix::fs::PermissionsExt;
+        // While the spelling still names the pinned parent,
+        // spelling metadata is exact — including for a
+        // previous output with no read permission, whose mode
+        // an open-based probe could not read and would widen
+        // to the fresh-output mode. Only a parent already
+        // swapped (refused at the pre-rename check) reads
+        // inside the pinned directory instead, so the
+        // replacement's file cannot supply the mode.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !self.parent_still_same() {
+            if let Some(dir) = &self.dir {
+                let file = openat_compile_output_read(dir, &self.file_name).ok()?;
+                let md = file.metadata().ok()?;
+                return md.is_file().then(|| md.permissions().mode() & 0o777);
+            }
+        }
+        std::fs::metadata(&self.effective)
+            .ok()
+            .map(|md| md.permissions().mode() & 0o777)
+    }
+
+    /// Rename the tmp onto the landing file name, fd-relative
+    /// when possible; `no_replace` keeps the snapshot's
+    /// no-clobber semantics (see `rename_no_replace`).
+    fn rename_tmp(&self, tmp: &CompileTmp, no_replace: bool) -> std::io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let (Some(dir), Some(name)) = (&self.dir, &tmp.name) {
+            return renameat_compile_tmp(dir, name, &self.file_name, no_replace).or_else(|e| {
+                // Primitive unavailable on this
+                // kernel/filesystem: spelling fallback,
+                // as `rename_no_replace` already did. The
+                // caller re-checked the parent identity
+                // immediately before, so only the final
+                // window reopens, on such filesystems.
+                if no_replace && compile_rename_primitive_unavailable(&e) {
+                    rename_no_replace(&tmp.path, &self.effective)
+                } else {
+                    Err(e)
+                }
+            });
+        }
+        if no_replace {
+            rename_no_replace(&tmp.path, &self.effective)
+        } else {
+            std::fs::rename(&tmp.path, &self.effective)
+        }
+    }
+
+    /// Fsync the parent directory (the pinned fd when held,
+    /// so the entry synced is the one the rename made).
+    fn sync_parent(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(dir) = &self.dir {
+            let _ = dir.sync_all();
+            return;
+        }
+        sync_parent_dir(&self.effective);
+    }
+}
+
+/// True for the errors meaning the no-replace rename
+/// primitive itself is unavailable (old kernel, seccomp,
+/// filesystem without the flag) rather than a real result
+/// such as `EEXIST` — same sets `rename_no_replace` uses.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn compile_rename_primitive_unavailable(err: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        matches!(err.raw_os_error(), Some(38 | 22 | 1 | 95))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        matches!(err.raw_os_error(), Some(45 | 22 | 1))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod compile_at {
+    //! Raw `*at` syscalls for the fd-relative compile
+    //! landing. No libc dependency in this crate, so the
+    //! handful of POSIX entry points and flag values are
+    //! declared directly, like the existing `renameat2` /
+    //! `renamex_np` declarations in `rename_no_replace`.
+    use std::ffi::{CString, OsStr};
+    use std::os::raw::{c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    extern "C" {
+        fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+        fn renameat(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+        ) -> c_int;
+        fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int;
+        #[cfg(target_os = "macos")]
+        fn renameatx_np(
+            fromfd: c_int,
+            from: *const c_char,
+            tofd: c_int,
+            to: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
+    }
+
+    #[cfg(target_os = "macos")]
+    const O_RDONLY: c_int = 0;
+    const O_WRONLY: c_int = 1;
+    #[cfg(target_os = "linux")]
+    const O_CREAT: c_int = 0o100;
+    #[cfg(target_os = "macos")]
+    const O_CREAT: c_int = 0x0200;
+    #[cfg(target_os = "linux")]
+    const O_EXCL: c_int = 0o200;
+    #[cfg(target_os = "macos")]
+    const O_EXCL: c_int = 0x0800;
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: c_int = 0x0004;
+    #[cfg(target_os = "linux")]
+    const O_CLOEXEC: c_int = 0o2000000;
+    #[cfg(target_os = "macos")]
+    const O_CLOEXEC: c_int = 0x1000000;
+
+    fn c_name(name: &OsStr) -> std::io::Result<CString> {
+        CString::new(name.as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    }
+
+    /// `openat(dir, name, O_WRONLY|O_CREAT|O_EXCL, 0600)` —
+    /// the fd-relative twin of `open_compile_tmp_exclusive`.
+    pub(super) fn openat_compile_tmp_exclusive(
+        dir: &std::fs::File,
+        name: &OsStr,
+    ) -> std::io::Result<std::fs::File> {
+        let c_name = c_name(name)?;
+        // SAFETY: the C string outlives the call; the mode
+        // argument is the documented variadic argument for
+        // O_CREAT.
+        let fd = unsafe {
+            openat(
+                dir.as_raw_fd(),
+                c_name.as_ptr(),
+                O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                0o600 as c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a fresh descriptor owned by us.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    /// Open the previous output inside `dir` for its mode.
+    /// Linux `O_PATH` stats without opening the file itself
+    /// (no permission or device semantics); macOS
+    /// `O_NONBLOCK` so a planted FIFO cannot block the
+    /// compile the way a plain read open would. The caller
+    /// only stats the result.
+    pub(super) fn openat_compile_output_read(
+        dir: &std::fs::File,
+        name: &OsStr,
+    ) -> std::io::Result<std::fs::File> {
+        #[cfg(target_os = "linux")]
+        const PROBE_FLAGS: c_int = 0o10000000 | O_CLOEXEC; // O_PATH
+        #[cfg(target_os = "macos")]
+        const PROBE_FLAGS: c_int = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
+        let c_name = c_name(name)?;
+        // SAFETY: the C string outlives the call; no mode
+        // argument without O_CREAT.
+        let fd = unsafe { openat(dir.as_raw_fd(), c_name.as_ptr(), PROBE_FLAGS) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a fresh descriptor owned by us.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    /// Rename `tmp_name` onto `file_name` inside `dir`,
+    /// no-replace when asked (Linux `renameat2` with both
+    /// dirfds, macOS `renameatx_np(RENAME_EXCL)`).
+    pub(super) fn renameat_compile_tmp(
+        dir: &std::fs::File,
+        tmp_name: &OsStr,
+        file_name: &OsStr,
+        no_replace: bool,
+    ) -> std::io::Result<()> {
+        let c_tmp = c_name(tmp_name)?;
+        let c_dest = c_name(file_name)?;
+        if no_replace {
+            #[cfg(target_os = "linux")]
+            {
+                // Same architecture table as `rename_no_replace`;
+                // other architectures report the primitive as
+                // unavailable (ENOSYS) so the caller falls back.
+                #[cfg(target_arch = "x86_64")]
+                const SYS_RENAMEAT2: std::os::raw::c_long = 316;
+                #[cfg(target_arch = "x86")]
+                const SYS_RENAMEAT2: std::os::raw::c_long = 353;
+                #[cfg(target_arch = "arm")]
+                const SYS_RENAMEAT2: std::os::raw::c_long = 382;
+                #[cfg(any(
+                    target_arch = "aarch64",
+                    target_arch = "riscv64",
+                    target_arch = "loongarch64"
+                ))]
+                const SYS_RENAMEAT2: std::os::raw::c_long = 276;
+                #[cfg(any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "arm",
+                    target_arch = "aarch64",
+                    target_arch = "riscv64",
+                    target_arch = "loongarch64"
+                ))]
+                {
+                    extern "C" {
+                        fn syscall(num: std::os::raw::c_long, ...) -> std::os::raw::c_long;
+                    }
+                    const RENAME_NOREPLACE: c_uint = 1;
+                    // SAFETY: both C strings outlive the call;
+                    // both dirfds are the pinned parent.
+                    let rc = unsafe {
+                        syscall(
+                            SYS_RENAMEAT2,
+                            dir.as_raw_fd(),
+                            c_tmp.as_ptr(),
+                            dir.as_raw_fd(),
+                            c_dest.as_ptr(),
+                            RENAME_NOREPLACE,
+                        )
+                    };
+                    if rc == 0 {
+                        return Ok(());
+                    }
+                    return Err(std::io::Error::last_os_error());
+                }
+                #[cfg(not(any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "arm",
+                    target_arch = "aarch64",
+                    target_arch = "riscv64",
+                    target_arch = "loongarch64"
+                )))]
+                return Err(std::io::Error::from_raw_os_error(38));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                const RENAME_EXCL: c_uint = 0x0000_0004;
+                // SAFETY: both C strings outlive the call;
+                // both dirfds are the pinned parent.
+                if unsafe {
+                    renameatx_np(
+                        dir.as_raw_fd(),
+                        c_tmp.as_ptr(),
+                        dir.as_raw_fd(),
+                        c_dest.as_ptr(),
+                        RENAME_EXCL,
+                    )
+                } == 0
+                {
+                    return Ok(());
+                }
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        // SAFETY: both C strings outlive the call; both
+        // dirfds are the pinned parent.
+        if unsafe {
+            renameat(
+                dir.as_raw_fd(),
+                c_tmp.as_ptr(),
+                dir.as_raw_fd(),
+                c_dest.as_ptr(),
+            )
+        } == 0
+        {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+
+    /// Remove `name` inside `dir` (the tmp guard's cleanup).
+    pub(super) fn unlinkat_compile_tmp(dir: &std::fs::File, name: &OsStr) -> std::io::Result<()> {
+        let c_name = c_name(name)?;
+        // SAFETY: the C string outlives the call; flags 0
+        // removes a file, not a directory.
+        if unsafe { unlinkat(dir.as_raw_fd(), c_name.as_ptr(), 0) } == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use compile_at::{
+    openat_compile_output_read, openat_compile_tmp_exclusive, renameat_compile_tmp,
+    unlinkat_compile_tmp,
+};
 
 /// the specification port: split the settings trailer, parse the
 /// command lines, play via `PlaybackEngine`, and block until
@@ -6953,6 +7601,166 @@ mod tests {
         retarget(&dir_b);
         let (later, _) = any.verify(&out).unwrap();
         assert!(ensure_compile_effective_unchanged(&out, &start, &later).is_err());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Parent directory renamed and replaced (not a link): the
+    /// output spelling is unchanged, so a spelling-only pin
+    /// compares equal against itself — a confirmed existing
+    /// file read as "deleted since confirmation" and the exe
+    /// silently landed in the replacement directory, while
+    /// the confirmed file sat untouched in the renamed one.
+    /// Every expectation form must refuse, land nothing in
+    /// either directory, and leave no tmp litter; restoring
+    /// the original directory compiles normally again.
+    #[cfg(unix)]
+    #[test]
+    fn compile_parent_dir_renamed_replaced_refused_no_orphan() {
+        let tmp =
+            std::env::temp_dir().join(format!("or_compile_parent_rename_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let settings = eng::CompiledExeSettings::default();
+        let assert_no_litter = |dir: &Path| {
+            let litter: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+                .collect();
+            assert!(litter.is_empty(), "tmp litter in {dir:?}: {litter:?}");
+        };
+        // One scenario per expectation form, each in its own
+        // parent directory: capture, rename the parent away,
+        // put a fresh empty directory at the spelling, compile.
+        for (name, existing, force) in [
+            ("existing", true, false),
+            ("missing", false, false),
+            ("force", true, true),
+        ] {
+            let parent = tmp.join(name);
+            let moved = tmp.join(format!("{name}-moved"));
+            std::fs::create_dir_all(&parent).unwrap();
+            let out = parent.join("out.exe");
+            if existing {
+                std::fs::write(&out, b"CONFIRMED").unwrap();
+            }
+            let expectation = if force {
+                CompileOutputExpectation::any_for(&out)
+            } else {
+                CompileOutputExpectation::capture(&out)
+            };
+            std::fs::rename(&parent, &moved).unwrap();
+            std::fs::create_dir_all(&parent).unwrap();
+            let err = compile_commands_with_expectation(
+                &commands,
+                &out,
+                &runner,
+                &settings,
+                true,
+                &expectation,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("changed"),
+                "{name}: unexpected error: {err:#}"
+            );
+            assert!(
+                !parent.join("out.exe").exists(),
+                "{name}: exe landed in the replacement directory"
+            );
+            if existing {
+                assert_eq!(std::fs::read(moved.join("out.exe")).unwrap(), b"CONFIRMED");
+            } else {
+                assert!(!moved.join("out.exe").exists());
+            }
+            assert_no_litter(&parent);
+            assert_no_litter(&moved);
+            // Restoring the original directory at the spelling
+            // compiles (and overwrites) normally again.
+            std::fs::remove_dir_all(&parent).unwrap();
+            std::fs::rename(&moved, &parent).unwrap();
+            compile_commands(&commands, &out, &runner, &settings, true).unwrap();
+            assert_ne!(std::fs::read(&out).unwrap(), b"CONFIRMED");
+            assert_no_litter(&parent);
+        }
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Mid-write parent swap at the landing level (the
+    /// compile-level test above swaps before the compile
+    /// starts): the tmp is created fd-relative in the
+    /// original directory, the parent is then renamed away
+    /// and replaced at its spelling. The pre-rename identity
+    /// check must refuse and the guard must remove the tmp
+    /// inside the renamed directory — removal by spelling
+    /// would resolve into the replacement and orphan it. A
+    /// swap after that check (the final window) still cannot
+    /// land in the replacement: the fd-relative rename lands
+    /// in the original directory, the replacement's own file
+    /// is untouched, and the post-rename check reports the
+    /// change instead of success.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn compile_landing_parent_swap_mid_write_no_orphan() {
+        let tmp =
+            std::env::temp_dir().join(format!("or_compile_landing_swap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let assert_no_litter = |dir: &Path| {
+            let litter: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+                .collect();
+            assert!(litter.is_empty(), "tmp litter in {dir:?}: {litter:?}");
+        };
+
+        // Refusal + cleanup inside the renamed directory.
+        let parent = tmp.join("refuse");
+        let moved = tmp.join("refuse-moved");
+        std::fs::create_dir_all(&parent).unwrap();
+        let out = parent.join("out.exe");
+        let landing = CompileLanding::open(&out, None, &out).unwrap();
+        let (compile_tmp, tmp_file) = landing.create_tmp().unwrap();
+        drop(tmp_file);
+        let mut guard = CompileTmpGuard::new_empty();
+        guard.arm(&compile_tmp, &landing);
+        std::fs::rename(&parent, &moved).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+        assert!(landing.ensure_parent_unchanged(&out).is_err());
+        drop(guard);
+        assert_no_litter(&moved);
+        assert_no_litter(&parent);
+        assert!(!parent.join("out.exe").exists());
+        assert!(!moved.join("out.exe").exists());
+
+        // Final-window swap: rename lands in the original
+        // directory only, post-rename check reports it.
+        let parent = tmp.join("final");
+        let moved = tmp.join("final-moved");
+        std::fs::create_dir_all(&parent).unwrap();
+        let out = parent.join("out.exe");
+        std::fs::write(&out, b"ORIGINAL").unwrap();
+        let landing = CompileLanding::open(&out, None, &out).unwrap();
+        let (compile_tmp, mut tmp_file) = landing.create_tmp().unwrap();
+        use std::io::Write;
+        tmp_file.write_all(b"NEW-EXE").unwrap();
+        drop(tmp_file);
+        landing.ensure_parent_unchanged(&out).unwrap();
+        std::fs::rename(&parent, &moved).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(parent.join("out.exe"), b"REPLACEMENT").unwrap();
+        landing.rename_tmp(&compile_tmp, false).unwrap();
+        assert_eq!(std::fs::read(moved.join("out.exe")).unwrap(), b"NEW-EXE");
+        assert_eq!(
+            std::fs::read(parent.join("out.exe")).unwrap(),
+            b"REPLACEMENT"
+        );
+        assert!(landing.ensure_parent_unchanged_after_rename(&out).is_err());
+        assert_no_litter(&moved);
+        assert_no_litter(&parent);
         std::fs::remove_dir_all(&tmp).ok();
     }
 
