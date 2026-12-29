@@ -420,8 +420,9 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
     // either (`--licensed 0` compiled a same-named file
     // licensed, `--licensed n` and `--licensed disabled`
     // likewise). The detached `=value` tail (`--licensed
-    // =false`, a space inside the documented spelling) is the
-    // same mistake and trips the guard the same way. An input
+    // =false`, a space inside the documented spelling, quoted
+    // value included: `--licensed ="false"`) is the same
+    // mistake and trips the guard the same way. An input
     // genuinely
     // named e.g. `false`/`0`/`on`/`y` still parses before the
     // flag, after `--`, or after the `=value` spelling. The flag is
@@ -607,8 +608,18 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                     // A detached `=value` tail (`--licensed
                     // =false`) judges by the value after the `=`;
                     // the token kept for the error is the whole
-                    // positional, as typed.
-                    let value = next.strip_prefix('=').unwrap_or(next).trim();
+                    // positional, as typed. The value there may
+                    // itself be quoted (`--licensed ="false"` —
+                    // the `=` kept the quote pair from being the
+                    // token's surrounding pair above), so strip
+                    // one pair from it too; without a detached
+                    // `=` the pair already went above and a second
+                    // strip would unquote `""false""` twice.
+                    let value = match next.strip_prefix('=') {
+                        Some(detached) => unquote_value(detached),
+                        None => next,
+                    }
+                    .trim();
                     if [
                         "true", "false", "1", "0", "yes", "no", "on", "off", "y", "n", "t", "f",
                         "enabled", "disabled", "enable", "disable",
@@ -2538,6 +2549,56 @@ mod tests {
         assert_eq!(a.input, PathBuf::from("\"false\""));
         let a = args_of(parse(&["--hideplaybox", "-o", "out.exe", "--", "\"false\""]).unwrap());
         assert_eq!(a.input, PathBuf::from("false"));
+    }
+
+    #[test]
+    fn bare_bool_flag_detached_quoted_equals_value_is_not_the_input() {
+        // The detached `=value` tail and the quoted value compose:
+        // `--licensed ="false"` (a space inside the documented
+        // spelling, value quoted as task definitions quote every
+        // value) slipped past the stray-value guard — the guard
+        // stripped the `=` but judged the still-quoted `"false"` —
+        // and became the input, compiling a same-named file
+        // LICENSED, the opposite of what was asked. The quoted
+        // whole tail (`"=false"`) already tripped the guard.
+        for parts in [
+            vec!["--licensed", "=\"false\"", "-o", "out.exe"],
+            vec!["--hideplaybox", "=\"0\"", "-o", "out.exe"],
+            vec!["--blockinput", "= \"disabled\"", "-o", "out.exe"],
+        ] {
+            let err = parse(&parts).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("=true/=false"), "{parts:?}: {msg}");
+            assert!(msg.contains("missing <input.mcr>"), "{parts:?}: {msg}");
+        }
+        let err = parse(&["--force", "=\"true\"", "-o", "out.exe"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("`--force` does not take a value"), "{msg}");
+        assert!(msg.contains("missing <input.mcr>"), "{msg}");
+        // With the real input after it, the stray token — not the
+        // input — is the extra argument named, as typed.
+        let err = parse(&["--hideplaybox", "=\"false\"", "in.mcr", "-o", "out.exe"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("unexpected extra argument `=\"false\"`"),
+            "{msg}"
+        );
+        // Only ONE quote pair goes: a double-quoted detached value
+        // names a file literally named `=""false""` and still
+        // parses as the input, as does `="false"` after `--` or
+        // after the `=value` spelling.
+        for parts in [
+            vec!["--hideplaybox", "=\"\"false\"\"", "-o", "out.exe"],
+            vec!["--licensed", "-o", "out.exe", "--", "=\"false\""],
+            vec!["--hideplaybox=false", "=\"false\"", "-o", "out.exe"],
+        ] {
+            let a = args_of(parse(&parts).unwrap());
+            assert!(
+                ["=\"\"false\"\"", "=\"false\""].contains(&a.input.to_str().unwrap_or_default()),
+                "{parts:?}: {:?}",
+                a.input
+            );
+        }
     }
 
     #[test]
