@@ -130,7 +130,12 @@
 //!   (beside an active line it is drift: cron still fires the
 //!   active line, so the pair cannot be a disable), and a
 //!   heal/re-schedule preserves the user's comment/environment
-//!   lines inside the block. That
+//!   lines inside the block and splices the replacement block
+//!   in where the replaced one stood — appending it at the end
+//!   would move it under environment assignments
+//!   (`DISPLAY=`/`CRON_TZ=`/`PATH=`) written for the user's own
+//!   later jobs, silently changing the macro job's environment
+//!   or firing zone. That
 //!   drift probe reads
 //!   the crontab once per `apply_all` pass (one shared `crontab
 //!   -l` snapshot for every marker-current entry, refreshed
@@ -11313,6 +11318,18 @@ fn cron_marker_legacy(m: &ScheduledMacro) -> String {
 /// block reading as disabled. Blank lines are formatting and
 /// are dropped. The remove path preserves nothing: removing
 /// the schedule removes its block, user lines included.
+///
+/// The preserve path also splits the surviving lines at the
+/// first dropped block: lines before it go to stdout, lines
+/// after it to the file named by the `vf` environment
+/// variable, so the upsert script can splice the replacement
+/// block in where the replaced one stood instead of appending
+/// it at the end. Appending moved the block under every
+/// environment assignment that used to sit below it — a
+/// `DISPLAY=`/`CRON_TZ=`/`PATH=` written for the user's own
+/// later jobs suddenly applied to the macro job after a
+/// heal/re-schedule. With no dropped block `vf` stays empty
+/// and the splice is an append, as a first install wants.
 fn cron_block_delete_filter(m: &ScheduledMacro) -> String {
     cron_block_filter(m, false)
 }
@@ -11323,7 +11340,7 @@ fn cron_block_filter(m: &ScheduledMacro, preserve: bool) -> String {
     if legacy != markers[0] {
         markers.push(legacy);
     }
-    let mut vars = String::from(" -v z='' -v xk='xf' -v yk='yf'");
+    let mut vars = String::from(" -v z='' -v xk='xf' -v yk='yf' -v vk='vf'");
     let mut begin_rules = String::new();
     let mut end_conds = Vec::new();
     for (i, marker) in markers.iter().enumerate() {
@@ -11344,12 +11361,14 @@ fn cron_block_filter(m: &ScheduledMacro, preserve: bool) -> String {
     // `cron_block_line` approximately: a comment spelling a job
     // line (five schedule-shaped fields plus a command, or an
     // `@special`) is a disabled job, not a note to preserve.
-    let assign = if preserve { "xf=$x yf=$y " } else { "" };
+    let assign = if preserve { "xf=$x yf=$y vf=$v " } else { "" };
     let keep = if preserve { 1 } else { 0 };
     format!(
-        "{assign}awk{vars} 'BEGIN {{ keep = {keep}; xf = ENVIRON[xk]; yf = ENVIRON[yk] }} \
+        "{assign}awk{vars} 'BEGIN {{ keep = {keep}; xf = ENVIRON[xk]; yf = ENVIRON[yk]; \
+         vf = ENVIRON[vk]; dest = z }} \
          function norm(s) {{ sub(/^[ \\t]+/, z, s); sub(/[ \\t\\r]+$/, z, s); return s }} \
-         function flush(i) {{ for (i = 1; i <= n; i++) print buf[i]; \
+         function emit(s) {{ if (dest == z) print s; else print s >> dest }} \
+         function flush(i) {{ for (i = 1; i <= n; i++) emit(buf[i]); \
          delete buf; n = 0; skip = 0; cur = 0 }} \
          function extra(s, t) {{ t = s; sub(/^[ \\t]+/, z, t); \
          if (t ~ /^#/) {{ sub(/^#[ \\t]*/, z, t); \
@@ -11364,9 +11383,10 @@ fn cron_block_filter(m: &ScheduledMacro, preserve: bool) -> String {
          for (i = 2; i <= n; i++) {{ if (extra(buf[i])) {{ \
          if (seen) print buf[i] >> yf; else print buf[i] >> xf }} \
          else if (jobline(buf[i])) seen = 1 }} }} \
+         if (keep && dest == z) dest = vf; \
          delete buf; n = 0; skip = 0; cur = 0 }} {begin_rules}\
          skip && ({}) {{ drop(); next }} \
-         skip {{ buf[++n] = $0; next }} {{ print }} END {{ flush() }}'",
+         skip {{ buf[++n] = $0; next }} {{ emit($0) }} END {{ flush() }}'",
         end_conds.join(" || ")
     )
 }
@@ -11687,9 +11707,9 @@ fn cron_read_current(no_crontab: &str) -> String {
 /// `/tr` use. Both paths are single-quote escaped ([`sh_single_quote`])
 /// so spaces/`$`/backticks cannot break or inject.
 ///
-/// The whole command is wrapped in `/bin/sh -c '...'`: the block is
-/// appended at the end of the user's crontab, so environment
-/// assignments above it apply to this job too — including `SHELL=`.
+/// The whole command is wrapped in `/bin/sh -c '...'`: environment
+/// assignments above the block in the user's crontab apply to
+/// this job too — including `SHELL=`.
 /// A crontab written for fish/csh (`SHELL=/usr/bin/fish`) otherwise
 /// ran this command's POSIX syntax under that shell, a syntax error
 /// at every firing: the macro silently never ran and a OneTime
@@ -11909,9 +11929,11 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
 /// (the block filter makes the upsert idempotent and lets a
 /// re-registered entry replace the old cadence — preserving the
 /// user's comment/environment lines inside it, see
-/// [`cron_block_filter`]), append the new
-/// block, and install the result with `crontab -`. Every step is
-/// status-checked before the install, so a failed read or filter
+/// [`cron_block_filter`]), splice the new block in where the
+/// replaced one stood (appended at the end only when there was
+/// none — see [`cron_block_filter`] for why the position is
+/// load-bearing), and install the result with `crontab -`.
+/// Every step is status-checked before the install, so a failed read or filter
 /// leaves the existing crontab untouched and reports failure
 /// instead of installing only the new block over the user's jobs.
 ///
@@ -11923,7 +11945,7 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
 /// round-trips it unchanged for runners without a status channel.
 ///
 /// The block filter re-emits every surviving record
-/// newline-terminated before the block is appended: a crontab
+/// newline-terminated before the block is spliced in: a crontab
 /// whose last line has no trailing newline (hand-installed via
 /// `printf ... | crontab -`, an editor with no-eol set) would
 /// otherwise glue the `# openrecorder-begin` line onto the user's
@@ -12024,7 +12046,12 @@ fn cron_upsert_script_at(
     // replaced are re-emitted inside the new block, before and
     // after the job lines as they stood (see
     // [`cron_block_filter`]): `$x`/`$y` carry them from the
-    // filter to here. `cat <$x` (redirection, not an argument)
+    // filter to here, and `$v` carries the surviving lines that
+    // stood after the replaced block, so the assembly below —
+    // into `$t`, whose read the filter has finished with —
+    // splices the new block back at its old position instead
+    // of appending it under environment assignments that used
+    // to sit below it. `cat <$x` (redirection, not an argument)
     // keeps a `TMPDIR` with blanks from splitting, like `$t`.
     let quoted = |lines: &[String]| {
         lines
@@ -12035,11 +12062,12 @@ fn cron_upsert_script_at(
     };
     Ok(format!(
         "{CRON_PATH_SETUP}{CRON_LOCK_SETUP}{CRON_TMP_SETUP}\
-         x=$(mktemp) || exit 1; y=$(mktemp) || exit 1; \
-         trap 'IFS=; rm -f $t $u $e $x $y' EXIT; {}{}{} <$t >$u || exit 1; \
-         printf '%s\\n' {} >>$u || exit 1; cat <$x >>$u || exit 1; \
-         printf '%s\\n' {} >>$u || exit 1; cat <$y >>$u || exit 1; \
-         printf '%s\\n' {} >>$u || exit 1; crontab - <$u",
+         x=$(mktemp) || exit 1; y=$(mktemp) || exit 1; v=$(mktemp) || exit 1; \
+         trap 'IFS=; rm -f $t $u $e $x $y $v' EXIT; {}{}{} <$t >$u || exit 1; \
+         cat <$u >$t || exit 1; \
+         printf '%s\\n' {} >>$t || exit 1; cat <$x >>$t || exit 1; \
+         printf '%s\\n' {} >>$t || exit 1; cat <$y >>$t || exit 1; \
+         printf '%s\\n' {} >>$t || exit 1; cat <$v >>$t || exit 1; crontab - <$t",
         cron_read_current(": >$t"),
         heal_guard.map_or_else(String::new, |expect_present| {
             cron_heal_guard(m, expect_present)
@@ -19461,8 +19489,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn cron_command_runs_under_bin_sh_not_the_crontab_shell() {
-        // The block is appended at the END of the user's crontab,
-        // so environment assignments above it apply to our job —
+        // Environment assignments above the block in the user's
+        // crontab apply to our job —
         // including `SHELL=`. A crontab whose jobs are written for
         // fish/csh (`SHELL=/usr/bin/fish`) ran this command's POSIX
         // syntax (`PATH=...; export`, `$(date ...)`, `[ ... ] &&`)
@@ -19523,7 +19551,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn cron_guard_clock_ignores_crontab_tz() {
-        // The block is appended at the END of the user's crontab,
+        // Environment assignments above the block apply to it,
         // so a `TZ=` assignment above it is in the job's
         // environment. Neither cron implementation schedules by
         // `TZ` (cronie schedules by `CRON_TZ`, the Vixie-derived
@@ -20257,7 +20285,7 @@ mod tests {
             script[CRON_PATH_SETUP.len()..].starts_with("lk=/tmp/openrecorder-crontab-"),
             "{script}"
         );
-        assert!(script.ends_with("crontab - <$u"), "{script}");
+        assert!(script.ends_with("crontab - <$t"), "{script}");
         // No double quotes anywhere in the script — the default
         // `run_argv` naive quoting round-trips it unchanged.
         assert!(!script.contains('"'), "{script}");
@@ -20687,6 +20715,132 @@ mod tests {
         .unwrap();
         let text = run_script(&cron_remove_script(&m));
         assert_eq!(text, "0 0 * * * /usr/bin/user-backup\n", "{text:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_upsert_keeps_block_position_so_env_scope_is_unchanged() {
+        // Environment assignments in a crontab apply to the jobs
+        // BELOW them. Replacing a block by deleting it and
+        // appending the new one at the end of the crontab moved
+        // it under every assignment that used to sit below it —
+        // a `DISPLAY=`/`CRON_TZ=`/`PATH=` the user wrote for
+        // their own later jobs suddenly applied to the macro
+        // job after a heal/re-schedule (wrong display, firing
+        // zone, or tool lookup), with no edit by the user. The
+        // replacement block must land where the replaced one
+        // stood; only a first install appends at the end.
+        let dir = tmpdir("cron_block_position");
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cron_file = dir.join("crontab.txt");
+        let stub = bin.join("crontab");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null || exit 1; else cat > \"$CRON_FILE.tmp\" && mv \"$CRON_FILE.tmp\" \"$CRON_FILE\"; fi\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let run_script = |script: &str| {
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = std::process::Command::new("sh")
+                .args(["-c", script])
+                .env("PATH", path)
+                .env("CRON_FILE", &cron_file)
+                .status()
+                .unwrap();
+            assert!(status.success(), "script failed: {script}");
+            fs::read_to_string(&cron_file).unwrap_or_default()
+        };
+        let m = entry(Frequency::Daily);
+        let marker = cron_marker(&m);
+        let script = cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap();
+        let pos = |text: &str, needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {text}"))
+        };
+
+        // Existing block above a user assignment + job: the
+        // replacement stays above both, on the first upsert and
+        // on a re-upsert (heal).
+        fs::write(
+            &cron_file,
+            format!(
+                "DISPLAY=:0\n\
+                 # openrecorder-begin: {marker}\n\
+                 30 14 * * * '/bin/old'\n\
+                 # openrecorder-end: {marker}\n\
+                 DISPLAY=:99\n\
+                 0 0 * * * /usr/bin/user-job\n"
+            ),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let text = run_script(&script);
+            assert_eq!(text.matches("openrecorder-begin").count(), 1, "{text}");
+            assert!(!text.contains("'/bin/old'"), "stale job kept: {text}");
+            assert!(
+                pos(&text, "DISPLAY=:0") < pos(&text, "openrecorder-begin"),
+                "{text}"
+            );
+            assert!(
+                pos(&text, "'/tmp/macros/test.mcr'") < pos(&text, "DISPLAY=:99"),
+                "block moved under the assignment below it: {text}"
+            );
+            assert!(
+                pos(&text, "DISPLAY=:99") < pos(&text, "/usr/bin/user-job"),
+                "{text}"
+            );
+        }
+
+        // Duplicate blocks: the replacement takes the FIRST
+        // block's position, the second is removed, and the user
+        // lines between/after them keep their order.
+        fs::write(
+            &cron_file,
+            format!(
+                "# openrecorder-begin: {marker}\n\
+                 30 14 * * * '/bin/old'\n\
+                 # openrecorder-end: {marker}\n\
+                 DISPLAY=:99\n\
+                 # openrecorder-begin: {marker}\n\
+                 30 14 * * * '/bin/old2'\n\
+                 # openrecorder-end: {marker}\n\
+                 0 0 * * * /usr/bin/user-job\n"
+            ),
+        )
+        .unwrap();
+        let text = run_script(&script);
+        assert_eq!(text.matches("openrecorder-begin").count(), 1, "{text}");
+        assert!(!text.contains("'/bin/old"), "stale job kept: {text}");
+        assert!(
+            pos(&text, "'/tmp/macros/test.mcr'") < pos(&text, "DISPLAY=:99"),
+            "{text}"
+        );
+        assert!(
+            pos(&text, "DISPLAY=:99") < pos(&text, "/usr/bin/user-job"),
+            "{text}"
+        );
+
+        // No existing block: first install still appends at the
+        // end, after the user's lines.
+        fs::write(&cron_file, "DISPLAY=:99\n0 0 * * * /usr/bin/user-job\n").unwrap();
+        let text = run_script(&script);
+        assert_eq!(text.matches("openrecorder-begin").count(), 1, "{text}");
+        assert!(
+            pos(&text, "/usr/bin/user-job") < pos(&text, "openrecorder-begin"),
+            "{text}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
