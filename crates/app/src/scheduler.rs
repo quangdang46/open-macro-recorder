@@ -10800,7 +10800,8 @@ fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
 // that can keep the agent from loading, a throttling /
 // resource-limit key that can delay or kill the job, or an
 // execution-environment key that changes its priority, stdio,
-// file-creation mask, identity or root) is
+// file-creation mask, identity, group list, I/O priority or
+// root) is
 // drift; a disabled agent is user intent; anything unparseable
 // (garbage, a binary plist, an oversized file) is unknown and
 // trusts the recorded marker.
@@ -10820,7 +10821,7 @@ const LAUNCHD_PLIST_PROBE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// [`plist_activation_or_restriction_is_inert`]) is preserved
 /// like a user key, while an activating/restricting spelling is
 /// drift and is dropped.
-const LAUNCHD_OWNED_KEYS: [&str; 34] = [
+const LAUNCHD_OWNED_KEYS: [&str; 39] = [
     "Label",
     "Program",
     "ProgramArguments",
@@ -10863,13 +10864,18 @@ const LAUNCHD_OWNED_KEYS: [&str; 34] = [
     // `Nice` changes the job's scheduling priority, the
     // `Standard*Path` keys redirect its stdio to files,
     // `Umask` changes the permissions of files it creates,
-    // `UserName`/`GroupName` name a different execution
-    // identity, and `RootDirectory` chroots it before
-    // running. Only `Nice` 0, the default priority, is a
-    // proven inert spelling (see
+    // `UserName`/`GroupName` and `UID`/`GID` name a
+    // different execution identity, `InitGroups=false` skips
+    // initialising its group list,
+    // `LowPriorityIO`/`LowPriorityBackgroundIO` demote its
+    // filesystem I/O, and `RootDirectory` chroots it before
+    // running. Only `Nice` 0, `InitGroups` true (the
+    // documented defaults) and the low-priority-I/O keys
+    // false are proven inert spellings (see
     // [`plist_activation_or_restriction_is_inert`]); no
     // documented default makes a stdio path, a umask value,
-    // a user/group name or a root directory provably inert.
+    // a user/group name or numeric id, or a root directory
+    // provably inert.
     "Nice",
     "StandardInPath",
     "StandardOutPath",
@@ -10878,6 +10884,11 @@ const LAUNCHD_OWNED_KEYS: [&str; 34] = [
     "UserName",
     "GroupName",
     "RootDirectory",
+    "UID",
+    "GID",
+    "InitGroups",
+    "LowPriorityIO",
+    "LowPriorityBackgroundIO",
     // Extra launch triggers: beside the canonical calendar /
     // interval trigger these fire the macro at unscheduled
     // times (a watched path changes, a queue directory becomes
@@ -11033,7 +11044,10 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
 /// listed limit can kill or starve the macro, and a generous
 /// value cannot be proven generous enough), `Nice` as 0 (the
 /// default scheduling priority; any other value reprioritises
-/// the job), an empty `Sockets`
+/// the job), `InitGroups` as `true` (the documented default;
+/// `false` skips initialising the group list),
+/// `LowPriorityIO`/`LowPriorityBackgroundIO` as `false` (true
+/// demotes the job's filesystem I/O), an empty `Sockets`
 /// dict, a `MachServices` dict whose entries are all `false`
 /// (an entry must be true or a dict to be advertised), a
 /// `LaunchEvents` dict whose event streams are all empty
@@ -11043,11 +11057,13 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
 /// would also load the agent there), and empty
 /// `LimitLoadFrom*` exclusions. `LimitLoadToHosts` has no inert
 /// spelling (an empty list applies to no host), and neither
-/// do the stdio-path, `Umask`, `UserName`/`GroupName` or
-/// `RootDirectory` keys: no documented default makes a path
-/// (empty included — launchd would have to open or create
-/// it), a file-creation mask, a named identity or a chroot
-/// root provably the canonical registration's. A non-empty
+/// do the stdio-path, `Umask`, `UserName`/`GroupName`,
+/// `UID`/`GID` or `RootDirectory` keys: no documented
+/// default makes a path (empty included — launchd would have
+/// to open or create it), a file-creation mask, a named or
+/// numeric identity (no id is provably the submitting
+/// user's; 0 is root/wheel) or a chroot root provably the
+/// canonical registration's. A non-empty
 /// `LimitLoadToHardware` restricts to the listed hardware
 /// whether or not this machine matches — the probe cannot prove
 /// it does. Any other shape, malformed ones included, is not
@@ -11069,8 +11085,12 @@ fn plist_activation_or_restriction_is_inert(key: &str, value: &PlistValue) -> Op
             matches!(value, PlistValue::Dict(dict) if dict.is_empty())
         }
         "Nice" => matches!(value, PlistValue::Int(0)),
+        "InitGroups" => matches!(value, PlistValue::Bool(true)),
+        "LowPriorityIO" | "LowPriorityBackgroundIO" => {
+            matches!(value, PlistValue::Bool(false))
+        }
         "StandardInPath" | "StandardOutPath" | "StandardErrorPath" | "Umask" | "UserName"
-        | "GroupName" | "RootDirectory" => false,
+        | "GroupName" | "RootDirectory" | "UID" | "GID" => false,
         "Sockets" => matches!(value, PlistValue::Dict(dict) if dict.is_empty()),
         "MachServices" => matches!(
             value,
@@ -11153,7 +11173,8 @@ fn plist_owned_matches(entries: &[PlistEntry], canonical: &[PlistEntry]) -> bool
     // agent from ever loading, a throttling
     // `ThrottleInterval`/`ProcessType` or a resource limit can
     // delay or kill the job, and a non-zero `Nice`, a stdio
-    // path, a `Umask`, a named user/group or a
+    // path, a `Umask`, a named or numeric user/group
+    // identity, `InitGroups=false`, low-priority I/O or a
     // `RootDirectory` changes the environment it runs in, all
     // while the calendar trigger beside it reads current.
     if entries.iter().any(|entry| {
@@ -11252,7 +11273,8 @@ fn plist_calendar_matches(got: &PlistValue, want: &PlistValue) -> bool {
 /// a sole proven-inert demand-activation/load-restriction/
 /// throttling/execution-environment entry (`RunAtLoad=false`,
 /// `OnDemand=true`, an `Aqua`-only session restriction, an
-/// empty `Sockets` dict, `ProcessType=Standard`, `Nice=0`):
+/// empty `Sockets` dict, `ProcessType=Standard`, `Nice=0`,
+/// `InitGroups=true`, `LowPriorityIO=false`):
 /// it changes nothing about when or how the macro runs, so
 /// healing an unrelated drift must not delete
 /// it. A duplicated
@@ -23461,6 +23483,15 @@ mod tests {
             ),
             // `Nice` 0 is the default scheduling priority.
             ("Nice zero", "<key>Nice</key><integer>0</integer>"),
+            // `InitGroups` defaults to true (initialise the
+            // group list), and the low-priority-I/O keys are
+            // off unless set true.
+            ("InitGroups true", "<key>InitGroups</key><true/>"),
+            ("LowPriorityIO false", "<key>LowPriorityIO</key><false/>"),
+            (
+                "LowPriorityBackgroundIO false",
+                "<key>LowPriorityBackgroundIO</key><false/>",
+            ),
             ("empty Sockets", "<key>Sockets</key><dict/>"),
             ("empty MachServices", "<key>MachServices</key><dict/>"),
             (
@@ -23839,6 +23870,101 @@ mod tests {
                     "<key>RootDirectory</key><string></string></dict></plist>",
                 ),
             ),
+            // Numeric identity and I/O-priority keys beside the
+            // trigger: `UID`/`GID` name the execution identity
+            // numerically (0 is root/wheel; no value is provably
+            // the submitting user's, so none is exempt, exactly
+            // like `UserName`/`GroupName` above),
+            // `InitGroups=false` skips initialising the group
+            // list (the documented default is true), and
+            // `LowPriorityIO`/`LowPriorityBackgroundIO` true
+            // demote the job's filesystem I/O. Malformed
+            // spellings are not proven inert either.
+            (
+                "UID root",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>UID</key><integer>0</integer></dict></plist>",
+                ),
+            ),
+            (
+                "UID 501",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>UID</key><integer>501</integer></dict></plist>",
+                ),
+            ),
+            (
+                "UID not an integer",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>UID</key><string>501</string></dict></plist>",
+                ),
+            ),
+            (
+                "GID wheel",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>GID</key><integer>0</integer></dict></plist>",
+                ),
+            ),
+            (
+                "GID staff",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>GID</key><integer>20</integer></dict></plist>",
+                ),
+            ),
+            (
+                "GID not an integer",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>GID</key><string>20</string></dict></plist>",
+                ),
+            ),
+            (
+                "InitGroups false",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>InitGroups</key><false/></dict></plist>",
+                ),
+            ),
+            (
+                "InitGroups not a boolean",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>InitGroups</key><string>true</string></dict></plist>",
+                ),
+            ),
+            (
+                "LowPriorityIO true",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LowPriorityIO</key><true/></dict></plist>",
+                ),
+            ),
+            (
+                "LowPriorityIO not a boolean",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LowPriorityIO</key><integer>1</integer></dict></plist>",
+                ),
+            ),
+            (
+                "LowPriorityBackgroundIO true",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LowPriorityBackgroundIO</key><true/></dict></plist>",
+                ),
+            ),
+            (
+                "LowPriorityBackgroundIO not a boolean",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LowPriorityBackgroundIO</key><string>false</string>\
+                     </dict></plist>",
+                ),
+            ),
             // Demand-activation keys fire the macro when a socket
             // connects or a Mach service is looked up, exactly
             // like the extra triggers above.
@@ -24126,6 +24252,9 @@ mod tests {
                  <key>ProcessType</key><string>Standard</string>\
                  <key>SoftResourceLimits</key><dict/>\
                  <key>Nice</key><integer>0</integer>\
+                 <key>InitGroups</key><true/>\
+                 <key>LowPriorityIO</key><false/>\
+                 <key>LowPriorityBackgroundIO</key><false/>\
                  <key>LimitLoadToSessionType</key><string>Aqua</string>\
                  <key>LaunchEvents</key><dict>\
                  <key>com.apple.notifyd.matching</key><dict/></dict>\
@@ -24197,6 +24326,18 @@ mod tests {
         );
         assert!(
             healed.contains("<key>Nice</key><integer>0</integer>"),
+            "{healed}"
+        );
+        assert!(
+            healed.contains("<key>InitGroups</key><true/>"),
+            "{healed}"
+        );
+        assert!(
+            healed.contains("<key>LowPriorityIO</key><false/>"),
+            "{healed}"
+        );
+        assert!(
+            healed.contains("<key>LowPriorityBackgroundIO</key><false/>"),
             "{healed}"
         );
         assert!(
@@ -24384,6 +24525,53 @@ mod tests {
             "UserName",
             "GroupName",
             "RootDirectory",
+        ] {
+            assert!(!rehealed.contains(key), "{key} survived: {rehealed}");
+        }
+        assert!(
+            rehealed.contains("<key>WorkingDirectory</key><string>/tmp</string>"),
+            "{rehealed}"
+        );
+        assert_eq!(
+            launchd_plist_drift(rehealed.as_bytes(), &m, &env.exe, None),
+            LaunchdPlistDrift::Match
+        );
+
+        // Numeric-identity and I/O-priority spellings alone are
+        // proven drift the same way: a `UID`/`GID` identity,
+        // `InitGroups=false` and low-priority I/O change how
+        // the macro runs — the next write heals them all away
+        // instead of preserving them as user keys, while the
+        // genuine user keys survive.
+        let demoted = rehealed
+            .replace(
+                "<key>InitGroups</key><true/>",
+                "<key>InitGroups</key><false/>",
+            )
+            .replace(
+                "<key>LowPriorityIO</key><false/>",
+                "<key>LowPriorityIO</key><true/>",
+            )
+            .replace(
+                "<key>LowPriorityBackgroundIO</key><false/>",
+                "<key>LowPriorityBackgroundIO</key><true/>",
+            )
+            .replace(
+                "</dict></plist>",
+                "<key>UID</key><integer>0</integer>\
+                 <key>GID</key><integer>20</integer>\
+                 </dict></plist>",
+            );
+        assert_ne!(demoted, rehealed);
+        fs::write(&plist_path, &demoted).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
+        let rehealed = fs::read_to_string(&plist_path).unwrap();
+        for key in [
+            "UID",
+            "GID",
+            "InitGroups",
+            "LowPriorityIO",
+            "LowPriorityBackgroundIO",
         ] {
             assert!(!rehealed.contains(key), "{key} survived: {rehealed}");
         }
