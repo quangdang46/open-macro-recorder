@@ -1742,7 +1742,10 @@ pub(crate) fn ensure_config_dir(dir: &Path) -> io::Result<()> {
 /// re-checked against the named entry, so a swap between the
 /// check and the chmod cannot redirect it. Owner read/write
 /// bits are preserved, so a read-only directory stays
-/// read-only; the one owner bit restored is execute, without
+/// read-only (the one exception is
+/// [`restore_owner_write_for_missing_entry`], where an entry
+/// that must be created inside is missing); the one owner
+/// bit restored here is execute, without
 /// which the owner cannot reach anything inside the leaf at
 /// all — a trial leaf that lost it (stray recursive chmod,
 /// backup restore) made even an existing marker answer EACCES
@@ -1757,7 +1760,7 @@ pub(crate) fn ensure_config_dir(dir: &Path) -> io::Result<()> {
 pub(crate) fn ensure_owner_only_dir(dir: &Path, owned_leaf_names: &[&str]) -> io::Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(md) if md.file_type().is_dir() => {
-            tighten_owner_only_dir_mode(dir, &md, owned_leaf_names);
+            tighten_owner_only_dir_mode(dir, &md, owned_leaf_names, false);
             Ok(())
         }
         // Symlink (followed, as `create_dir_all` always did),
@@ -1805,7 +1808,7 @@ fn create_owner_only_dir(dir: &Path, owned_leaf_names: &[&str]) -> io::Result<()
                 if is_leaf {
                     if let Ok(md) = fs::symlink_metadata(path) {
                         if md.file_type().is_dir() {
-                            tighten_owner_only_dir_mode(path, &md, owned_leaf_names);
+                            tighten_owner_only_dir_mode(path, &md, owned_leaf_names, false);
                         }
                     }
                 }
@@ -1816,10 +1819,67 @@ fn create_owner_only_dir(dir: &Path, owned_leaf_names: &[&str]) -> io::Result<()
     Ok(())
 }
 
+/// Restore the owner write bit on an existing app-owned
+/// directory, but only while `entry_name` inside it is
+/// missing and must be created there.
+///
+/// [`ensure_owner_only_dir`] deliberately preserves owner
+/// read/write, so a read-only leaf stays read-only — fine
+/// while the entry it holds exists and is only stat-ed (the
+/// trial marker), but with the entry missing the exclusive
+/// create answers EACCES and, on the trial path, startup
+/// panics on every launch. Exactly that case restores owner
+/// write (execute restored and group/other stripped in the
+/// same pass, owner read preserved) under the same guards
+/// as the tightening: a real directory with an owned leaf
+/// name, owned by the effective user, never through a
+/// symlink and never an unrelated directory. An entry that
+/// exists in any form — regular file, directory, dangling
+/// symlink — keeps the leaf read-only. Best-effort, like the
+/// tightening; off unix this is a no-op.
+pub(crate) fn restore_owner_write_for_missing_entry(
+    dir: &Path,
+    owned_leaf_names: &[&str],
+    entry_name: &str,
+) {
+    #[cfg(unix)]
+    {
+        let Ok(named) = fs::symlink_metadata(dir) else {
+            return;
+        };
+        if !named.file_type().is_dir() {
+            return;
+        }
+        // Heal execute first so the entry check below can
+        // stat through the leaf at all.
+        tighten_owner_only_dir_mode(dir, &named, owned_leaf_names, false);
+        match fs::symlink_metadata(dir.join(entry_name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            _ => return,
+        }
+        if let Ok(named) = fs::symlink_metadata(dir) {
+            if named.file_type().is_dir() {
+                tighten_owner_only_dir_mode(dir, &named, owned_leaf_names, true);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, owned_leaf_names, entry_name);
+    }
+}
+
 /// Best-effort strip of group/other access from an existing
 /// app-owned directory, restoring a missing owner execute
-/// bit; see [`ensure_owner_only_dir`] for the guards.
-fn tighten_owner_only_dir_mode(dir: &Path, named: &fs::Metadata, owned_leaf_names: &[&str]) {
+/// bit (and owner write too when `restore_owner_write`, for
+/// [`restore_owner_write_for_missing_entry`]); see
+/// [`ensure_owner_only_dir`] for the guards.
+fn tighten_owner_only_dir_mode(
+    dir: &Path,
+    named: &fs::Metadata,
+    owned_leaf_names: &[&str],
+    restore_owner_write: bool,
+) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1834,9 +1894,11 @@ fn tighten_owner_only_dir_mode(dir: &Path, named: &fs::Metadata, owned_leaf_name
         if named.uid() != euid {
             return;
         }
-        // Owner read/write preserved, owner execute restored,
-        // group/other stripped.
-        let healed = |mode: u32| (mode & 0o700) | 0o100;
+        // Owner read preserved, owner execute restored (and
+        // owner write too when the caller must create a
+        // missing entry inside), group/other stripped.
+        let restored = if restore_owner_write { 0o300 } else { 0o100 };
+        let healed = |mode: u32| (mode & 0o700) | restored;
         let mode = named.permissions().mode() & 0o777;
         if healed(mode) == mode {
             return;
@@ -1886,7 +1948,7 @@ fn tighten_owner_only_dir_mode(dir: &Path, named: &fs::Metadata, owned_leaf_name
     }
     #[cfg(not(unix))]
     {
-        let _ = (dir, named, owned_leaf_names);
+        let _ = (dir, named, owned_leaf_names, restore_owner_write);
     }
 }
 
@@ -9764,6 +9826,78 @@ mod tests {
         save_settings_to(&unrelated.join(SETTINGS_FILE), &Settings::default()).unwrap();
         assert_eq!(mode(&unrelated), 0o755, "unrelated dir was chmod-ed");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The missing-entry write heal must keep every guard the
+    /// owner-only tightening has: only an app-owned real
+    /// directory with the entry actually missing gets its
+    /// owner write bit back. An existing entry (even a
+    /// dangling symlink), a symlinked leaf, and an unrelated
+    /// directory all stay read-only.
+    #[cfg(unix)]
+    #[test]
+    fn owner_write_heal_for_missing_entry_respects_guards() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+        let root = std::env::temp_dir().join(format!(
+            "openrecorder-engine-test-{}-write-heal-guards",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let heal = |dir: &Path| {
+            restore_owner_write_for_missing_entry(dir, &[APP_DIR_NAME], "config.ini");
+        };
+        let read_only_leaf = |parent: &str| {
+            let dir = root.join(parent).join(APP_DIR_NAME);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+
+        // Missing entry: owner write restored, owner read kept.
+        let missing = read_only_leaf("missing");
+        fs::set_permissions(&missing, fs::Permissions::from_mode(0o500)).unwrap();
+        heal(&missing);
+        assert_eq!(mode(&missing), 0o700, "missing-entry leaf not healed");
+
+        // Existing entry: a read-only leaf stays read-only.
+        let existing = read_only_leaf("existing");
+        fs::write(existing.join("config.ini"), "marker").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o500)).unwrap();
+        heal(&existing);
+        assert_eq!(mode(&existing), 0o500, "existing-entry leaf was chmod-ed");
+
+        // A dangling symlink entry still counts as existing:
+        // creating its target needs write on the target's
+        // parent, not on this leaf.
+        let dangling = read_only_leaf("dangling");
+        std::os::unix::fs::symlink(root.join("no-such-target.ini"), dangling.join("config.ini"))
+            .unwrap();
+        fs::set_permissions(&dangling, fs::Permissions::from_mode(0o500)).unwrap();
+        heal(&dangling);
+        assert_eq!(mode(&dangling), 0o500, "dangling-entry leaf was chmod-ed");
+
+        // A symlinked leaf keeps its target's mode.
+        let target = root.join("shared-target");
+        fs::create_dir_all(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o500)).unwrap();
+        let link_parent = root.join("linked");
+        fs::create_dir_all(&link_parent).unwrap();
+        let link = link_parent.join(APP_DIR_NAME);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        heal(&link);
+        assert_eq!(mode(&target), 0o500, "symlink target was chmod-ed");
+
+        // An unrelated directory is never chmod-ed.
+        let unrelated = root.join("unrelated");
+        fs::create_dir_all(&unrelated).unwrap();
+        fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o500)).unwrap();
+        heal(&unrelated);
+        assert_eq!(mode(&unrelated), 0o500, "unrelated dir was chmod-ed");
+
+        for dir in [&missing, &existing, &dangling, &target, &unrelated] {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

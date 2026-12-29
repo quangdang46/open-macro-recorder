@@ -1138,10 +1138,13 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     // directory — and a leaf that lost its owner execute bit
     // has it restored, so permission damage degrades to a
     // healed leaf instead of a startup panic), ancestors
-    // capped at `0755`. The marker's
-    // timestamps are the trial state, so another local user
-    // must not be able to traverse in and reach it, exactly
-    // like the config directory's stores.
+    // capped at `0755`. A read-only leaf stays read-only
+    // while its marker exists, but with no marker inside it
+    // the owner write bit is restored too, or the marker
+    // create below would panic startup on every launch. The
+    // marker's timestamps are the trial state, so another
+    // local user must not be able to traverse in and reach
+    // it, exactly like the config directory's stores.
     settings_store::ensure_owner_only_dir(dir, &[TRIAL_APP_GUID, TRIAL_DIR_NAME]).unwrap_or_else(
         |e| {
             panic!(
@@ -1149,6 +1152,11 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
                 dir.display()
             )
         },
+    );
+    settings_store::restore_owner_write_for_missing_entry(
+        dir,
+        &[TRIAL_APP_GUID, TRIAL_DIR_NAME],
+        TRIAL_MARKER_NAME,
     );
     if !dir_preexisting {
         mark_dir_hidden(dir);
@@ -2518,6 +2526,58 @@ mod tests {
                     fs::metadata(&marker).unwrap().modified().unwrap(),
                     mtime_before,
                     "{tag}: healing moved the trial start"
+                );
+            }
+            // Restore full access so cleanup can remove the tree
+            // on a non-root test host too.
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trial_read_only_leaf_without_marker_heals_write_instead_of_panicking() {
+        // A read-only trial leaf is fine while a marker exists
+        // (the trial answer is read by stat, and the leaf stays
+        // read-only — pinned above), but with NO marker inside
+        // it the exclusive marker create answers EACCES and
+        // startup panics through the fatal boundary on every
+        // launch: the leaf was pre-created or restored without
+        // its marker, or the marker was removed, and then a
+        // stray recursive chmod / backup restore dropped the
+        // owner write bit. The leaf is app-owned and the owner
+        // can still chmod it, so exactly when the marker entry
+        // is missing the owner write bit must be restored
+        // best-effort (owner read preserved, execute restored,
+        // group/other stripped in the same pass) and the fresh
+        // marker created. Root masks EACCES, so this pins the
+        // healed modes and the created marker.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+        let base = trial_test_dir("read-only-leaf-no-marker");
+        for (tag, leaf, before, after) in [
+            ("read-only", TRIAL_APP_GUID, 0o500, 0o700),
+            ("lost-w-and-x", TRIAL_DIR_NAME, 0o400, 0o700),
+            ("execute-only", TRIAL_APP_GUID, 0o100, 0o300),
+            ("no-access", TRIAL_DIR_NAME, 0o000, 0o300),
+            ("wide-read-only", TRIAL_APP_GUID, 0o555, 0o700),
+        ] {
+            let dir = base.join(tag).join(leaf);
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(before)).unwrap();
+            for run in 0..2 {
+                let left = trial_days_left_in(&dir, 40, Local::now().naive_local());
+                assert!((39..=40).contains(&left), "{tag} run {run} left={left}");
+                assert_eq!(
+                    mode(&dir),
+                    after,
+                    "{tag} run {run}: leaf write bit not healed"
+                );
+                assert_eq!(
+                    mode(&dir.join(TRIAL_MARKER_NAME)),
+                    0o600,
+                    "{tag} run {run}: fresh marker not owner-only"
                 );
             }
             // Restore full access so cleanup can remove the tree
