@@ -563,7 +563,16 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
             };
             if let Some(flag) = stray_flag {
                 if let Some(next) = argv.get(i + 1).and_then(|v| v.to_str()) {
-                    let next = next.trim();
+                    // Judge the spelling the positional will carry:
+                    // path arguments strip one surrounding quote
+                    // pair, so `--hideplaybox "false"` lands as the
+                    // positional `false` and must trip this guard
+                    // exactly like the unquoted token (only one
+                    // pair goes — `""false""` stays a quoted name).
+                    let next = app::cli::strip_surrounding_quote_pair(OsStr::new(next.trim()))
+                        .to_str()
+                        .unwrap_or_default()
+                        .trim();
                     if ["true", "false", "1", "0", "yes", "no", "on", "off"]
                         .iter()
                         .any(|spelling| next.eq_ignore_ascii_case(spelling))
@@ -2244,6 +2253,45 @@ mod tests {
                 a.input
             );
         }
+    }
+
+    #[test]
+    fn quoted_space_bool_value_is_not_the_input() {
+        // Path arguments strip one surrounding quote pair, so a
+        // quoted space-form boolean value (`--hideplaybox "false"`,
+        // copied from a script or task definition) lands as the
+        // positional `false` — the stray-value guard must judge the
+        // unquoted spelling too, or it silently becomes the input
+        // (compiling a same-named file with the flag SET, the
+        // opposite of what was asked; `--force "false"` likewise
+        // skips the overwrite prompt).
+        for parts in [
+            vec!["--hideplaybox", "\"false\"", "-o", "out.exe"],
+            vec!["--licensed", "\"0\"", "-o", "out.exe"],
+            vec!["--blockinput", "\" TRUE \"", "-o", "out.exe"],
+        ] {
+            let err = parse(&parts).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("=true/=false"), "{parts:?}: {msg}");
+            assert!(msg.contains("missing <input.mcr>"), "{parts:?}: {msg}");
+        }
+        let err = parse(&["--force", "\"false\"", "-o", "out.exe"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("`--force` does not take a value"), "{msg}");
+        assert!(msg.contains("missing <input.mcr>"), "{msg}");
+        // With the real input after it, the stray token — not the
+        // input — is the extra argument named, unquoted.
+        let err = parse(&["--hideplaybox", "\"false\"", "in.mcr", "-o", "out.exe"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unexpected extra argument `false`"), "{msg}");
+        assert!(msg.contains("=false"), "{msg}");
+        // Only ONE pair goes: a double-quoted token names a file
+        // literally named `"false"` and still parses as the input,
+        // as does a quoted `false` after `--`.
+        let a = args_of(parse(&["--hideplaybox", "\"\"false\"\"", "-o", "out.exe"]).unwrap());
+        assert_eq!(a.input, PathBuf::from("\"false\""));
+        let a = args_of(parse(&["--hideplaybox", "-o", "out.exe", "--", "\"false\""]).unwrap());
+        assert_eq!(a.input, PathBuf::from("false"));
     }
 
     #[test]
