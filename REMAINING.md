@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  dd9f208a, targeted green `-j1` flock on merged head:
+  app lib cron_ 35/0, engine lib warning_gate 18/0;
+  both slices fail-first): cron-consumed directives
+  (CRON_TZ/RANDOM_DELAY/SHELL/PATH/MAILTO) planted
+  before the job line inside the managed crontab block
+  read as current and survived heals, firing in the
+  wrong zone/delayed/under the wrong interpreter;
+  proven drift now heals, inert spellings, after-job
+  lines and all outside-block content preserved.
+  WarningGate occurrence counts grew unboundedly across
+  re-arms (512 cap never engaged) and could overflow-
+  panic in the warning tail; counts are now capped with
+  forgotten-identity eviction and saturating increments.
+  Residuals: other cron-consumed names (MAILFROM etc.)
+  unowned, Linux pending-warning stash uncapped if
+  never drained, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   16977224, targeted green `-j1` flock on merged head:
   app lib launchd 12/0, engine lib type_text 48/0; both
   slices fail-first): remaining documented launchd keys
