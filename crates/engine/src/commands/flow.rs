@@ -1879,7 +1879,11 @@ mod tests {
         // matching (GOTO becomes a no-op). LABEL is a prefix payload
         // and GOTO a re-joined raw last field; pin that the two
         // spellings agree for separator / trailing-colon / padded /
-        // ignorable-tail names, not just plain ones.
+        // ignorable-tail names, not just plain ones. The dialogs
+        // also accept an interior NUL, NBSP/tab padding, an
+        // ignorable-only name and the literal escape spellings
+        // (` :: `, `{#crlf#}` — raw fields, never unescaped), so
+        // those pair spellings are pinned here too.
         use crate::command::{EditDialogFields, GotoDialogFields, LabelDialogFields};
         fn label_name(cmd: &dyn MacroCommand) -> String {
             match cmd.edit_dialog_fields() {
@@ -1893,7 +1897,20 @@ mod tests {
                 other => panic!("expected Goto fields, got {other:?}"),
             }
         }
-        for name in ["step : one", "a :", ":", " pad ", "a :\u{200b}", ""] {
+        for name in [
+            "step : one",
+            "a :",
+            ":",
+            " pad ",
+            "a :\u{200b}",
+            "",
+            "a\0b",
+            "\u{a0}pad\u{a0}",
+            "\tpad\t",
+            "\u{200b}",
+            "a :: b",
+            "{#crlf#}",
+        ] {
             let mut label = LabelCommand {
                 label_name: "old".into(),
             };
