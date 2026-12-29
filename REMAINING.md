@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  e72c6249, targeted green `-j1` flock on merged head:
+  engine mcr_roundtrip_losses 15/0, ui config_dir
+  6/0; both slices fail-first): long (>512) caption/
+  clipboard values with both an interior blocked
+  separator and a trailing overlapping separator
+  reloaded as a different window/text because the
+  long writer tried only literal/right-greedy
+  encodings; it now also tries mixed DP encodings,
+  each used only when parse-back reloads exact
+  (bare literal " :: " confirmed format-inherent).
+  UI-first writes (launcher store/settings, fallback
+  log, form-size file) minted the app config dir
+  0755; they now ensure it owner-only 0700 like the
+  engine (symlink targets/unrelated dirs never
+  chmod-ed). Residuals: app scheduler store still
+  create_dir_all config parent, trial data-local
+  dir traversable, culture strip not simulated,
+  DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   61417933, targeted `-j1` flock on merged head: engine
   mcr_roundtrip_losses 14/0, ui keyboard 11/0 Xvfb;
   broader ui dialogs_edit 251 passed / 3 failed, all 3
