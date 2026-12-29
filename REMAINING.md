@@ -6,6 +6,24 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-29 (merged head
+  065f5f2e, targeted green `-j1` flock on merged head:
+  app lib launchd 12/0, engine lib goto_ 17/0 +
+  label_goto_dialog_fields 1/0; launchd slice
+  fail-first): externally added launchd Nice (non-zero),
+  StandardIn/Out/ErrorPath, Umask, UserName/GroupName
+  and RootDirectory read as current and survived heals,
+  changing priority, stdio, permissions, identity or
+  root; proven drift now heals, Nice=0 preserved,
+  WorkingDirectory/EnvironmentVariables stay user keys.
+  GOTO/label audit clean (duplicate/missing/empty/case/
+  nesting/round-trip all pinned; 820-spelling probe, no
+  dialog-vs-playback mismatch), pin extended for
+  interior-NUL/NBSP/tab/escape-literal names. Residuals:
+  launchd UID/GID/InitGroups + LowPriorityIO family
+  unjudged, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
 - Audit slice merged 2026-12-29 (merged head 435f8f78,
   targeted green `-j1` flock on merged head: app lib
   launchd 12/0; slice fail-first): externally added
