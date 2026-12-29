@@ -806,6 +806,22 @@ pub(crate) fn reject_path_line_break(text: &str, focus: &'static str) -> Result<
     )
 }
 
+/// [`reject_name_line_break`] for any other single-line field
+/// (parameters, prompts, a date format, a label, a connection
+/// name, a URL): the same silent rewrite would store a different
+/// value than the one entered or picked. Callers gate this on
+/// [`SingleLineField::needs_representability_check`] so a stored
+/// break stays verbatim on an untouched OK, and trimmed fields
+/// pass their trimmed text so a break the trim removes anyway
+/// stays accepted like other padding.
+pub(crate) fn reject_field_line_break(
+    text: &str,
+    message: &'static str,
+    focus: &'static str,
+) -> Result<(), DialogReject> {
+    reject_name_line_break(text, message, focus)
+}
+
 /// Reject a literal NUL in a window caption / process name that
 /// can never match, for the OPEN FILE / TYPE ENVIRONMENT reason
 /// rather than a file-format one: as a middle field it

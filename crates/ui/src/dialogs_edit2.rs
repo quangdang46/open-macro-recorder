@@ -104,9 +104,9 @@ use crate::dialogs_edit1::{
     preserved_single_line_field, preserved_trimmed_field, process_combo_index_for_text,
     process_combo_refresh_index, process_names_for_dialog, raw_trailing_colon_preservable,
     reject_caption_line_break, reject_caption_nul, reject_caption_unrepresentable,
-    reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
-    reject_open_file_arguments_unrepresentable, reject_path_line_break,
-    reject_process_name_line_break,
+    reject_escaped_last_field_unrepresentable, reject_field_line_break, reject_field_separator,
+    reject_last_field_separator, reject_open_file_arguments_unrepresentable,
+    reject_path_line_break, reject_process_name_line_break,
     reject_set_clipboard_text_unrepresentable, reject_unmatchable_regex, single_line_text,
     text_has_line_break, window_combo_index_for_text, window_combo_refresh_index,
     window_titles_for_dialog, CaptionTail, DialogReject, EditDialogHooks, FocusField,
@@ -495,6 +495,11 @@ impl FileOpenDraft {
             reject_field_separator(&path.stored)?;
         }
         if params.needs_representability_check() {
+            reject_field_line_break(
+                &self.parameters_text,
+                "These parameters contain a line break, which the macro file format cannot store — they would change when the macro is saved and reloaded, launching with different parameters. Please remove the line break.",
+                "parameters",
+            )?;
             // The arguments anchor on the admin flag, so an
             // interior " : " reloads exact there (unlike the
             // filename above); only a flag-mimicking segment
@@ -1580,6 +1585,13 @@ impl SetClipDraft {
             normalized.clone()
         };
         let prompt = preserved_trimmed_field(&prev.prompt_text, &self.prompt_text);
+        if prompt.needs_representability_check() {
+            reject_field_line_break(
+                self.prompt_text.trim(),
+                "This prompt contains a line break, which the macro file format cannot store — the prompt would change when the macro is saved and reloaded. Please remove the line break.",
+                "prompt",
+            )?;
+        }
         // Judged against the prompt tail actually stored: a
         // trailing " :" and an overlapping " : : " reload exact
         // at the default prompt and at a changed one alike.
@@ -1862,6 +1874,13 @@ impl TypeDateDraft {
             });
         }
         let format = preserved_trimmed_field(&prev.text, &self.format_text);
+        if format.needs_representability_check() {
+            reject_field_line_break(
+                self.format_text.trim(),
+                "This date format contains a line break, which the macro file format cannot store — the format would change when the macro is saved and reloaded. Please remove the line break.",
+                "format",
+            )?;
+        }
         // Raw last field, loader re-joins the tail and the writer
         // carries a trailing " :" / lone ":" and shields a
         // trailing NUL (the trim above can expose one), so
@@ -4765,6 +4784,165 @@ mod tests {
                 format!("DELETE FILE : {stored}")
             );
         }
+    }
+
+    #[test]
+    fn single_line_fields_reject_line_breaks() {
+        // The remaining single-line fields silently mangled a real
+        // line break the same way the path/caption fields did:
+        // `single_line_text` rewrote `\n` to a space and stripped a
+        // lone `\r`, so OPEN FILE stored different parameters than
+        // entered (`--opt\rvalue` launched with `--optvalue`), the
+        // SET CLIPBOARD prompt joined its words, and a TYPE DATE
+        // format lost the break. Reject a freshly entered break in
+        // each, leaving the command untouched; the pasted-CRLF
+        // artefact (`\r` + the space substituted for `\n`) still
+        // collapses, a stored break stays verbatim on an untouched
+        // OK, and a break the dialog's trim removes anyway (the
+        // prompt/format ends) stays accepted like other padding.
+        for bad in ["--opt\rvalue", "--opt\nvalue", "--opt\r\nvalue", "--flag\r"] {
+            let cmd = shared(FileOpenCommand {
+                filename: "orig".into(),
+                arguments: "--orig".into(),
+                run_as_administrator: false,
+            });
+            assert!(
+                matches!(
+                    FileOpenDraft {
+                        path_text: "orig".into(),
+                        parameters_text: bad.into(),
+                        run_as_admin: false,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::MessageFocused {
+                        focus: "parameters",
+                        ..
+                    })
+                ),
+                "open parameters {bad:?} must be rejected"
+            );
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::FileOpen(ref f) if f.arguments == "--orig"
+            ));
+        }
+        for bad in ["Enter\rvalue:", "Enter\nvalue:", "Enter\r\nvalue:"] {
+            let cmd = shared(SetClipboardCommand::new("old"));
+            assert!(
+                matches!(
+                    SetClipDraft {
+                        clip_text: String::new(),
+                        prompt_for_value: true,
+                        prompt_text: bad.into(),
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::MessageFocused {
+                        focus: "prompt",
+                        ..
+                    })
+                ),
+                "clipboard prompt {bad:?} must be rejected"
+            );
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::SetClipboard(ref f)
+                    if f.prompt_text == "Please enter the text to store in clipboard:"
+            ));
+        }
+        for bad in ["yyyy\rMM", "yyyy\nMM", "yyyy\r\nMM"] {
+            let cmd = shared(TypeDateCommand::default());
+            assert!(
+                matches!(
+                    TypeDateDraft {
+                        format_text: bad.into()
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::MessageFocused {
+                        focus: "format",
+                        ..
+                    })
+                ),
+                "date format {bad:?} must be rejected"
+            );
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::PlainText(ref f) if f.text == "MM/dd/yyyy hh:mm:ss"
+            ));
+        }
+        // Paste artefact still collapses to the one space.
+        let cmd = shared(FileOpenCommand {
+            filename: "orig".into(),
+            arguments: String::new(),
+            run_as_administrator: false,
+        });
+        FileOpenDraft {
+            path_text: "orig".into(),
+            parameters_text: "--opt\r value".into(),
+            run_as_admin: false,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FileOpen(ref f) if f.arguments == "--opt value"
+        ));
+        // A break at a trimmed field's end is padding the dialog
+        // already removes, like a trailing space.
+        let cmd = shared(TypeDateCommand::default());
+        TypeDateDraft {
+            format_text: "yyyy-MM-dd\r".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlainText(ref f) if f.text == "yyyy-MM-dd"
+        ));
+        // Stored breaks stay verbatim on an untouched OK (the form
+        // hands an LF back as a space, CR kept).
+        let cmd = shared(FileOpenCommand {
+            filename: "orig".into(),
+            arguments: "--opt\r\nvalue".into(),
+            run_as_administrator: false,
+        });
+        FileOpenDraft {
+            path_text: "orig".into(),
+            parameters_text: "--opt\r value".into(),
+            run_as_admin: true,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FileOpen(ref f)
+                if f.arguments == "--opt\r\nvalue" && f.run_as_administrator
+        ));
+        let mut clip = SetClipboardCommand::new("old");
+        clip.prompt_text = "Enter\rvalue:".into();
+        let cmd = shared(clip);
+        SetClipDraft {
+            clip_text: String::new(),
+            prompt_for_value: true,
+            prompt_text: "Enter\rvalue:".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::SetClipboard(ref f) if f.prompt_text == "Enter\rvalue:"
+        ));
+        let cmd = shared(TypeDateCommand {
+            format_string: "yyyy\rMM".into(),
+        });
+        TypeDateDraft {
+            format_text: "yyyy\rMM".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlainText(ref f) if f.text == "yyyy\rMM"
+        ));
     }
 
     #[test]
