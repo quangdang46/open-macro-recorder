@@ -722,7 +722,7 @@ impl LinuxHost {
     fn new_with_session(
         session: LinuxSession,
         once: &std::sync::Once,
-        pending: &Mutex<Vec<(String, String)>>,
+        pending: &Mutex<PendingWarningStash>,
     ) -> Self {
         raise_session_diagnostic(session, once, pending);
         Self {
@@ -868,6 +868,52 @@ impl LinuxHost {
                     }
                 }
             }
+        }
+    }
+
+    /// Drain the pending stash into the GUI queue: apply its
+    /// re-arms, then claim its warnings, all while holding the
+    /// stash lock. Warn/forget/drain therefore linearize on
+    /// that one lock — a recovery (and recurrence) landing
+    /// while a drain runs is ordered wholly before it (the
+    /// re-arm clears the pre-recovery claim and the recurrence
+    /// claims afresh in this drain) or wholly after it (the
+    /// re-arm and recurrence wait for the next drain, in that
+    /// order). Taking the re-arms and the warnings under
+    /// separate locks let a recovery+recurrence slip between
+    /// the two takes: the recurrence then claimed against the
+    /// pre-recovery gate identity, deduped, and was lost, and
+    /// a recovery landing after the warnings were taken still
+    /// let the stale warning dialog.
+    fn drain_pending_backend_warnings(&self, slot: &Mutex<PendingWarningStash>) {
+        let mut summaries = Vec::new();
+        {
+            let mut stash = slot.lock().unwrap_or_else(|e| e.into_inner());
+            let forgets = std::mem::take(&mut stash.forgets);
+            let pending = std::mem::take(&mut stash.pending);
+            // Re-arms first: a warning stashed after its kind
+            // recovered must claim afresh, not dedup against
+            // the pre-recovery claim.
+            for key in &forgets {
+                self.forget_warning_keys(&[key]);
+            }
+            for (key, msg) in pending {
+                match self.claim_warning(&key, &msg) {
+                    WarningClaim::Show { occurrence } => {
+                        self.push_backend_warning(warning_line(&msg, occurrence))
+                    }
+                    WarningClaim::Duplicate => {}
+                    WarningClaim::Capped { summary, .. } => {
+                        if let Some(summary) = summary {
+                            summaries.push(summary);
+                            self.push_backend_warning(summary.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for summary in summaries {
+            crate::err_line!("openrecorder: warning: {summary}");
         }
     }
 
@@ -3521,7 +3567,7 @@ fn warn_session_once() {
 fn raise_session_diagnostic(
     session: LinuxSession,
     once: &std::sync::Once,
-    pending: &Mutex<Vec<(String, String)>>,
+    pending: &Mutex<PendingWarningStash>,
 ) {
     once.call_once(|| {
         if let Some(msg) = linux_session_diagnostic(session) {
@@ -3531,13 +3577,32 @@ fn raise_session_diagnostic(
     });
 }
 
-/// Process-wide pending backend warnings raised where no
-/// `LinuxHost` is reachable (session diagnostic, block-input
-/// re-grab on its grab thread). Drained by
-/// `LinuxHost::take_backend_warnings` into the same warn-once GUI
-/// queue; the stderr line is logged at raise time, so draining
-/// must not log again.
-static PENDING_BACKEND_WARNINGS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// Pending backend warnings raised where no `LinuxHost` is
+/// reachable, plus the re-arms for kinds that recovered before
+/// a drain could apply them. One lock for both halves, so a
+/// warn, a re-arm, and a drain linearize against each other
+/// (see `LinuxHost::drain_pending_backend_warnings`).
+#[derive(Default)]
+struct PendingWarningStash {
+    /// Stashed warnings, drained into the warn-once GUI queue
+    /// by `LinuxHost::take_backend_warnings`; the stderr line
+    /// is logged at raise time, so draining must not log again.
+    pending: Vec<(String, String)>,
+    /// Pending re-arms: the degradation recovered, so the host
+    /// gate must forget the kind on the next drain (and any
+    /// not-yet-drained pending copy is dropped at re-arm time,
+    /// so a recurrence after the recovery stashes afresh
+    /// instead of deduping against the pre-recovery copy).
+    /// Dialog caps are not refunded, like the gate's own forget.
+    forgets: Vec<String>,
+}
+
+/// Process-wide [`PendingWarningStash`] (session diagnostic,
+/// block-input re-grab on its grab thread, portal threads).
+static PENDING_BACKEND_WARNINGS: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash {
+    pending: Vec::new(),
+    forgets: Vec::new(),
+});
 
 /// Most pending warnings stashed across all kinds. The stash is
 /// only drained by a GUI host, so a headless run raising one
@@ -3564,9 +3629,8 @@ const MAX_PENDING_BACKEND_WARNINGS_PER_KIND: usize = MAX_WARNING_DIALOGS_PER_KIN
 /// of truncating: subjects differing only past the bound stay
 /// distinct, as they do on the direct queue path.
 const MAX_PENDING_WARNING_CHARS: usize = 1024;
-/// Most pending re-arms retained (see
-/// [`PENDING_WARNING_FORGETS`]). Every current caller passes a
-/// static kind, so this only bounds a future dynamic key;
+/// Most pending re-arms retained in the stash. Every current
+/// caller passes a static kind, so this only bounds a future dynamic key;
 /// dropping a re-arm past the cap leaves that kind latched
 /// rather than growing the stash.
 const MAX_PENDING_WARNING_FORGETS: usize = 64;
@@ -3671,36 +3735,25 @@ fn bounded_pending_warning_message(msg: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(folded)
 }
 
-/// Pending re-arms for warnings raised where no host is
-/// reachable: the degradation recovered, so the host gate must
-/// forget the kind on the next drain (and any not-yet-drained
-/// pending copy is dropped, so a recurrence after the recovery
-/// stashes afresh instead of deduping against the pre-recovery
-/// copy). Dialog caps are not refunded, like the gate's own
-/// forget.
-static PENDING_WARNING_FORGETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
 /// Re-arm a pending-warning kind after its degradation
-/// recovered (see [`PENDING_WARNING_FORGETS`]).
+/// recovered: drop any not-yet-drained pending copy and queue
+/// the gate re-arm for the next drain, atomically under the
+/// stash lock so a concurrent drain cannot claim the stale
+/// copy or lose a recurrence stashed after the recovery.
 pub(super) fn forget_pending_warning_key(key: &str) {
-    forget_pending_warning_key_into(&PENDING_BACKEND_WARNINGS, &PENDING_WARNING_FORGETS, key);
+    forget_pending_warning_key_into(&PENDING_BACKEND_WARNINGS, key);
 }
 
-fn forget_pending_warning_key_into(
-    pending: &Mutex<Vec<(String, String)>>,
-    forgets: &Mutex<Vec<String>>,
-    key: &str,
-) {
+fn forget_pending_warning_key_into(slot: &Mutex<PendingWarningStash>, key: &str) {
     // Retain/compare the bounded form the stash stored, so a
     // re-arm naming an overlong raw key still matches it.
     let key = bounded_pending_warning_key(key);
-    pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(k, _)| k != key.as_ref());
-    let mut forgets = forgets.lock().unwrap_or_else(|e| e.into_inner());
-    if forgets.len() < MAX_PENDING_WARNING_FORGETS && !forgets.iter().any(|k| k == key.as_ref()) {
-        forgets.push(key.into_owned());
+    let mut stash = slot.lock().unwrap_or_else(|e| e.into_inner());
+    stash.pending.retain(|(k, _)| k != key.as_ref());
+    if stash.forgets.len() < MAX_PENDING_WARNING_FORGETS
+        && !stash.forgets.iter().any(|k| k == key.as_ref())
+    {
+        stash.forgets.push(key.into_owned());
     }
 }
 
@@ -3725,7 +3778,7 @@ fn pending_warning_kind(key: &str) -> &str {
 /// (log-only, like the host gate's tracking cap — a repeat of
 /// a dropped warning logs again, since nothing retained it),
 /// and `false` for a repeat of a stashed warning.
-fn stash_pending_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str) -> bool {
+fn stash_pending_into(slot: &Mutex<PendingWarningStash>, key: &str, msg: &str) -> bool {
     // Queued dialogs carry the bare message; the raise-time
     // stderr line keeps its prefix.
     let msg = msg.strip_prefix("openrecorder: warning: ").unwrap_or(msg);
@@ -3739,7 +3792,8 @@ fn stash_pending_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str)
     // per-kind count judge that form, whose kind the fold
     // preserves.
     let key = bounded_pending_warning_key(key);
-    let mut pending = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stash = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = &mut stash.pending;
     // Dedup by kind+subject like the host gate: the same kind
     // naming a different subject is a different warning.
     if pending.iter().any(|(k, m)| k == key.as_ref() && m == &msg) {
@@ -3775,7 +3829,7 @@ pub(super) fn warn_pending_once(key: &str, msg: &str) {
 /// Returns whether this call claimed the kind+subject (and so
 /// logged, including log-only past the stash caps); a repeat
 /// while still pending stays silent.
-fn warn_pending_once_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str) -> bool {
+fn warn_pending_once_into(slot: &Mutex<PendingWarningStash>, key: &str, msg: &str) -> bool {
     if stash_pending_into(slot, key, msg) {
         // The stash keeps the raw message for dedup/gate
         // identity; only the rendered log line is bounded.
@@ -6129,7 +6183,7 @@ fn forget_block_warning_into(warned: &Mutex<Option<BlockWarningLatch>>, kind: &s
 /// statics. Returns whether this call claimed `kind`.
 fn warn_block_once_into(
     warned: &Mutex<Option<BlockWarningLatch>>,
-    pending: &Mutex<Vec<(String, String)>>,
+    pending: &Mutex<PendingWarningStash>,
     kind: &str,
     msg: &str,
 ) -> bool {
@@ -6706,23 +6760,7 @@ impl PlatformHost for LinuxHost {
                 );
             }
         }
-        // Re-arms first: a warning stashed after its kind
-        // recovered must claim afresh, not dedup against the
-        // pre-recovery claim.
-        let forgets = std::mem::take(
-            &mut *PENDING_WARNING_FORGETS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
-        for key in &forgets {
-            self.forget_warning_keys(&[key]);
-        }
-        let pending = std::mem::take(
-            &mut *PENDING_BACKEND_WARNINGS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
-        self.queue_pending_backend_warnings(pending);
+        self.drain_pending_backend_warnings(&PENDING_BACKEND_WARNINGS);
         std::mem::take(
             &mut *self
                 .backend_warnings
@@ -8346,7 +8384,7 @@ mod tests {
         // folds them into the GUI queue once per key, with the
         // stderr prefix stripped, and a second drain (or a repeat
         // stash of the same kind) queues nothing new.
-        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let slot: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         stash_pending_into(
             &slot,
             "linux-session",
@@ -8362,7 +8400,7 @@ mod tests {
             "block-input-regrab",
             "openrecorder: warning: Linux block_input could not grab a newly attached X11 input device",
         );
-        let pending = std::mem::take(&mut *slot.lock().unwrap());
+        let pending = std::mem::take(&mut slot.lock().unwrap().pending);
         assert_eq!(pending.len(), 2, "pending: {pending:?}");
         assert!(pending.iter().all(|(_, m)| !m.starts_with("openrecorder:")));
         let host = LinuxHost::new();
@@ -8386,12 +8424,12 @@ mod tests {
         // forever). The raise stashes process-wide; the first
         // GUI tick drains it into the warn-once dialog queue.
         let once = std::sync::Once::new();
-        let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let pending: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         let host = LinuxHost::new_with_session(LinuxSession::WaylandNative, &once, &pending);
         // A second host (or a later backend op re-raising through
         // the same `Once`) must not queue a duplicate dialog.
         let _second = LinuxHost::new_with_session(LinuxSession::WaylandNative, &once, &pending);
-        let stashed = std::mem::take(&mut *pending.lock().unwrap());
+        let stashed = std::mem::take(&mut pending.lock().unwrap().pending);
         assert_eq!(stashed.len(), 1, "stashed: {stashed:?}");
         assert_eq!(stashed[0].0, "linux-session");
         assert!(
@@ -8427,9 +8465,10 @@ mod tests {
             (LinuxSession::Headless, Some("no X11 DISPLAY")),
         ] {
             let once = std::sync::Once::new();
-            let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+            let pending: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
             let _host = LinuxHost::new_with_session(session, &once, &pending);
-            let stashed = pending.lock().unwrap();
+            let pending_guard = pending.lock().unwrap();
+            let stashed = &pending_guard.pending;
             match needle {
                 Some(needle) => {
                     assert_eq!(stashed.len(), 1, "{session:?}: {stashed:?}");
@@ -8449,7 +8488,7 @@ mod tests {
         // stderr-only because playback already queues the generic
         // block-input-unavailable warning for it.
         let warned: Mutex<Option<BlockWarningLatch>> = Mutex::new(None);
-        let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let pending: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         assert!(warn_block_once_into(
             &warned,
             &pending,
@@ -8468,7 +8507,8 @@ mod tests {
             "block-input-grab-failed",
             "openrecorder: warning: initial grab failed",
         ));
-        let pending = pending.lock().unwrap();
+        let pending_guard = pending.lock().unwrap();
+        let pending = &pending_guard.pending;
         assert_eq!(pending.len(), 1, "pending: {pending:?}");
         assert_eq!(pending[0].0, "block-input-regrab");
         assert!(pending[0].1.contains("newly attached"), "{pending:?}");
@@ -8580,7 +8620,7 @@ mod tests {
         // refused re-grab, so it stashes under its own key and
         // neither swallows the other.
         let warned: Mutex<Option<BlockWarningLatch>> = Mutex::new(None);
-        let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let pending: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         assert!(warn_block_once_into(
             &warned,
             &pending,
@@ -8594,7 +8634,8 @@ mod tests {
             "block-input-regrab",
             BLOCK_INPUT_REGRAB_WARNING,
         ));
-        let pending = pending.lock().unwrap();
+        let pending_guard = pending.lock().unwrap();
+        let pending = &pending_guard.pending;
         assert_eq!(pending.len(), 2, "pending: {pending:?}");
         assert_eq!(pending[0].0, "block-input-hotplug-watch");
         assert_eq!(pending[1].0, "block-input-regrab");
@@ -8607,9 +8648,9 @@ mod tests {
         // degradation are distinct warnings: both must reach
         // the GUI exactly once, neither deduping the other.
         let once = std::sync::Once::new();
-        let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let pending: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         let host = LinuxHost::new_with_session(LinuxSession::WaylandNative, &once, &pending);
-        let stashed = std::mem::take(&mut *pending.lock().unwrap());
+        let stashed = std::mem::take(&mut pending.lock().unwrap().pending);
         host.queue_pending_backend_warnings(stashed);
         host.warn_backend(
             "portal-injection",
@@ -8632,7 +8673,7 @@ mod tests {
         // session diagnostic: each kind+subject logs and stashes
         // for the GUI exactly once while pending, and one kind
         // (or subject) must not swallow another.
-        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let slot: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         assert!(warn_pending_once_into(
             &slot,
             "portal-hotkeys-session-closed",
@@ -8653,7 +8694,8 @@ mod tests {
             "portal-hotkey-not-bound",
             "openrecorder: warning: the desktop did not bind global hotkey Play",
         ));
-        let pending = slot.lock().unwrap();
+        let slot_guard = slot.lock().unwrap();
+        let pending = &slot_guard.pending;
         assert_eq!(pending.len(), 3, "pending: {pending:?}");
         assert!(pending.iter().all(|(_, m)| !m.starts_with("openrecorder:")));
     }
@@ -8667,12 +8709,13 @@ mod tests {
         // bound. Keep the first few per kind — enough for the
         // host gate's per-kind dialogs plus its summary — and
         // cap the total across kinds, mirroring the gate.
-        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let slot: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         for i in 0..100 {
             stash_pending_into(&slot, "open-file-xdg-open-fallback", &format!("path {i}"));
         }
         {
-            let pending = slot.lock().unwrap();
+            let slot_guard = slot.lock().unwrap();
+            let pending = &slot_guard.pending;
             assert_eq!(pending.len(), 6, "pending: {pending:?}");
             assert_eq!(pending[0].1, "path 0", "first subjects are kept");
             assert_eq!(pending[5].1, "path 5", "pending: {pending:?}");
@@ -8682,7 +8725,8 @@ mod tests {
         for kind in 0..100 {
             stash_pending_into(&slot, &format!("kind-{kind}"), "boom");
         }
-        let pending = slot.lock().unwrap();
+        let slot_guard = slot.lock().unwrap();
+        let pending = &slot_guard.pending;
         assert_eq!(pending.len(), 64, "pending len {}", pending.len());
         assert!(
             pending.iter().any(|(k, _)| k == "kind-0"),
@@ -8697,7 +8741,7 @@ mod tests {
         // the log line — headless stderr is its only surface —
         // and a repeat logs again because nothing retained it,
         // while a repeat of a stashed warning stays silent.
-        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let slot: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         for i in 0..6 {
             assert!(warn_pending_once_into(
                 &slot,
@@ -8720,7 +8764,7 @@ mod tests {
             "open-file-elevated-failed",
             "openrecorder: warning: path 99",
         ));
-        assert_eq!(slot.lock().unwrap().len(), 6);
+        assert_eq!(slot.lock().unwrap().pending.len(), 6);
     }
 
     #[test]
@@ -8733,7 +8777,7 @@ mod tests {
         // stored bound distinct — the direct queue path
         // judges them distinct — while an exact repeat still
         // dedups.
-        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let slot: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         let long = format!("{}tail-a", "x".repeat(100_000));
         assert!(stash_pending_into(
             &slot,
@@ -8751,7 +8795,8 @@ mod tests {
             "open-file-xdg-open-fallback",
             &other
         ));
-        let pending = slot.lock().unwrap();
+        let slot_guard = slot.lock().unwrap();
+        let pending = &slot_guard.pending;
         assert_eq!(pending.len(), 2, "pending: {pending:?}");
         assert!(
             pending.iter().all(|(_, m)| m.chars().count() <= 1024),
@@ -8770,14 +8815,13 @@ mod tests {
         // either. Dropping a re-arm past the cap only leaves
         // that kind latched; removing its pending copy still
         // happens.
-        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-        let forgets: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let slot: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         stash_pending_into(&slot, "kind-199", "boom");
         for kind in 0..200 {
-            forget_pending_warning_key_into(&slot, &forgets, &format!("kind-{kind}"));
+            forget_pending_warning_key_into(&slot, &format!("kind-{kind}"));
         }
-        assert!(slot.lock().unwrap().is_empty());
-        assert_eq!(forgets.lock().unwrap().len(), 64);
+        assert!(slot.lock().unwrap().pending.is_empty());
+        assert_eq!(slot.lock().unwrap().forgets.len(), 64);
     }
 
     #[test]
@@ -8792,7 +8836,7 @@ mod tests {
         // their messages also match — while an exact repeat
         // still dedups and the kind still groups for the
         // per-kind cap.
-        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let slot: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         let subject = "x".repeat(100_000);
         let key_a = format!("unmatchable-pattern:{subject}tail-a");
         let key_b = format!("unmatchable-pattern:{subject}tail-b");
@@ -8811,7 +8855,8 @@ mod tests {
             &format!("{subject}kind-b"),
             "boom"
         ));
-        let pending = slot.lock().unwrap();
+        let slot_guard = slot.lock().unwrap();
+        let pending = &slot_guard.pending;
         assert_eq!(
             pending.len(),
             4,
@@ -8841,20 +8886,20 @@ mod tests {
         // A re-arm names the raw key; it must still drop the
         // stashed copy and retain only the bounded form, so
         // the drain's gate re-arm matches the drained claim.
-        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-        let forgets: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let slot: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         let key = format!("unmatchable-pattern:{}", "x".repeat(100_000));
         assert!(stash_pending_into(&slot, &key, "boom"));
-        forget_pending_warning_key_into(&slot, &forgets, &key);
-        assert!(slot.lock().unwrap().is_empty());
-        let forgets = forgets.lock().unwrap();
-        assert_eq!(forgets.len(), 1);
-        assert!(
-            forgets[0].chars().count() <= 256,
-            "stored {} chars",
-            forgets[0].chars().count()
-        );
-        drop(forgets);
+        forget_pending_warning_key_into(&slot, &key);
+        assert!(slot.lock().unwrap().pending.is_empty());
+        {
+            let stash = slot.lock().unwrap();
+            assert_eq!(stash.forgets.len(), 1);
+            assert!(
+                stash.forgets[0].chars().count() <= 256,
+                "stored {} chars",
+                stash.forgets[0].chars().count()
+            );
+        }
         assert!(stash_pending_into(&slot, &key, "boom"));
     }
 
@@ -8867,9 +8912,9 @@ mod tests {
         // and a re-arm on one surface never clears the other.
         let host = LinuxHost::new();
         let key = format!("unmatchable-pattern:{}", "x".repeat(1000));
-        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let slot: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         let drain_stash = |host: &LinuxHost| {
-            let pending = std::mem::take(&mut *slot.lock().unwrap());
+            let pending = std::mem::take(&mut slot.lock().unwrap().pending);
             host.queue_pending_backend_warnings(pending);
         };
         // Direct first, pending drain second: one dialog.
@@ -8889,9 +8934,8 @@ mod tests {
         // A pending re-arm (applied at drain as a gate
         // forget of the retained key) clears the claim for a
         // direct recurrence.
-        let forgets: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        forget_pending_warning_key_into(&slot, &forgets, &key);
-        for retained in forgets.lock().unwrap().iter() {
+        forget_pending_warning_key_into(&slot, &key);
+        for retained in slot.lock().unwrap().forgets.clone().iter() {
             host.forget_warning_keys(&[retained]);
         }
         host.warn_backend(&key, "boom".to_string());
@@ -8931,9 +8975,9 @@ mod tests {
         let key = "open-file-failed";
         let long_a = format!("could not open /tmp/{} tail-a", "x".repeat(2000));
         let long_b = format!("could not open /tmp/{} tail-b", "x".repeat(2000));
-        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let slot: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         let drain_stash = |host: &LinuxHost| {
-            let pending = std::mem::take(&mut *slot.lock().unwrap());
+            let pending = std::mem::take(&mut slot.lock().unwrap().pending);
             host.queue_pending_backend_warnings(pending);
         };
         // Direct first, pending drain second: one dialog.
@@ -8979,7 +9023,7 @@ mod tests {
         // warning still claims (logs) but is not retained, so
         // its repeat logs again — the gate's tracking rule.
         let warned: Mutex<Option<BlockWarningLatch>> = Mutex::new(None);
-        let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let pending: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         let long_msg = "x".repeat(100_000);
         assert!(warn_block_once_into(
             &warned,
@@ -9024,7 +9068,7 @@ mod tests {
         assert!(block_exit_warns_grab_lost(BlockLoopExit::ConnectionLost));
 
         let warned: Mutex<Option<BlockWarningLatch>> = Mutex::new(None);
-        let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let pending: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         assert!(warn_block_once_into(
             &warned,
             &pending,
@@ -9037,7 +9081,8 @@ mod tests {
             "block-input-grab-lost",
             BLOCK_INPUT_GRAB_LOST_WARNING,
         ));
-        let pending = pending.lock().unwrap();
+        let pending_guard = pending.lock().unwrap();
+        let pending = &pending_guard.pending;
         assert_eq!(pending.len(), 1, "pending: {pending:?}");
         assert_eq!(pending[0].0, "block-input-grab-lost");
         assert!(pending[0].1.contains("no longer blocked"), "{pending:?}");
@@ -11140,8 +11185,7 @@ mod tests {
         // recovered, then recurring must claim afresh; a
         // not-yet-drained copy is dropped by the re-arm so the
         // recurrence stashes instead of deduping against it.
-        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-        let forgets: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let slot: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         assert!(warn_pending_once_into(
             &slot,
             "portal-hotkey-not-bound",
@@ -11152,10 +11196,10 @@ mod tests {
             "portal-hotkey-not-bound",
             "openrecorder: warning: not bound",
         ));
-        forget_pending_warning_key_into(&slot, &forgets, "portal-hotkey-not-bound");
-        assert!(slot.lock().unwrap().is_empty());
+        forget_pending_warning_key_into(&slot, "portal-hotkey-not-bound");
+        assert!(slot.lock().unwrap().pending.is_empty());
         assert_eq!(
-            forgets.lock().unwrap().as_slice(),
+            slot.lock().unwrap().forgets.as_slice(),
             ["portal-hotkey-not-bound"]
         );
         assert!(warn_pending_once_into(
@@ -11166,7 +11210,7 @@ mod tests {
 
         // Block-input latch: forget clears only its own kind.
         let warned: Mutex<Option<BlockWarningLatch>> = Mutex::new(None);
-        let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let pending: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
         assert!(warn_block_once_into(
             &warned,
             &pending,
@@ -11186,6 +11230,62 @@ mod tests {
             "block-input-regrab",
             BLOCK_INPUT_REGRAB_WARNING,
         ));
+    }
+
+    #[test]
+    fn pending_warning_recovery_before_drain_rearms_recurrence() {
+        // Episode 1 claimed in the gate; episode 2 stashed
+        // pending, then the degradation recovers and recurs
+        // before any drain. The drain must apply the re-arm
+        // before claiming episode 3 — claiming it against
+        // episode 1's gate identity deduped and lost it when
+        // the re-arms and the stash were taken under separate
+        // locks and the recovery landed between the takes.
+        let host = LinuxHost::new();
+        let slot: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
+        host.warn_backend("portal-hotkey-not-bound", "not bound".to_string());
+        assert_eq!(drain_warnings(&host), vec!["not bound"]);
+        assert!(warn_pending_once_into(
+            &slot,
+            "portal-hotkey-not-bound",
+            "openrecorder: warning: not bound",
+        ));
+        forget_pending_warning_key_into(&slot, "portal-hotkey-not-bound");
+        assert!(warn_pending_once_into(
+            &slot,
+            "portal-hotkey-not-bound",
+            "openrecorder: warning: not bound",
+        ));
+        host.drain_pending_backend_warnings(&slot);
+        assert_eq!(
+            drain_warnings(&host),
+            vec!["not bound (occurrence 2 in this session)"]
+        );
+        {
+            let stash = slot.lock().unwrap();
+            assert!(stash.pending.is_empty() && stash.forgets.is_empty());
+        }
+        // Recovery with no recurrence: the stale pending copy
+        // must not surface at the drain, and a later recurrence
+        // still claims afresh.
+        assert!(warn_pending_once_into(
+            &slot,
+            "portal-hotkey-not-bound",
+            "openrecorder: warning: not bound",
+        ));
+        forget_pending_warning_key_into(&slot, "portal-hotkey-not-bound");
+        host.drain_pending_backend_warnings(&slot);
+        assert!(drain_warnings(&host).is_empty());
+        assert!(warn_pending_once_into(
+            &slot,
+            "portal-hotkey-not-bound",
+            "openrecorder: warning: not bound",
+        ));
+        host.drain_pending_backend_warnings(&slot);
+        assert_eq!(
+            drain_warnings(&host),
+            vec!["not bound (occurrence 3 in this session)"]
+        );
     }
 
     #[test]
