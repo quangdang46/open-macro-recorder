@@ -1185,9 +1185,28 @@ fn file_uri(path: &std::path::Path) -> String {
 /// Run `xdg-mime query …` and return its first output line.
 /// Bounded: a wedged query must not hang playback, so it is
 /// killed after a few seconds and treated as no association.
+/// Stdout is drained on a thread from spawn and collected
+/// incrementally: reading it only after exit deadlocked a
+/// chatty helper on a full pipe until the deadline, and a
+/// grandchild inheriting stdout (a backgrounded sleeper in a
+/// wrapper script) held the post-exit read to EOF open long
+/// past the deadline, unresponsive to stop. Only the first
+/// line is ever used, so retention is capped and the rest is
+/// drained and discarded; collecting after exit is bounded by
+/// a short grace, after which the line already received (if
+/// any) stands.
 #[cfg(target_os = "linux")]
 fn xdg_mime_query(args: &[&str], is_stopped: &dyn Fn() -> bool) -> Option<String> {
-    let mut child = std::process::Command::new("xdg-mime")
+    xdg_mime_query_with("xdg-mime", args, is_stopped)
+}
+
+#[cfg(target_os = "linux")]
+fn xdg_mime_query_with(
+    program: &str,
+    args: &[&str],
+    is_stopped: &dyn Fn() -> bool,
+) -> Option<String> {
+    let mut child = std::process::Command::new(program)
         .arg("query")
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -1195,17 +1214,81 @@ fn xdg_mime_query(args: &[&str], is_stopped: &dyn Fn() -> bool) -> Option<String
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    // Drain stdout from spawn, forwarding only the first
+    // `RETAIN` bytes (the answer is one short line) and
+    // discarding the rest so a chatty helper cannot block on
+    // a full pipe or make us retain its whole output.
+    const RETAIN: usize = 8192;
+    let stdout_rx = child.stdout.take().map(|mut stdout| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut retained = 0usize;
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if retained < RETAIN {
+                            let keep = n.min(RETAIN - retained);
+                            retained += keep;
+                            if tx.send(buf[..keep].to_vec()).is_err() {
+                                // Receiver gone (query abandoned):
+                                // keep draining silently so the
+                                // helper never blocks on us.
+                                retained = RETAIN;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        rx
+    });
+    let mut out: Vec<u8> = Vec::new();
+    let mut collect = |out: &mut Vec<u8>| {
+        if let Some(rx) = &stdout_rx {
+            while let Ok(chunk) = rx.try_recv() {
+                out.extend_from_slice(&chunk);
+            }
+        }
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
+        collect(&mut out);
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
                     return None;
                 }
-                let mut out = String::new();
-                use std::io::Read;
-                child.stdout.take()?.read_to_string(&mut out).ok()?;
-                let line = out.lines().next()?.trim();
+                // Bounded grace for output still in flight: a
+                // complete first line needs no wait, EOF ends
+                // it at once, and a grandchild holding the pipe
+                // open cannot stretch it past the grace (or a
+                // stop). Whatever arrived by then is the answer.
+                let grace_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(500);
+                loop {
+                    collect(&mut out);
+                    if out.contains(&b'\n') {
+                        break;
+                    }
+                    let Some(rx) = &stdout_rx else { break };
+                    match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                        Ok(chunk) => out.extend_from_slice(&chunk),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if is_stopped() {
+                                return None;
+                            }
+                            if std::time::Instant::now() >= grace_deadline {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&out);
+                let line = text.lines().next()?.trim();
                 return (!line.is_empty()).then(|| line.to_string());
             }
             Ok(None) => {
@@ -4260,6 +4343,39 @@ mod tests {
             }
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_xdg_mime_query_grandchild_holding_stdout_does_not_hang() {
+        // A query helper that prints its answer, backgrounds a
+        // sleeper inheriting stdout, and exits 0: reading stdout
+        // to EOF after the exit blocks until the sleeper ends
+        // (here 30s), past the query deadline and unresponsive
+        // to stop. The answer already printed must come back
+        // promptly instead.
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-xdg-mime-grandchild-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("xdg-mime");
+        std::fs::write(&script, "#!/bin/sh\necho text/plain\nsleep 30 &\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let got = xdg_mime_query_with(script.to_str().unwrap(), &["filetype", "x.txt"], &|| false);
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.as_deref(), Some("text/plain"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "query took {elapsed:?}"
+        );
     }
 
     /// The associated-app argv is built from the desktop entry's
