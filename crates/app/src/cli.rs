@@ -161,7 +161,10 @@ impl CliArgs {
     /// left the user guessing which of a second file or a typo'd
     /// flag to drop, unlike every other binary's unknown-option
     /// error). `None` when there is no headless request or no
-    /// leftover.
+    /// leftover. A quoted-empty leftover (`--play x.mcr '""'`)
+    /// is reported as the empty argument it names, like
+    /// [`CliArgs::unknown_arg`], so the caller prints its
+    /// empty-argument line instead of naming a file `""`.
     pub fn headless_play_extra_arg(&self) -> Option<&OsStr> {
         if self.headless_play.is_none() {
             return None;
@@ -176,7 +179,9 @@ impl CliArgs {
         } else {
             1 // `--play=<file>`
         };
-        self.raw.get(consumed).map(OsString::as_os_str)
+        self.raw
+            .get(consumed)
+            .map(|a| empty_argument_form(a.as_os_str()))
     }
 
     /// First argument the interactive launch does not understand, if
@@ -185,7 +190,11 @@ impl CliArgs {
     /// typo'd flag (`--ply x.mcr`, `/A`), a non-`.mcr` file argument
     /// (`notes.txt`, `X.MCR` — the suffix check is case-sensitive),
     /// a second positional (`a.mcr b.mcr`, `/a x.mcr`), and an empty
-    /// argument (a shell variable that expanded away). The known
+    /// argument (a shell variable that expanded away — including
+    /// the quoted-empty spelling `'""'`, reported as the empty
+    /// argument it names so the caller prints its empty-argument
+    /// line, as the runner/compile surfaces already do, instead
+    /// of naming an unknown argument `""`). The known
     /// switches (`/a`, `/c`, `/sched`, `/restart-admin`) may appear
     /// in any position. `-h`/`--help`/`-V`/`--version` are allowed
     /// only as the first argument (where [`info_flag`] honours
@@ -221,9 +230,28 @@ impl CliArgs {
             {
                 continue;
             }
-            return Some(a);
+            return Some(empty_argument_form(a));
         }
         None
+    }
+}
+
+/// The form a rejected argument is reported in: a quoted-empty
+/// argument (`'""'` — nested quoting copied from a script/task
+/// definition) is the empty argument it names, the same
+/// expanded-away variable the runner/compile quoted-empty paths
+/// and `--play '""'` already report as empty/missing; every
+/// other argument is reported verbatim (only ONE quote pair is
+/// the empty spelling, so `'""""'` and a quoted real path keep
+/// their spelling). Callers key their empty-argument diagnostic
+/// off `is_empty`, so normalising here fixes every GUI position
+/// (positional, extra, after `--`, after the `--play` file)
+/// without each caller re-deriving the spelling rule.
+fn empty_argument_form(arg: &OsStr) -> &OsStr {
+    if strip_surrounding_quote_pair(arg).is_empty() {
+        OsStr::new("")
+    } else {
+        arg
     }
 }
 
@@ -1644,6 +1672,62 @@ mod tests {
         );
         let a = parse_cli_args(["--", "sub/rel.mcr"]);
         assert!(a.forwarded_file_arg().unwrap().ends_with("rel.mcr"));
+    }
+
+    #[test]
+    fn quoted_empty_gui_arg_is_the_empty_argument_error() {
+        // The quoted-empty spelling (`openrecorder '""'`, copied
+        // from a script/task definition with nested quoting) is
+        // the same expanded-away variable as a bare empty
+        // argument: the runner/compile surfaces and `--play`
+        // already report it as the empty/missing argument, and
+        // the GUI caller prints its "empty argument" line for an
+        // empty `unknown_arg`. It used to be reported as an
+        // unknown argument literally named `""`, in every
+        // position — positional, extra after the file/switch,
+        // after `--`, and extra after the `--play` file.
+        for args in [
+            vec!["\"\""],
+            vec!["x.mcr", "\"\""],
+            vec!["/a", "\"\""],
+            vec!["--", "\"\""],
+            vec!["-psn_0_12345", "\"\""],
+        ] {
+            let a = parse_cli_args(args.clone());
+            assert_eq!(a.unknown_arg(), Some(OsStr::new("")), "{args:?}");
+        }
+        assert_eq!(parse_cli_args(["\"\""]).file, None);
+        for args in [
+            vec!["--play", "x.mcr", "\"\""],
+            vec!["--play=x.mcr", "\"\""],
+        ] {
+            let a = parse_cli_args(args.clone());
+            assert_eq!(
+                a.headless_play_extra_arg(),
+                Some(OsStr::new("")),
+                "{args:?}"
+            );
+        }
+        // Only ONE quote pair is the empty spelling: a
+        // double-quoted empty name and a lone quote stay unknown
+        // arguments named verbatim, and a quoted real path keeps
+        // the specified first-arg behaviour (the `.mcr` check
+        // runs before any quote strip, so it is not opened).
+        assert_eq!(
+            parse_cli_args(["\"\"\"\""]).unknown_arg(),
+            Some(OsStr::new("\"\"\"\""))
+        );
+        assert_eq!(
+            parse_cli_args(["x.mcr", "\""]).unknown_arg(),
+            Some(OsStr::new("\""))
+        );
+        let a = parse_cli_args(["\"x.mcr\""]);
+        assert_eq!(a.file, None);
+        assert_eq!(a.unknown_arg(), Some(OsStr::new("\"x.mcr\"")));
+        assert_eq!(
+            parse_cli_args(["--play", "x.mcr", "\"y.mcr\""]).headless_play_extra_arg(),
+            Some(OsStr::new("\"y.mcr\""))
+        );
     }
 
     #[test]
