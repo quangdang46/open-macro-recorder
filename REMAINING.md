@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  cbe1511a, targeted green `-j1` flock on merged head:
+  app cron_ 35/0, engine warning 60/0 +1 ignored; both
+  slices fail-first): remaining cron-consumed names
+  (MAILFROM/CONTENT_TYPE/CONTENT_TRANSFER_ENCODING/
+  MLS_LEVEL/XDG_SESSION_CLASS/HOME) before the job line
+  inside the managed crontab block read as current and
+  survived heals; proven drift now heals, after-job,
+  outside-block, commented and genuine-extra spellings
+  preserved. The Linux pending-warning stash grew
+  unboundedly with distinct subjects when never drained
+  (headless/--play); it is now capped per kind and in
+  total with message truncation, past-cap warnings stay
+  log-only like the warning gate. Residuals:
+  systemd-cron-specific names unowned (model is cronie
+  + Vixie-derived), stash key length, real Windows/
+  macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   dd9f208a, targeted green `-j1` flock on merged head:
   app lib cron_ 35/0, engine lib warning_gate 18/0;
   both slices fail-first): cron-consumed directives
