@@ -582,7 +582,7 @@ pub fn file_fallback_needed() -> bool {
 /// like the JSON stores beside it.
 fn append_failure_log(path: &std::path::Path, line: &str) {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = crate::config_dir::ensure_app_config_dir(parent);
     }
     let existing = match std::fs::symlink_metadata(path) {
         Ok(md) if md.file_type().is_file() => Some(md),

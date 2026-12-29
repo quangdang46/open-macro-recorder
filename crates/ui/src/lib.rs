@@ -19,6 +19,7 @@ pub use openrecorder_ui_misc_widgets::*;
 #[cfg(target_os = "macos")]
 pub mod chrome_monitor;
 pub mod command_list;
+pub(crate) mod config_dir;
 pub mod context_menu;
 pub mod context_nav;
 pub mod dialog_shell;

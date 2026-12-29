@@ -753,7 +753,7 @@ impl LauncherStore {
     ) -> io::Result<LauncherStore> {
         if let Some(dir) = path.parent() {
             if !dir.as_os_str().is_empty() {
-                fs::create_dir_all(dir)?;
+                crate::config_dir::ensure_app_config_dir(dir)?;
             }
         }
         // The merge below is a read-modify-write: two copies
@@ -2262,6 +2262,51 @@ mod tests {
         assert_eq!(loaded.entries[0].hotkey_display(), "Ctrl+Alt+X");
         assert!(!loaded.entries[1].enabled);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_app_config_dir_is_owner_only() {
+        // The launcher save can be the first write of a launch, so
+        // it must not mint the app config dir group/world-traversable
+        // (0755 under a typical umask) and leave it that way until an
+        // engine store save happens to tighten it: the stores inside
+        // are owner-only, but a traversable dir lets another local
+        // user enumerate entries and reach anything wider (a legacy
+        // store, a backup slot, a macro saved there). A legacy
+        // wide-open app dir is tightened on save, like the engine's
+        // own ensure; an unrelated directory keeps its mode.
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("launcher-test-configdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        // Fresh: created owner-only, ancestors untouched.
+        let fresh = root.join("fresh").join("OpenMacroRecorder");
+        LauncherStore::default()
+            .save_to(&fresh.join("launcher.json"))
+            .unwrap();
+        assert_eq!(mode(&fresh), 0o700, "fresh config dir must be owner-only");
+
+        // Legacy wide-open: tightened, owner bits preserved.
+        let legacy = root.join("legacy").join("OpenMacroRecorder");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o755)).unwrap();
+        LauncherStore::default()
+            .save_to(&legacy.join("launcher.json"))
+            .unwrap();
+        assert_eq!(mode(&legacy), 0o700, "legacy config dir must be tightened");
+
+        // Unrelated (user/test-chosen) dir: never chmod-ed.
+        let other = root.join("elsewhere");
+        fs::create_dir_all(&other).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+        LauncherStore::default()
+            .save_to(&other.join("launcher.json"))
+            .unwrap();
+        assert_eq!(mode(&other), 0o755, "unrelated dir keeps its mode");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
