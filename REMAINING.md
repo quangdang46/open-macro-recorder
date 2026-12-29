@@ -9030,6 +9030,22 @@ evidence from the named platform before it is marked done.
   desktop DOC-20; maintainer decisions, glyph/halftone
   oracle.
 
+- Two more audit slices merged 2026-12-29 (merged head
+  a99a1e48, targeted green `-j1` flock on merged head:
+  engine lib non_text 4/0, app compile-bin space 5/0;
+  both slices fail-first): parameterized non-text
+  clipboard MIME spellings (text/html;charset=utf-8 and
+  kin) read as text-only, so TYPE TEXT snapshot/restore
+  lost rich/file contents with no warning; classification
+  now uses the MIME essence. Compile CLI stray space-form
+  values after a bare boolean flag only recognised
+  true/false, so `--licensed 0` compiled a file named 0
+  with the flag set; 1/0/yes/no/on/off now error like
+  true/false. Residuals: app-specific rich clipboard
+  flavors unclassified, rarer bool spellings (y/n, t/f)
+  still positional, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
