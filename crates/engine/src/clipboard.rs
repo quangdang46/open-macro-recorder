@@ -3211,6 +3211,84 @@ mod tests {
         assert_eq!(keys, vec![WARN_PASTE_RELEASE_FAILED]);
     }
 
+    /// A host tracking held keys through only the original
+    /// `note_injected_key`/`held_injected_keys` pair, relying on
+    /// the trait defaults for the chord/macro-held split.
+    struct LegacyPlayback {
+        held: Vec<i32>,
+    }
+
+    impl PlaybackHost for LegacyPlayback {
+        fn is_stopped(&self) -> bool {
+            false
+        }
+        fn pause_playback(&mut self) {}
+        fn resume_playback(&mut self) {}
+        fn stop_playback(&mut self) {}
+        fn pause_play_wait_for_user(&mut self) {}
+        fn resume_play_wait_for_user(&mut self) {}
+        fn note_injected_key(&mut self, vk: i32, event: KeyboardEventType) {
+            match event {
+                KeyboardEventType::KeyDown => {
+                    if !self.held.contains(&vk) {
+                        self.held.push(vk);
+                    }
+                }
+                KeyboardEventType::KeyUp => self.held.retain(|&h| h != vk),
+                KeyboardEventType::KeyPress => {}
+            }
+        }
+        fn held_injected_keys(&self) -> Vec<i32> {
+            self.held.clone()
+        }
+    }
+
+    #[test]
+    fn paste_stuck_chord_modifier_not_macro_held_for_default_host() {
+        // Same stuck-modifier sequence as
+        // `paste_stuck_chord_modifier_is_not_macro_held`, but on a
+        // host that only implements the original held-key pair:
+        // the trait defaults must not note the chord modifier
+        // into that single registry, or the next paste reads it
+        // back as macro-held and leaves it down (corrupting every
+        // following keystroke) instead of pressing and releasing
+        // it as its own chord key.
+        let host = MockHost::new(false)
+            .fail_keybd_up_checked(162)
+            .fail_keybd_up_checked(162);
+        let mut playback = LegacyPlayback { held: Vec::new() };
+        paste(&host, &mut playback);
+        assert!(playback.macro_held_injected_keys().is_empty());
+        paste(&host, &mut playback);
+        let mut expected = vec![
+            "keybd_event(162,KeyDown)".to_string(),
+            "keybd_event(86,KeyDown)".to_string(),
+            "keybd_event(86,KeyUp)".to_string(),
+        ];
+        expected.extend(ctrl_v_keys());
+        assert_eq!(host.entries(), expected);
+        assert!(playback.held_injected_keys().is_empty());
+        let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
+        assert_eq!(keys, vec![WARN_PASTE_RELEASE_FAILED]);
+    }
+
+    #[test]
+    fn paste_suspends_macro_held_shift_for_default_host() {
+        // The default-host split must not lose genuine macro-held
+        // state: a Shift noted through `note_injected_key` is
+        // still suspended for the chord and restored after it.
+        let host = MockHost::new(false);
+        let mut playback = LegacyPlayback { held: Vec::new() };
+        playback.note_injected_key(161, KeyboardEventType::KeyDown);
+        paste(&host, &mut playback);
+        let mut expected = vec!["key(161,KeyUp)".to_string()];
+        expected.extend(ctrl_v_keys());
+        expected.push("key(161,KeyDown)".to_string());
+        assert_eq!(host.entries(), expected);
+        assert_eq!(playback.held_injected_keys(), vec![161]);
+        assert!(host.warnings().is_empty());
+    }
+
     #[test]
     fn paste_modifier_press_failure_does_not_type_v_and_warns() {
         // The modifier KeyDown reports not landed (e.g. the

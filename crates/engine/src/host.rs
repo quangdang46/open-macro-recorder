@@ -1408,11 +1408,11 @@ pub trait PlaybackHost: Send {
     }
     /// Marshal work onto the UI thread (no-op if already there).
     fn run_on_ui_thread(&self, _action: Box<dyn FnOnce() + Send>) {}
-    /// Record a key event a command just injected (KEYBOARD, the
-    /// Ctrl+V paste sequence), so the playback engine can release
-    /// keys still held when playback stops/finishes between a
-    /// KeyDown and its KeyUp (abort mid-press). Default: not
-    /// tracked (direct command execution outside the engine).
+    /// Record a key event a command just injected (KEYBOARD), so
+    /// the playback engine can release keys still held when
+    /// playback stops/finishes between a KeyDown and its KeyUp
+    /// (abort mid-press). Default: not tracked (direct command
+    /// execution outside the engine).
     fn note_injected_key(&mut self, _vk: i32, _event: KeyboardEventType) {}
     /// Like [`note_injected_key`](Self::note_injected_key), but for
     /// the paste chord's own modifier/'V': tracked so the stop
@@ -1422,13 +1422,28 @@ pub trait PlaybackHost: Send {
     /// would suspend it as macro state (warning that a held 'V'
     /// was lost, or leaving a stuck paste modifier down as if
     /// the macro owned it) instead of simply pressing and
-    /// releasing it again. Default: same registry as macro keys
-    /// (hosts that do not distinguish origins).
-    fn note_chord_key(&mut self, vk: i32, event: KeyboardEventType) {
-        self.note_injected_key(vk, event);
-    }
+    /// releasing it again.
+    ///
+    /// Default: not tracked. A host that tracks held keys only
+    /// through [`note_injected_key`](Self::note_injected_key) /
+    /// [`held_injected_keys`](Self::held_injected_keys) has a
+    /// single registry with no origin split, so noting chord
+    /// keys into it would make a stuck chord key
+    /// indistinguishable from a macro-held one — exactly the
+    /// misread above. Leaving chord keys untracked keeps that
+    /// registry macro-only (the next paste presses and releases
+    /// a stuck chord key as its own, unsticking it); the cost is
+    /// that such a host cannot drain a stuck chord key from
+    /// `held_injected_keys` on stop. A host that wants that
+    /// cleanup tracking must override this to record chord keys
+    /// separately from macro keys and override
+    /// [`macro_held_injected_keys`](Self::macro_held_injected_keys)
+    /// to exclude them, as the engine's playback proxy does.
+    fn note_chord_key(&mut self, _vk: i32, _event: KeyboardEventType) {}
     /// VKs currently held down (a noted KeyDown with no matching
-    /// KeyUp yet), in press order, chord keys included.
+    /// KeyUp yet), in press order. Chord keys are included only
+    /// when the host tracks them (see
+    /// [`note_chord_key`](Self::note_chord_key)).
     /// Default: nothing tracked (direct command execution outside
     /// the engine, where no held state exists).
     fn held_injected_keys(&self) -> Vec<i32> {
@@ -1439,8 +1454,10 @@ pub trait PlaybackHost: Send {
     /// [`note_chord_key`](Self::note_chord_key)). The paste chord
     /// reads this so a macro-held modifier neither turns Ctrl+V
     /// into a different chord nor gets released out from under
-    /// the macro. Default: every held key (hosts that do not
-    /// distinguish origins).
+    /// the macro. Default: every held key — correct for hosts
+    /// using the default `note_chord_key`, whose registry holds
+    /// macro keys only; a host that tracks chord keys must
+    /// override this to exclude them.
     fn macro_held_injected_keys(&self) -> Vec<i32> {
         self.held_injected_keys()
     }
