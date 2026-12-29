@@ -11798,12 +11798,14 @@ fn cron_block_filter(m: &ScheduledMacro, preserve: bool) -> String {
     // `cron_block_line` approximately: a comment spelling a job
     // line (five schedule-shaped fields plus a command, or an
     // `@special`) is a disabled job, not a note to preserve.
-    // `directive` mirrors `CronBlockLine::Directive`, with one
-    // safe-direction difference: a quoted inert spelling
-    // (`SHELL="/bin/sh"`) is exempt in the probe but dropped
-    // here on a rewrite triggered by something else, so a
-    // heal always converges instead of preserving a line the
-    // probe would judge again.
+    // `directive` mirrors `CronBlockLine::Directive`,
+    // including the quoted inert spellings
+    // (`SHELL="/bin/sh"`, `TZ=''`, ...): the probe exempts
+    // them, so preserving them verbatim still converges.
+    // The quote characters arrive as octal escapes in the
+    // regexes -- a literal single quote would end the shell
+    // quoting and a literal double quote would break the
+    // no-double-quotes invariant above.
     let assign = if preserve { "xf=$x yf=$y vf=$v " } else { "" };
     let keep = if preserve { 1 } else { 0 };
     format!(
@@ -11825,13 +11827,13 @@ fn cron_block_filter(m: &ScheduledMacro, preserve: bool) -> String {
          function directive(s, t) {{ t = s; sub(/^[ \\t]+/, z, t); \
          if (t ~ /^(CRON_TZ|PATH|HOME|MAILTO|MAILFROM|CONTENT_TYPE|CONTENT_TRANSFER_ENCODING|MLS_LEVEL|XDG_SESSION_CLASS|DELAY|BATCH|CRON_MAIL_SUCCESS|CRON_MAIL_FORMAT|CRON_CORRECT_MAIL_HEADER)[ \\t]*=/) return 1; \
          if (t ~ /^SHELL[ \\t]*=/) \
-         return t !~ /^SHELL[ \\t]*=[ \\t]*\\/bin\\/sh[ \\t\\r]*$/; \
+         return t !~ /^SHELL[ \\t]*=[ \\t]*(\\/bin\\/sh|[\\042]\\/bin\\/sh[\\042]|[\\047]\\/bin\\/sh[\\047])[ \\t\\r]*$/; \
          if (t ~ /^RANDOM_DELAY[ \\t]*=/) \
-         return t !~ /^RANDOM_DELAY[ \\t]*=[ \\t]*0[ \\t\\r]*$/; \
+         return t !~ /^RANDOM_DELAY[ \\t]*=[ \\t]*(0|[\\042]0[\\042]|[\\047]0[\\047])[ \\t\\r]*$/; \
          if (t ~ /^(TZ|CRON_BATCH_LOADAVG_BELOW|CRON_BATCH_THROTTLE_GROUP|CRON_LOG_NAMESPACE)[ \\t]*=/) \
-         return t !~ /^(TZ|CRON_BATCH_LOADAVG_BELOW|CRON_BATCH_THROTTLE_GROUP|CRON_LOG_NAMESPACE)[ \\t]*=[ \\t\\r]*$/; \
+         return t !~ /^(TZ|CRON_BATCH_LOADAVG_BELOW|CRON_BATCH_THROTTLE_GROUP|CRON_LOG_NAMESPACE)[ \\t]*=[ \\t]*([\\042][\\042]|[\\047][\\047])?[ \\t\\r]*$/; \
          if (t ~ /^PERSISTENT[ \\t]*=/) \
-         return t !~ /^PERSISTENT[ \\t]*=[ \\t]*(no|auto)[ \\t\\r]*$/; \
+         return t !~ /^PERSISTENT[ \\t]*=[ \\t]*(no|auto|[\\042](no|auto)[\\042]|[\\047](no|auto)[\\047])[ \\t\\r]*$/; \
          return 0 }} \
          function drop(i, seen, last) {{ if (keep) {{ seen = 0; last = 0; \
          for (i = 2; i <= n; i++) if (jobline(buf[i])) last = i; \
@@ -27279,6 +27281,18 @@ mod tests {
             // lineage that reads it, it reshapes the From
             // header of the job's output mail.
             "CRON_CORRECT_MAIL_HEADER=1",
+            // Semantically-off-looking spellings that are not
+            // proven inert: systemd-cron applies `BATCH` when
+            // set (any value), `DELAY` still adds an
+            // `OnBootSec=` trigger at 0, and `PERSISTENT`
+            // documents only yes/auto/no, so `false` is not a
+            // documented off spelling. Mismatched quotes are
+            // not the quoted value either.
+            "PERSISTENT=false",
+            "BATCH=0",
+            "DELAY=0",
+            "SHELL=\"/bin/sh'",
+            "TZ=\"",
         ] {
             let before = format!("{}\n{directive}\n{}\n{}\n", lines[0], lines[1], lines[2]);
             assert!(cron_block_mismatch(&before, &m, exe, None), "{directive}");
@@ -27318,6 +27332,22 @@ mod tests {
             "CRON_INHERIT_VARIABLES=SHELL",
             "CRON_UNIQUE_UNITS=yes",
             "path=/tmp/evil",
+            // The same inert spellings with the value in
+            // matching quotes, as crontab(5) reads them, and
+            // ordinary quoted extras.
+            "SHELL=\"/bin/sh\"",
+            "SHELL='/bin/sh'",
+            "RANDOM_DELAY=\"0\"",
+            "RANDOM_DELAY='0'",
+            "TZ=\"\"",
+            "TZ=''",
+            "CRON_BATCH_LOADAVG_BELOW=\"\"",
+            "CRON_BATCH_THROTTLE_GROUP=''",
+            "CRON_LOG_NAMESPACE=\"\"",
+            "PERSISTENT=\"no\"",
+            "PERSISTENT='auto'",
+            "FOO=\"bar baz\"",
+            "FOO='bar'",
         ] {
             let text = format!("{}\n{extra}\n{}\n{}\n", lines[0], lines[1], lines[2]);
             assert!(!cron_block_mismatch(&text, &m, exe, None), "{extra}");
@@ -27410,6 +27440,12 @@ mod tests {
                      CRON_CORRECT_MAIL_HEADER=1\n\
                      DISPLAY=:0\n\
                      PERSISTENT=no\n\
+                     SHELL=\"/bin/sh\"\n\
+                     RANDOM_DELAY='0'\n\
+                     TZ=\"\"\n\
+                     CRON_LOG_NAMESPACE=''\n\
+                     PERSISTENT=\"auto\"\n\
+                     FOO=\"bar baz\"\n\
                      START_HOURS_RANGE=6-9\n\
                      30 14 * * * '/bin/old'\n\
                      MAILTO=after@example.com\n\
@@ -27456,6 +27492,12 @@ mod tests {
                 "15 3 * * * /usr/bin/user-job2\n",
                 "DISPLAY=:0\n",
                 "PERSISTENT=no\n",
+                "SHELL=\"/bin/sh\"\n",
+                "RANDOM_DELAY='0'\n",
+                "TZ=\"\"\n",
+                "CRON_LOG_NAMESPACE=''\n",
+                "PERSISTENT=\"auto\"\n",
+                "FOO=\"bar baz\"\n",
                 "START_HOURS_RANGE=6-9\n",
                 "MAILTO=after@example.com\n",
                 "CONTENT_TYPE=after\n",
