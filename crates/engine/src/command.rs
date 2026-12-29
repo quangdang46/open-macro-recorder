@@ -2411,24 +2411,33 @@ pub fn escape_text(s: &str) -> String {
 /// 512-unit search bound in [`escape_text_middle_field`] /
 /// [`escape_title_middle_field`], where the full encoding search
 /// is skipped: the literal spelling (which the tail anchoring
-/// reloads exact for a trailing overlapping separator) and the
+/// reloads exact for a trailing overlapping separator), the
 /// right-greedy escape (each non-overlapping `" : "` taken from
 /// the right written as a `" :: "` block, which covers an
-/// overlapping separator beside a literal `" :: "`). Either is
-/// used only when it unescapes to `s` and the caller confirms
-/// the full line parses back exact; otherwise `None` and the
-/// caller keeps the standard encoding, exactly as before.
+/// overlapping separator beside a literal `" :: "`), and the
+/// caller's mixed encodings from
+/// [`separator_encoding_alternatives`] (which cover a value
+/// needing the blocked spelling in one place and the literal
+/// spelling in another, e.g. an interior `" : :: "` beside a
+/// trailing `" : :"`). Each is used only when it unescapes to
+/// `s` and the caller confirms the full line parses back
+/// exact; otherwise `None` and the caller keeps the standard
+/// encoding, exactly as before.
 fn long_middle_field_encoding(
     s: &str,
     standard: &str,
     literal: String,
+    mixed: impl IntoIterator<Item = String>,
     unescape: impl Fn(&str) -> String,
     round_trips: &impl Fn(&str) -> bool,
 ) -> Option<String> {
     let right_greedy = escape_separators_right_greedy(&literal);
-    [literal, right_greedy].into_iter().find(|candidate| {
-        candidate != standard && unescape(candidate) == s && round_trips(candidate)
-    })
+    [literal, right_greedy]
+        .into_iter()
+        .chain(mixed)
+        .find(|candidate| {
+            candidate != standard && unescape(candidate) == s && round_trips(candidate)
+        })
 }
 
 /// Write each non-overlapping `" : "` in `s` as a `" :: "` block,
@@ -2488,7 +2497,7 @@ fn escape_separators_right_greedy(s: &str) -> String {
 /// (a literal `"{#crlf#}"` / `" :: "`, a lone CR/LF, or a
 /// search past the bounds below) keep the standard encoding,
 /// exactly as before. A text past the search bound still gets
-/// the two deterministic encodings in
+/// the deterministic encodings in
 /// [`long_middle_field_encoding`] tried, so a long text ending
 /// in the overlapping separator reloads exact instead of
 /// corrupting on save.
@@ -2523,8 +2532,18 @@ pub fn escape_text_middle_field(s: &str, round_trips: impl Fn(&str) -> bool) -> 
     }
     if units.len() > 512 {
         let literal = s.replace("\r\n", "{#crlf#}");
-        return long_middle_field_encoding(s, &standard, literal, unescape_text, &round_trips)
-            .unwrap_or(standard);
+        let mixed = [false, true]
+            .into_iter()
+            .flat_map(|block_first| separator_encoding_alternatives(s, true, block_first));
+        return long_middle_field_encoding(
+            s,
+            &standard,
+            literal,
+            mixed,
+            unescape_text,
+            &round_trips,
+        )
+        .unwrap_or(standard);
     }
     // Depth-first over the encoding choices, literal-first (the
     // block-first greedy path is the standard encoding, already
@@ -2589,7 +2608,7 @@ pub fn escape_text_middle_field(s: &str, round_trips: impl Fn(&str) -> bool) -> 
 /// Titles with no exact encoding (a bare literal `" :: "`, or a
 /// search past the bounds below) keep the standard encoding,
 /// exactly as before. A title past the search bound still gets
-/// the two deterministic encodings in
+/// the deterministic encodings in
 /// [`long_middle_field_encoding`] tried, so a long title ending
 /// in the overlapping separator reloads exact instead of
 /// corrupting on save.
@@ -2606,10 +2625,14 @@ pub fn escape_title_middle_field(s: &str, round_trips: impl Fn(&str) -> bool) ->
     }
     let units: Vec<char> = s.chars().collect();
     if units.len() > 512 {
+        let mixed = [false, true]
+            .into_iter()
+            .flat_map(|block_first| separator_encoding_alternatives(s, false, block_first));
         return long_middle_field_encoding(
             s,
             &standard,
             s.to_string(),
+            mixed,
             crate::mcr::unescape_title,
             &round_trips,
         )
@@ -2742,19 +2765,41 @@ fn last_field_text_round_trips(original: &str, written: &str) -> bool {
 /// the text carries a lone CR/LF, which no line-based encoding
 /// carries exactly.
 fn escape_text_last_field_alternative(s: &str) -> Option<String> {
+    separator_encoding_alternatives(s, true, false)
+        .into_iter()
+        .next()
+}
+
+/// [`escape_text_last_field_alternative`] generalized for the
+/// middle-field writers: with `crlf_escape` false the value is a
+/// window/process title, so CR/LF stay literal characters (the
+/// title unescape has no `"{#crlf#}"` step) instead of CRLF
+/// becoming `"{#crlf#}"` and a lone CR/LF rejecting the search.
+/// `block_first` flips the transition preference inside a
+/// separator run, yielding other mixed encodings when both
+/// exist. Every distinct final search state yields a candidate
+/// (e.g. a trailing separator run written literally and the
+/// same run blocked both unescape exact, but only the literal
+/// spelling parses back past a tail field) — the middle-field
+/// caller tries each, verified by parse-back.
+fn separator_encoding_alternatives(s: &str, crlf_escape: bool, block_first: bool) -> Vec<String> {
     // Units: a char, or CRLF as one unit (represented by '\n' in
     // the search state, written as "{#crlf#}").
     let mut units: Vec<char> = Vec::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\r' if chars.peek() == Some(&'\n') => {
-                chars.next();
-                units.push('\n');
+    if crlf_escape {
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' if chars.peek() == Some(&'\n') => {
+                    chars.next();
+                    units.push('\n');
+                }
+                '\r' | '\n' => return Vec::new(),
+                c => units.push(c),
             }
-            '\r' | '\n' => return None,
-            c => units.push(c),
         }
+    } else {
+        units.extend(s.chars());
     }
 
     // (last up-to-three encoded chars, literal-start mask over
@@ -2811,7 +2856,7 @@ fn escape_text_last_field_alternative(s: &str) -> Option<String> {
             // incoming state.
             let mut piece = String::new();
             for &c in segment {
-                if c == '\n' {
+                if crlf_escape && c == '\n' {
                     piece.push_str("{#crlf#}");
                 } else {
                     piece.push(c);
@@ -2833,7 +2878,7 @@ fn escape_text_last_field_alternative(s: &str) -> Option<String> {
             if segment.len() > 8192 {
                 // A pathological separator run: keep the standard
                 // encoding rather than search it.
-                return None;
+                return Vec::new();
             }
             // Layers over the run: state -> (previous layer index
             // into `layers`, state there, emitted piece). Literal
@@ -2847,18 +2892,25 @@ fn escape_text_last_field_alternative(s: &str) -> Option<String> {
             for pos in 0..segment.len() {
                 let mut transitions: Vec<(usize, State, State, &'static str)> = Vec::new();
                 for (state, _) in &layers[pos] {
-                    if let Some(ns) = emit(*state, &[(segment[pos], true)]) {
+                    let literal = emit(*state, &[(segment[pos], true)]).map(|ns| {
                         let piece: &'static str = if segment[pos] == ' ' { " " } else { ":" };
-                        transitions.push((pos + 1, ns, *state, piece));
-                    }
-                    if segment[pos..].starts_with(&[' ', ':', ' ']) {
-                        if let Some(ns) = emit(
+                        (pos + 1, ns, *state, piece)
+                    });
+                    let blocked = if segment[pos..].starts_with(&[' ', ':', ' ']) {
+                        emit(
                             *state,
                             &[(' ', false), (':', false), (':', false), (' ', false)],
-                        ) {
-                            transitions.push((pos + 3, ns, *state, " :: "));
-                        }
-                    }
+                        )
+                        .map(|ns| (pos + 3, ns, *state, " :: "))
+                    } else {
+                        None
+                    };
+                    let ordered = if block_first {
+                        [blocked, literal]
+                    } else {
+                        [literal, blocked]
+                    };
+                    transitions.extend(ordered.into_iter().flatten());
                 }
                 for (target_pos, ns, state, piece) in transitions {
                     let target = &mut layers[target_pos];
@@ -2892,26 +2944,33 @@ fn escape_text_last_field_alternative(s: &str) -> Option<String> {
             }
         }
         if next.is_empty() {
-            return None;
+            return Vec::new();
         }
         boundaries.push(next);
     }
 
-    // Walk the boundaries back from any final state.
-    let mut pieces: Vec<String> = Vec::new();
-    let mut idx = 0;
-    for boundary in boundaries.iter().rev() {
-        let (_, from) = &boundary[idx];
-        match from {
-            Some((prev_idx, piece)) => {
-                pieces.push(piece.clone());
-                idx = *prev_idx;
+    // Walk the boundaries back from each final state.
+    let mut candidates: Vec<String> = Vec::new();
+    for start in 0..boundaries.last().map_or(0, Vec::len) {
+        let mut pieces: Vec<String> = Vec::new();
+        let mut idx = start;
+        for boundary in boundaries.iter().rev() {
+            let (_, from) = &boundary[idx];
+            match from {
+                Some((prev_idx, piece)) => {
+                    pieces.push(piece.clone());
+                    idx = *prev_idx;
+                }
+                None => break,
             }
-            None => break,
+        }
+        pieces.reverse();
+        let candidate = pieces.concat();
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
         }
     }
-    pieces.reverse();
-    Some(pieces.concat())
+    candidates
 }
 
 /// Sacrificial-suffix writer for a RAW text payload that is the LAST
@@ -3537,7 +3596,7 @@ mod tests {
         assert!(like("\u{03F0}", "κ")); // ϰ kappa symbol
         assert!(like("\u{03F1}", "ρ")); // ϱ rho symbol
         assert!(like("\u{03F5}", "ε")); // ϵ lunate epsilon
-        // Combining ypogegrammeni / prosgegrammeni fold to iota.
+                                        // Combining ypogegrammeni / prosgegrammeni fold to iota.
         assert!(like("\u{0345}", "ι"));
         assert!(like("Ι", "\u{1FBE}"));
         // Cyrillic small variant letters fold to the regular forms.
