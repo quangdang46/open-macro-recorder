@@ -481,3 +481,69 @@ fn caption_overlapping_separator_survives_save() {
         ("Notepad".to_string(), true)
     );
 }
+
+/// `OPEN FILE` arguments are a raw middle field followed only by
+/// the run-as-administrator flag (`0`/`1`), like SET CLIPBOARD's
+/// text before its prompt flag. A separator inside the arguments
+/// (hand-edited/pasted macro, e.g. `--title "a : b"`) shifted the
+/// flag: the arguments truncated at the first `" : "` and the
+/// next segment landed in the flag position, silently flipping
+/// run-as-administrator off. A trailing `" :"` in the arguments
+/// with the flag on merged its colon into the flag field the
+/// same way. The parser must anchor the
+/// flag to the last field and re-join the arguments between,
+/// returning a merged colon to the field it came from, so the
+/// written line reloads to the same command.
+#[test]
+fn open_file_arguments_separator_survives_save() {
+    for line in [
+        "OPEN FILE : tool.exe : --title a : b : 1",
+        "OPEN FILE : tool.exe : --title a : b : c : 0",
+        "OPEN FILE : tool.exe : args : : 1",
+        "OPEN FILE : tool.exe : a : b : : 1",
+    ] {
+        let cmd = parse_one(line);
+        assert_eq!(cmd.lock().unwrap().to_line(), line, "{line:?}");
+        let reloaded = roundtrip(line);
+        assert_eq!(reloaded.lock().unwrap().to_line(), line, "{line:?}");
+        assert_eq!(
+            format!("{:?}", reloaded.lock().unwrap().edit_dialog_fields()),
+            format!("{:?}", cmd.lock().unwrap().edit_dialog_fields()),
+            "{line:?}"
+        );
+    }
+    // The loaded values really carry the separator and the flag.
+    match parse_one("OPEN FILE : tool.exe : --title a : b : 1")
+        .lock()
+        .unwrap()
+        .edit_dialog_fields()
+    {
+        Some(EditDialogFields::FileOpen(f)) => {
+            assert_eq!(f.filename, "tool.exe");
+            assert_eq!(f.arguments, "--title a : b");
+            assert!(f.run_as_administrator);
+        }
+        other => panic!("expected FileOpen dialog fields, got {other:?}"),
+    }
+    // Canonical and short forms parse exactly as before, and
+    // extra trailing fields after a positional flag stay ignored.
+    for line in [
+        "OPEN FILE : tool.exe : args : 1",
+        "OPEN FILE : tool.exe : args : 0",
+        "OPEN FILE : tool.exe :  : 0",
+    ] {
+        let reloaded = roundtrip(line);
+        assert_eq!(reloaded.lock().unwrap().to_line(), line, "{line:?}");
+    }
+    match parse_one("OPEN FILE : tool.exe : args : 1 : extra")
+        .lock()
+        .unwrap()
+        .edit_dialog_fields()
+    {
+        Some(EditDialogFields::FileOpen(f)) => {
+            assert_eq!(f.arguments, "args");
+            assert!(f.run_as_administrator);
+        }
+        other => panic!("expected FileOpen dialog fields, got {other:?}"),
+    }
+}

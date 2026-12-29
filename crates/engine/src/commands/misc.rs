@@ -1565,11 +1565,57 @@ impl CommandParser for MiscCommandParser {
             "OPEN WEBSITE" => mcr::shared_command(UrlCommand {
                 url: field(&fields, 1)?.to_string(),
             }),
-            "OPEN FILE" => mcr::shared_command(FileOpenCommand {
-                filename: field(&fields, 1)?.to_string(),
-                arguments: fields.get(2).copied().unwrap_or("").to_string(),
-                run_as_administrator: flag_field(&fields, 3),
-            }),
+            "OPEN FILE" => {
+                // `OPEN FILE : <filename> : <arguments> : <adminFlag>`
+                // — the arguments are a raw middle field followed
+                // only by the `0`/`1` flag, like SET CLIPBOARD's
+                // text before its prompt flag. A raw `" : "` inside
+                // the arguments (hand-edited/pasted macro) shifts
+                // the flag, truncating the arguments and flipping
+                // run-as-administrator off; arguments ending in
+                // `" :"` merge their colon into the flag field
+                // (`... : args : : 1` splits to `args`, `: 1`).
+                // Past the canonical length, when the positional
+                // flag field is not flag-like and the LAST field
+                // is, anchor the flag there and re-join the
+                // arguments between, returning a merged colon to
+                // the arguments. Canonical lines and extra
+                // trailing fields after a positional flag parse
+                // exactly as before; an arguments segment that
+                // itself looks like the flag resolves
+                // positionally, as with the clipboard anchoring.
+                let flag_like = |f: &str| matches!(f, "0" | "1");
+                let colon_flag = |f: &str| match f {
+                    ": 0" => Some(false),
+                    ": 1" => Some(true),
+                    _ => None,
+                };
+                let last = fields[fields.len() - 1];
+                let (arguments, run_as_administrator) =
+                    if fields.len() == 4 && colon_flag(last).is_some() {
+                        (format!("{} :", fields[2]), colon_flag(last).unwrap())
+                    } else if fields.len() > 4
+                        && !flag_like(fields[3])
+                        && colon_flag(fields[3]).is_none()
+                        && (flag_like(last) || colon_flag(last).is_some())
+                    {
+                        let mut arguments = fields[2..fields.len() - 1].join(" : ");
+                        if colon_flag(last).is_some() {
+                            arguments.push_str(" :");
+                        }
+                        (arguments, colon_flag(last).unwrap_or(last == "1"))
+                    } else {
+                        (
+                            fields.get(2).copied().unwrap_or("").to_string(),
+                            flag_field(&fields, 3),
+                        )
+                    };
+                mcr::shared_command(FileOpenCommand {
+                    filename: field(&fields, 1)?.to_string(),
+                    arguments,
+                    run_as_administrator,
+                })
+            }
             "DELETE FILE" => mcr::shared_command(DeleteFileCommand {
                 filename: field(&fields, 1)?.to_string(),
             }),
