@@ -846,21 +846,22 @@ fn sync_dir_chain(dir: &Path, ceiling: Option<&Path>, sync_dir: &mut dyn FnMut(&
     }
 }
 
-/// Strip group/other write from the app-created trial
+/// Strip every group/other bit from the app-created trial
 /// ancestors (`Microsoft.Windows` and its `Installer` child)
 /// on unix, best-effort.
 ///
-/// Fresh ancestors are created capped at `0755`, but a chain
-/// an older build created under a loose umask can still be
-/// `0777`: write access to `Installer` lets another local
-/// user rename or delete the owner-only leaf inside it --
-/// marker and all -- and restart the trial, and write access
-/// to `Microsoft.Windows` does the same one level up. Only
-/// the exact reference chain above the GUID leaf is touched,
-/// only real directories owned by the effective user, and
-/// only the group/other write bits are removed (read/execute
-/// and any special bits are preserved, so a deliberately
-/// traversable chain stays traversable). A symlinked
+/// Fresh ancestors are created owner-only, but a chain an
+/// older build created can still be `0755` (or `0777` under
+/// a loose umask): write access to `Installer` lets another
+/// local user rename or delete the owner-only leaf inside
+/// it -- marker and all -- and restart the trial, write
+/// access to `Microsoft.Windows` does the same one level
+/// up, and mere traverse access lets them stat the leaf,
+/// whose timestamps are trial state. Only the exact
+/// reference chain above the GUID leaf is touched, only
+/// real directories owned by the effective user, and only
+/// the group/other bits are removed (owner and special
+/// bits are preserved). A symlinked
 /// `Microsoft.Windows` skips the whole chain (its target may
 /// be unrelated); a symlinked `Installer` skips only itself.
 /// The chmod goes through an opened fd whose identity is
@@ -868,7 +869,7 @@ fn sync_dir_chain(dir: &Path, ceiling: Option<&Path>, sync_dir: &mut dyn FnMut(&
 /// tightening; an ancestor with no owner read bit cannot be
 /// opened, so that case chmods the named entry under the
 /// same guards, re-checked immediately before.
-fn strip_trial_ancestor_group_other_write(dir: &Path) {
+fn tighten_trial_ancestors_owner_only(dir: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -903,7 +904,7 @@ fn strip_trial_ancestor_group_other_write(dir: &Path) {
                 continue;
             }
             let mode = named.permissions().mode() & 0o7777;
-            if mode & 0o022 == 0 {
+            if mode & 0o077 == 0 {
                 continue;
             }
             match fs::File::open(ancestor) {
@@ -914,9 +915,9 @@ fn strip_trial_ancestor_group_other_write(dir: &Path) {
                             && current.uid() == named.uid()
                         {
                             let current_mode = current.permissions().mode() & 0o7777;
-                            if current_mode & 0o022 != 0 {
+                            if current_mode & 0o077 != 0 {
                                 let _ = opened.set_permissions(fs::Permissions::from_mode(
-                                    current_mode & !0o022,
+                                    current_mode & !0o077,
                                 ));
                             }
                         }
@@ -929,11 +930,11 @@ fn strip_trial_ancestor_group_other_write(dir: &Path) {
                             && rechecked.uid() == euid
                             && rechecked.dev() == named.dev()
                             && rechecked.ino() == named.ino()
-                            && rechecked_mode & 0o022 != 0
+                            && rechecked_mode & 0o077 != 0
                         {
                             let _ = fs::set_permissions(
                                 ancestor,
-                                fs::Permissions::from_mode(rechecked_mode & !0o022),
+                                fs::Permissions::from_mode(rechecked_mode & !0o077),
                             );
                         }
                     }
@@ -1087,12 +1088,13 @@ fn open_existing_trial_marker(target: &Path) -> Option<fs::File> {
 ///   would have created it, and the target's directory is
 ///   synced as well.
 /// - Unix modes cap what a loose umask could grant: a fresh
-///   marker is created `0600` and its leaf directory `0700`
-///   (see [`trial_days_left_in`]), ancestors capped at `0755`
-///   — never group/world-writable, since a world-writable
-///   marker directory would let another local user delete the
-///   marker and restart the trial, and a traversable one lets
-///   them reach it. A pre-existing marker is never rewritten,
+///   marker is created `0600`, its leaf directory `0700` and
+///   the app-created ancestors above it owner-only too (see
+///   [`trial_days_left_in`]) — a group/world-writable marker
+///   directory would let another local user delete the
+///   marker and restart the trial, and a traversable one
+///   lets them stat the leaf. A pre-existing marker is
+///   never rewritten,
 ///   but its group/other bits are stripped best-effort (see
 ///   [`open_existing_trial_marker`]), as a pre-existing
 ///   app-owned leaf directory is tightened best-effort.
@@ -1343,20 +1345,22 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
             .map(Path::to_path_buf)
     };
     // A legacy app-created ancestor chain left group/world-
-    // writable would let another local user rename/delete the
-    // leaf below it; strip those write bits first (best-effort,
-    // exact chain only -- see
-    // [`strip_trial_ancestor_group_other_write`]).
-    strip_trial_ancestor_group_other_write(dir);
+    // accessible would let another local user rename/delete
+    // the leaf below it, or traverse in and stat it; strip
+    // those bits first (best-effort, exact chain only -- see
+    // [`tighten_trial_ancestors_owner_only`]).
+    tighten_trial_ancestors_owner_only(dir);
     // Owner-only leaf on unix (fresh `0700`; a wide-open
     // GUID/`.trial` leaf an older build left at `0755` is
     // tightened best-effort when it is a real directory owned
     // by us — never through a symlink, never an unrelated
     // directory — and a leaf that lost its owner execute bit
     // has it restored, so permission damage degrades to a
-    // healed leaf instead of a startup panic), ancestors
-    // capped at `0755`. A read-only leaf stays read-only
-    // while its marker exists, but with no marker inside it
+    // healed leaf instead of a startup panic), and the exact
+    // app-created ancestor chain is created owner-only too
+    // (other ancestors capped at `0755`). A read-only leaf
+    // stays read-only while its marker exists, but with no
+    // marker inside it
     // the owner write bit is restored too, or the marker
     // create below would panic startup on every launch. A
     // symlinked leaf is never healed (its target may be
@@ -1365,7 +1369,27 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     // marker's timestamps are the trial state, so another
     // local user must not be able to traverse in and reach
     // it, exactly like the config directory's stores.
-    if let Err(e) = settings_store::ensure_owner_only_dir(dir, &[TRIAL_APP_GUID, TRIAL_DIR_NAME]) {
+    // Only the exact reference chain's ancestors are ours to
+    // create owner-only; a `.trial` leaf (already inside the
+    // owner-only config dir) or any other shape keeps the
+    // generic capped ancestors.
+    let owned_ancestors: &[&str] = if dir.file_name() == Some(std::ffi::OsStr::new(TRIAL_APP_GUID))
+        && dir.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("Installer"))
+        && dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new("Microsoft.Windows"))
+    {
+        &["Installer", "Microsoft.Windows"]
+    } else {
+        &[]
+    };
+    if let Err(e) = settings_store::ensure_owner_only_dir_with_owned_ancestors(
+        dir,
+        &[TRIAL_APP_GUID, TRIAL_DIR_NAME],
+        owned_ancestors,
+    ) {
         // An ancestor without owner execute makes even stat-ing
         // the leaf answer EACCES, and one without owner write
         // makes creating a missing leaf answer EACCES; neither
@@ -1381,6 +1405,10 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
             dir.display()
         );
     }
+    // Again after creation, so an ancestor a concurrent
+    // creator minted wide-open in the meantime is tightened
+    // in this run too (fresh ones are already owner-only).
+    tighten_trial_ancestors_owner_only(dir);
     settings_store::restore_owner_write_for_missing_entry(
         dir,
         &[TRIAL_APP_GUID, TRIAL_DIR_NAME],
@@ -2523,8 +2551,10 @@ mod tests {
         let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
         let base = trial_test_dir("owner-only");
 
-        // Fresh reference chain: leaf owner-only, marker
-        // owner-only, ancestors capped non-writable by others.
+        // Fresh reference chain: leaf, marker and the
+        // app-created ancestors all owner-only, so another
+        // local user cannot traverse in to stat the leaf
+        // (its timestamps are trial state).
         let fresh = base
             .join("Microsoft.Windows")
             .join("Installer")
@@ -2542,9 +2572,9 @@ mod tests {
             base.join("Microsoft.Windows").join("Installer"),
         ] {
             assert_eq!(
-                mode(&ancestor) & 0o022,
-                0,
-                "ancestor {} group/world-writable",
+                mode(&ancestor),
+                0o700,
+                "ancestor {} is traversable by others",
                 ancestor.display()
             );
         }
@@ -2596,13 +2626,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn legacy_trial_ancestors_lose_group_other_write() {
-        // Fresh trial ancestors are capped `0755`, but a chain an
-        // older build created under a loose umask can still be
-        // group/world-writable. Write access to `Installer` lets
-        // another local user rename or delete the owner-only leaf
-        // inside it and restart the trial, so the app-created
+        // A chain an older build created can be group/world-
+        // writable under a loose umask, or merely traversable
+        // (`0755`) under a typical one. Write access to
+        // `Installer` lets another local user rename or delete
+        // the owner-only leaf inside it and restart the trial,
+        // and traverse access lets them stat the leaf, whose
+        // timestamps are trial state. The app-created
         // `Microsoft.Windows`/`Installer` ancestors must lose
-        // their group/other write bits (other bits preserved) --
+        // every group/other bit (owner bits preserved) --
         // never through a symlinked ancestor, and never for an
         // unrelated ancestor chain.
         use std::os::unix::fs::PermissionsExt;
@@ -2619,11 +2651,34 @@ mod tests {
         fs::set_permissions(&chain, fs::Permissions::from_mode(0o777)).unwrap();
         let left = trial_days_left_in(&leaf, 40, Local::now().naive_local());
         assert!((39..=40).contains(&left), "left={left}");
-        assert_eq!(mode(&installer), 0o755, "Installer still group-writable");
+        assert_eq!(mode(&installer), 0o700, "Installer still group-accessible");
         assert_eq!(
             mode(&chain),
-            0o755,
-            "Microsoft.Windows still world-writable"
+            0o700,
+            "Microsoft.Windows still world-accessible"
+        );
+
+        // The typical legacy chain: merely traversable `0755`
+        // ancestors with an existing marker are tightened too.
+        let plain_chain = base.join("plain").join("Microsoft.Windows");
+        let plain_installer = plain_chain.join("Installer");
+        let plain_leaf = plain_installer.join(TRIAL_APP_GUID);
+        fs::create_dir_all(&plain_leaf).unwrap();
+        fs::write(plain_leaf.join(TRIAL_MARKER_NAME), "existing marker").unwrap();
+        fs::set_permissions(&plain_leaf, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&plain_installer, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&plain_chain, fs::Permissions::from_mode(0o755)).unwrap();
+        let left = trial_days_left_in(&plain_leaf, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "left={left}");
+        assert_eq!(
+            mode(&plain_installer),
+            0o700,
+            "legacy Installer still traversable"
+        );
+        assert_eq!(
+            mode(&plain_chain),
+            0o700,
+            "legacy Microsoft.Windows still traversable"
         );
 
         // A symlinked ancestor is followed, but neither it nor

@@ -1733,7 +1733,9 @@ pub(crate) fn ensure_config_dir(dir: &Path) -> io::Result<()> {
 /// marker. A directory this call creates is `0700` (missing
 /// ancestors are capped at `0755`, never group/world-writable
 /// even under a loose umask, so another user cannot delete the
-/// leaf out from under us). An existing directory is tightened
+/// leaf out from under us; ancestors the caller names as its
+/// own — see [`ensure_owner_only_dir_with_owned_ancestors`] —
+/// are created `0700` too). An existing directory is tightened
 /// best-effort only when it is recognisably the app's own —
 /// leaf name in `owned_leaf_names`, a real directory (never
 /// chmod through a symlink: a dotfiles-managed config dir
@@ -1758,6 +1760,23 @@ pub(crate) fn ensure_config_dir(dir: &Path) -> io::Result<()> {
 /// a lock acquire into an error. Off unix this is plain
 /// `create_dir_all`, as before.
 pub(crate) fn ensure_owner_only_dir(dir: &Path, owned_leaf_names: &[&str]) -> io::Result<()> {
+    ensure_owner_only_dir_with_owned_ancestors(dir, owned_leaf_names, &[])
+}
+
+/// [`ensure_owner_only_dir`] for a leaf whose immediate
+/// ancestors are also app-created (the trial marker's
+/// `Microsoft.Windows/Installer` chain): a missing ancestor
+/// whose name matches `owned_ancestor_names` at its distance
+/// above the leaf (parent first) is created owner-only like
+/// the leaf, instead of merely capped at `0755`, so another
+/// local user cannot traverse the chain to stat the leaf.
+/// Existing ancestors are the caller's to tighten (it knows
+/// the exact chain); every other ancestor keeps the cap.
+pub(crate) fn ensure_owner_only_dir_with_owned_ancestors(
+    dir: &Path,
+    owned_leaf_names: &[&str],
+    owned_ancestor_names: &[&str],
+) -> io::Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(md) if md.file_type().is_dir() => {
             tighten_owner_only_dir_mode(dir, &md, owned_leaf_names, false);
@@ -1768,18 +1787,22 @@ pub(crate) fn ensure_owner_only_dir(dir: &Path, owned_leaf_names: &[&str]) -> io
         // its errors exactly.
         Ok(_) => fs::create_dir_all(dir),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            create_owner_only_dir(dir, owned_leaf_names)
+            create_owner_only_dir(dir, owned_leaf_names, owned_ancestor_names)
         }
         Err(e) => Err(e),
     }
 }
 
 /// Create `dir` and any missing ancestors: ancestors capped at
-/// `0755` on unix, the leaf owner-only. A concurrent creator
-/// winning the race for the leaf leaves an existing directory
-/// behind, which then goes through the same best-effort
-/// tightening as a legacy one.
-fn create_owner_only_dir(dir: &Path, owned_leaf_names: &[&str]) -> io::Result<()> {
+/// `0755` on unix, the leaf (and any named owned ancestor)
+/// owner-only. A concurrent creator winning the race for the
+/// leaf leaves an existing directory behind, which then goes
+/// through the same best-effort tightening as a legacy one.
+fn create_owner_only_dir(
+    dir: &Path,
+    owned_leaf_names: &[&str],
+    owned_ancestor_names: &[&str],
+) -> io::Result<()> {
     let mut missing: Vec<&Path> = Vec::new();
     let mut cursor = Some(dir);
     while let Some(path) = cursor {
@@ -1792,12 +1815,27 @@ fn create_owner_only_dir(dir: &Path, owned_leaf_names: &[&str]) -> io::Result<()
     // `missing` is leaf-first; create root-first, leaf last.
     for (index, path) in missing.iter().rev().enumerate() {
         let is_leaf = index + 1 == missing.len();
+        // Distance above the leaf: 1 is the parent, matching
+        // `owned_ancestor_names[0]`, and so on. A partially
+        // existing chain still lines up, because `missing`
+        // always ends at the leaf.
+        let distance = missing.len() - 1 - index;
+        let is_owned_ancestor = distance >= 1
+            && owned_ancestor_names
+                .get(distance - 1)
+                .is_some_and(|name| path.file_name() == Some(OsStr::new(name)));
+        #[cfg(not(unix))]
+        let _ = is_owned_ancestor;
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(if is_leaf { 0o700 } else { 0o755 });
+            builder.mode(if is_leaf || is_owned_ancestor {
+                0o700
+            } else {
+                0o755
+            });
         }
         match builder.create(path) {
             Ok(()) => {}
