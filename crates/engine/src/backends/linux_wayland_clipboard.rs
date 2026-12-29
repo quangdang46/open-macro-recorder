@@ -63,20 +63,24 @@ pub(crate) const CLIPBOARD_IFACE: &str = "org.freedesktop.portal.Clipboard";
 /// for UTF-8 text.
 const TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
 
-/// Text MIME types we will read from another owner, best first.
-/// The last three are the legacy X11 target names some owners
-/// still advertise through the portal. MIME types and charset
-/// values are case-insensitive and real owners advertise the
-/// uppercase-charset spelling (the X11 reader tries it too), so
-/// matching against this list is case-insensitive and the
-/// owner's exact spelling is what gets asked for — an owner
-/// offering only `text/plain;charset=UTF-8` used to read as an
-/// empty clipboard here.
-const READABLE_TEXT_MIME_TYPES: [&str; 6] = [
+/// Spellings probed, best first, when no owner signal has been
+/// seen yet and there is no advertised list to pick from. When
+/// the owner is known, [`pick_read_mime`] parses its advertised
+/// types instead (MIME essence/parameter names and charset
+/// values are case-insensitive, whitespace around `;`/`=` and a
+/// quoted charset value are ordinary spellings, and extra
+/// parameters may sit either side of `charset`) and asks for
+/// the owner's exact spelling. Probing can only guess exact
+/// spellings, so it tries the common UTF-8 ones, then the
+/// legacy X11 target names some owners still advertise through
+/// the portal.
+const PROBE_TEXT_MIME_TYPES: [&str; 8] = [
     "text/plain;charset=utf-8",
     "text/plain;charset=UTF-8",
-    "text/plain",
+    "text/plain; charset=utf-8",
+    "text/plain; charset=UTF-8",
     "UTF8_STRING",
+    "text/plain",
     "STRING",
     "TEXT",
 ];
@@ -223,7 +227,7 @@ impl PortalClipboard {
             // best first — an owner offering only a legacy or
             // uppercase-charset type is still text, and a refused
             // probe folds into the empty case below.
-            None => READABLE_TEXT_MIME_TYPES.to_vec(),
+            None => PROBE_TEXT_MIME_TYPES.to_vec(),
         };
         if candidates.is_empty() {
             // Another owner, but it offers no text format.
@@ -465,41 +469,223 @@ fn resolve_selection_reads(
     Ok(ClipboardTextRead::Text(None))
 }
 
-/// Pick the MIME type to read from an owner's advertised list:
-/// the best readable type the owner offers, in the owner's own
-/// spelling (that is what `SelectionRead` must ask for), matched
-/// case-insensitively. Pure, for unit tests.
-fn pick_read_mime<'a>(owner_mime_types: &'a [String]) -> Option<&'a str> {
-    READABLE_TEXT_MIME_TYPES.into_iter().find_map(|mime| {
-        owner_mime_types
-            .iter()
-            .find(|t| t.eq_ignore_ascii_case(mime))
-            .map(String::as_str)
+/// How a readable text type's bytes decode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextEncoding {
+    /// Declared UTF-8 (`charset=utf-8`, `UTF8_STRING`): strict.
+    Utf8,
+    /// Unqualified `text/plain` / `TEXT`: lossy, since such an
+    /// owner may not be UTF-8 in practice.
+    Lossy,
+    /// `STRING` / `charset=iso-8859-1`: byte-wise Latin-1.
+    Latin1,
+    /// `charset=us-ascii`: strict ASCII.
+    Ascii,
+    /// `charset=utf-16` (BOM, else big-endian per RFC 2781),
+    /// `utf-16le`, or `utf-16be`: strict.
+    Utf16(Utf16Kind),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Utf16Kind {
+    BomOrBe,
+    Le,
+    Be,
+}
+
+/// A readable text type: preference rank (lower is better),
+/// its decoding, and whether our own UTF-8 text may be served
+/// for it. Serving is narrower than reading: the legacy names
+/// keep their historical UTF-8 answer, but a `text/plain`
+/// spelling declaring a non-UTF-8 charset must not be answered
+/// with UTF-8 bytes.
+struct TextMimeClass {
+    rank: u8,
+    encoding: TextEncoding,
+    serve_utf8: bool,
+}
+
+/// Classify an advertised type, or `None` when it is not text
+/// we can decode faithfully. Parsing follows ordinary MIME
+/// spelling rules: essence and parameter names/charset values
+/// are case-insensitive, whitespace may surround `;` and `=`,
+/// the charset value may be quoted, and other parameters may
+/// appear either side of `charset`. A `text/plain` declaring a
+/// charset we do not decode (e.g. `shift_jis`) is `None`, so
+/// it neither shadows a readable type nor gets decoded as
+/// UTF-8 mojibake. Pure, for unit tests.
+fn classify_text_mime(mime: &str) -> Option<TextMimeClass> {
+    let mime = mime.trim();
+    // Legacy X11 target names some owners advertise through
+    // the portal. UTF8_STRING outranks unqualified text/plain:
+    // it promises UTF-8, while the unqualified bytes may be a
+    // legacy encoding.
+    for (name, rank, encoding) in [
+        ("UTF8_STRING", 1, TextEncoding::Utf8),
+        ("STRING", 5, TextEncoding::Latin1),
+        ("TEXT", 6, TextEncoding::Lossy),
+    ] {
+        if mime.eq_ignore_ascii_case(name) {
+            return Some(TextMimeClass {
+                rank,
+                encoding,
+                serve_utf8: true,
+            });
+        }
+    }
+    let mut parts = split_mime_parameters(mime);
+    let essence = parts.next()?.trim();
+    if !essence.eq_ignore_ascii_case("text/plain") {
+        return None;
+    }
+    let mut charset: Option<String> = None;
+    for part in parts {
+        let Some((name, value)) = part.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("charset") && charset.is_none() {
+            charset = Some(unquote_mime_value(value.trim()).to_ascii_lowercase());
+        }
+    }
+    let (rank, encoding, serve_utf8) = match charset.as_deref() {
+        // Explicit UTF-8 beats every other spelling; the
+        // unqualified form is conventionally UTF-8 on Wayland
+        // but only lossy-decodable, so a lossless UTF-16
+        // spelling outranks it, while a lossy legacy charset
+        // (Latin-1/ASCII) ranks below it.
+        Some("utf-8" | "utf8") => (0, TextEncoding::Utf8, true),
+        Some("utf-16") => (2, TextEncoding::Utf16(Utf16Kind::BomOrBe), false),
+        Some("utf-16le") => (2, TextEncoding::Utf16(Utf16Kind::Le), false),
+        Some("utf-16be") => (2, TextEncoding::Utf16(Utf16Kind::Be), false),
+        None => (3, TextEncoding::Lossy, true),
+        Some("iso-8859-1" | "iso8859-1" | "iso88591" | "latin1" | "latin-1") => {
+            (4, TextEncoding::Latin1, false)
+        }
+        Some("us-ascii" | "ascii") => (4, TextEncoding::Ascii, false),
+        Some(_) => return None,
+    };
+    Some(TextMimeClass {
+        rank,
+        encoding,
+        serve_utf8,
     })
 }
 
-/// Clipboard bytes -> text, with one trailing NUL stripped
-/// (some owners include the terminator). A type that promises
-/// UTF-8 decodes strictly: `None` is a failed read, like the
-/// other backends' undecodable-text case — lossy replacement
-/// would let a snapshot "restore" corrupted text over the
-/// original with no warning. `STRING` is ISO Latin-1 (its X11
-/// meaning); the unqualified spellings stay lossy, since a
-/// `text/plain` owner may not be UTF-8 in practice.
-fn decode_clipboard_text(bytes: &[u8], mime: &str) -> Option<String> {
-    let bytes = bytes.strip_suffix(b"\0").unwrap_or(bytes);
-    // Case-insensitive, like the pick that produced this
-    // spelling: `charset=UTF-8` promises UTF-8 just the same,
-    // so it decodes strictly instead of lossy-replacing.
-    if mime.eq_ignore_ascii_case("text/plain;charset=utf-8")
-        || mime.eq_ignore_ascii_case("UTF8_STRING")
-    {
-        std::str::from_utf8(bytes).ok().map(str::to_owned)
-    } else if mime.eq_ignore_ascii_case("STRING") {
-        Some(bytes.iter().map(|&b| b as char).collect())
-    } else {
-        Some(String::from_utf8_lossy(bytes).into_owned())
+/// Split a MIME type on `;`, keeping semicolons inside a
+/// quoted parameter value with that value.
+fn split_mime_parameters(mime: &str) -> impl Iterator<Item = &str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, c) in mime.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parts.push(&mime[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
     }
+    parts.push(&mime[start..]);
+    parts.into_iter()
+}
+
+/// Strip the quotes (and backslash escapes) from a parameter
+/// value, when quoted.
+fn unquote_mime_value(value: &str) -> String {
+    let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+        return value.to_owned();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Pick the MIME type to read from an owner's advertised list:
+/// the best readable type the owner offers, in the owner's own
+/// spelling (that is what `SelectionRead` must ask for).
+/// Pure, for unit tests.
+fn pick_read_mime<'a>(owner_mime_types: &'a [String]) -> Option<&'a str> {
+    let mut best: Option<(u8, &str)> = None;
+    for mime in owner_mime_types {
+        if let Some(class) = classify_text_mime(mime) {
+            if best.is_none_or(|(rank, _)| class.rank < rank) {
+                best = Some((class.rank, mime.as_str()));
+            }
+        }
+    }
+    best.map(|(_, mime)| mime)
+}
+
+/// Clipboard bytes -> text, with one trailing NUL terminator
+/// stripped (some owners include it). A type declaring its
+/// encoding decodes strictly in that encoding: `None` is a
+/// failed read, like the other backends' undecodable-text
+/// case — lossy replacement would let a snapshot "restore"
+/// corrupted text over the original with no warning. Only the
+/// unqualified spellings stay lossy.
+fn decode_clipboard_text(bytes: &[u8], mime: &str) -> Option<String> {
+    let class = classify_text_mime(mime)?;
+    if let TextEncoding::Utf16(kind) = class.encoding {
+        return decode_utf16_clipboard_text(bytes, kind);
+    }
+    let bytes = bytes.strip_suffix(b"\0").unwrap_or(bytes);
+    match class.encoding {
+        TextEncoding::Utf8 => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        TextEncoding::Ascii => bytes
+            .is_ascii()
+            .then(|| std::str::from_utf8(bytes).ok().map(str::to_owned))
+            .flatten(),
+        TextEncoding::Latin1 => Some(bytes.iter().map(|&b| b as char).collect()),
+        TextEncoding::Lossy => Some(String::from_utf8_lossy(bytes).into_owned()),
+        TextEncoding::Utf16(_) => unreachable!("handled above"),
+    }
+}
+
+/// Strict UTF-16 decode: a BOM selects the byte order (and is
+/// not part of the text), `charset=utf-16` without one is
+/// big-endian, one trailing NUL character (or a lone trailing
+/// NUL byte appended as a C terminator) is stripped, and odd
+/// lengths / unpaired surrogates fail instead of mojibake.
+fn decode_utf16_clipboard_text(bytes: &[u8], kind: Utf16Kind) -> Option<String> {
+    let (bytes, little_endian) = match (kind, bytes) {
+        (Utf16Kind::BomOrBe, [0xff, 0xfe, rest @ ..]) => (rest, true),
+        (Utf16Kind::BomOrBe, [0xfe, 0xff, rest @ ..]) => (rest, false),
+        (Utf16Kind::BomOrBe, _) => (bytes, false),
+        (Utf16Kind::Le, _) => (bytes, true),
+        (Utf16Kind::Be, _) => (bytes, false),
+    };
+    let bytes = if bytes.len() % 2 == 1 {
+        bytes.strip_suffix(b"\0")?
+    } else {
+        bytes
+    };
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            if little_endian {
+                u16::from_le_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_be_bytes([pair[0], pair[1]])
+            }
+        })
+        .collect();
+    let text = String::from_utf16(&units).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    Some(text.strip_suffix('\0').unwrap_or(text).to_owned())
 }
 
 /// Why draining a selection fd stopped short of EOF.
@@ -685,20 +871,21 @@ fn serve_transfer(
     mime: &str,
     serial: u32,
 ) {
-    let text = if alive.load(Ordering::SeqCst)
-        && READABLE_TEXT_MIME_TYPES
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case(mime))
-    {
-        let state = state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.session_is_owner {
-            state.own_text.clone()
+    // Serve only spellings whose bytes are the UTF-8 we hold:
+    // a request for e.g. `text/plain;charset=utf-16` (never
+    // advertised) must be refused, not answered with UTF-8
+    // bytes the requester would decode as UTF-16 mojibake.
+    let text =
+        if alive.load(Ordering::SeqCst) && classify_text_mime(mime).is_some_and(|c| c.serve_utf8) {
+            let state = state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.session_is_owner {
+                state.own_text.clone()
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
     let Some(text) = text else {
         selection_write_done(conn, session, serial, false);
         return;
@@ -779,6 +966,99 @@ mod tests {
             "text/plain;charset=UTF-8".to_owned(),
         ];
         assert_eq!(pick_read_mime(&types), Some("text/plain;charset=UTF-8"));
+    }
+
+    #[test]
+    fn pick_read_mime_parses_parameter_spellings_and_ranks_by_encoding() {
+        // Whitespace around the parameter separator/`=` and a
+        // quoted charset value are ordinary MIME spellings; an
+        // owner offering only one of them must not read as an
+        // empty clipboard. The owner's exact spelling is kept.
+        for spelling in [
+            "text/plain; charset=UTF-8",
+            "text/plain ;charset=UTF-8",
+            "text/plain; charset = utf-8",
+            "text/plain;charset=\"utf-8\"",
+            "text/plain;format=flowed;charset=utf-8",
+            "text/plain;charset=utf-8;format=flowed",
+        ] {
+            assert_eq!(
+                pick_read_mime(&[spelling.to_owned()]),
+                Some(spelling),
+                "{spelling}"
+            );
+        }
+        // An explicit UTF-8 type in any spelling outranks the
+        // unqualified and legacy lossy types, and UTF8_STRING
+        // outranks unqualified text/plain (whose bytes may be a
+        // legacy encoding decoded lossily).
+        let types = vec![
+            "STRING".to_owned(),
+            "text/plain".to_owned(),
+            "text/plain; charset=UTF-8".to_owned(),
+        ];
+        assert_eq!(pick_read_mime(&types), Some("text/plain; charset=UTF-8"));
+        let types = vec!["text/plain".to_owned(), "UTF8_STRING".to_owned()];
+        assert_eq!(pick_read_mime(&types), Some("UTF8_STRING"));
+        // A charset we cannot decode must not shadow a readable
+        // legacy type, and on its own is not readable text here.
+        let types = vec![
+            "text/plain;charset=shift_jis".to_owned(),
+            "STRING".to_owned(),
+        ];
+        assert_eq!(pick_read_mime(&types), Some("STRING"));
+        assert_eq!(
+            pick_read_mime(&["text/plain;charset=shift_jis".to_owned()]),
+            None
+        );
+        // Decodable non-UTF-8 charsets are readable in their own
+        // encoding rather than skipped or decoded as UTF-8.
+        assert_eq!(
+            pick_read_mime(&["text/plain;charset=UTF-16".to_owned()]),
+            Some("text/plain;charset=UTF-16")
+        );
+        assert_eq!(
+            pick_read_mime(&["text/plain; charset=ISO-8859-1".to_owned()]),
+            Some("text/plain; charset=ISO-8859-1")
+        );
+    }
+
+    #[test]
+    fn decode_clipboard_text_honours_declared_charset() {
+        // Spaced/quoted UTF-8 spellings decode strictly, like the
+        // canonical one.
+        assert_eq!(
+            decode_clipboard_text("café".as_bytes(), "text/plain; charset=UTF-8").as_deref(),
+            Some("café")
+        );
+        assert_eq!(
+            decode_clipboard_text(&[0xff, b'a'], "text/plain;charset=\"utf-8\""),
+            None
+        );
+        // UTF-16 (BOM, and explicit little-endian) decodes as
+        // UTF-16, not as NUL-strewn mojibake or a failed read.
+        let mut bom_le = vec![0xff, 0xfe];
+        bom_le.extend("café".encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(
+            decode_clipboard_text(&bom_le, "text/plain;charset=UTF-16").as_deref(),
+            Some("café")
+        );
+        let le: Vec<u8> = "café\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(
+            decode_clipboard_text(&le, "text/plain; charset=utf-16le").as_deref(),
+            Some("café")
+        );
+        // Latin-1 expands byte-wise; an unknown charset is a
+        // failed decode, never lossy UTF-8 mojibake.
+        assert_eq!(
+            decode_clipboard_text(&[b'c', b'a', b'f', 0xe9], "text/plain;charset=iso-8859-1")
+                .as_deref(),
+            Some("café")
+        );
+        assert_eq!(
+            decode_clipboard_text(&[0x82, 0xa0], "text/plain;charset=shift_jis"),
+            None
+        );
     }
 
     #[test]
