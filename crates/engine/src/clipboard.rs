@@ -10,6 +10,7 @@
 //! into a marshal closure).
 
 use std::any::Any;
+use std::cell::Cell;
 use std::time::Duration;
 
 use crate::command::{parse_integer, parse_numeric, pause_execution};
@@ -606,7 +607,7 @@ pub(crate) fn set_clipboard_value_stoppable(
     playback: Option<&dyn PlaybackHost>,
 ) -> bool {
     matches!(
-        set_clipboard_value_guarded(text, host, playback, None),
+        set_clipboard_value_guarded(text, host, playback, None, None),
         ClipboardWrite::Written
     )
 }
@@ -635,11 +636,20 @@ enum ClipboardWrite {
 /// a copy landing between the guard's last read and the
 /// write attempt itself, which no check-then-write sequence
 /// without an atomic compare-and-swap can close.
+///
+/// `overwrite_in_flight`, when given, is set for exactly the
+/// span of each write attempt (and the warning re-arm after
+/// one lands): a fault inside that span may leave the write
+/// landed but unaccounted for, which the caller's restore
+/// guard must not mistake for a newer copy. It stays set on
+/// `Written` until the caller has re-baselined what it left
+/// on the clipboard; every other outcome clears it.
 fn set_clipboard_value_guarded(
     text: &str,
     host: &dyn PlatformHost,
     playback: Option<&dyn PlaybackHost>,
     guard: Option<&dyn Fn() -> bool>,
+    overwrite_in_flight: Option<&Cell<bool>>,
 ) -> ClipboardWrite {
     let stopped = || playback.is_some_and(|p| p.is_stopped());
     let superseded = || guard.is_some_and(|guard| !guard());
@@ -660,9 +670,15 @@ fn set_clipboard_value_guarded(
     // the specification — `SetDataObject(value, copy, 20, 150)`:
     // initial attempt, then up to 20 write retries at 150 ms, stopping
     // at the first success. No read-back, no verify poll.
+    if let Some(flag) = overwrite_in_flight {
+        flag.set(true);
+    }
     if host.clipboard_try_set_text(text) {
         rearm_clipboard_write_warnings(host);
         return ClipboardWrite::Written;
+    }
+    if let Some(flag) = overwrite_in_flight {
+        flag.set(false);
     }
     for _ in 0..SET_CLIPBOARD_RETRIES {
         pause_execution(SET_CLIPBOARD_RETRY_DELAY.as_millis() as i32, 0, playback);
@@ -672,9 +688,15 @@ fn set_clipboard_value_guarded(
         if superseded() {
             return ClipboardWrite::Superseded;
         }
+        if let Some(flag) = overwrite_in_flight {
+            flag.set(true);
+        }
         if host.clipboard_try_set_text(text) {
             rearm_clipboard_write_warnings(host);
             return ClipboardWrite::Written;
+        }
+        if let Some(flag) = overwrite_in_flight {
+            flag.set(false);
         }
     }
     // the desktop UI returns after the last retry regardless of outcome — the
@@ -1103,6 +1125,69 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
     }
 }
 
+/// Snapshot restore for the TYPE TEXT dance, armed just
+/// before the clear — the first step that overwrites the
+/// clipboard — so a fault anywhere after it (the clear or
+/// write landing, the contention gate, the waits and checks
+/// before the paste chord, a warning queue) restores the
+/// snapshot on the unwind instead of leaving the cleared
+/// state or the typed text in place of the user's previous
+/// contents while playback continues after the command
+/// error. Every normal exit restores through
+/// [`Self::restore`] and disarms; the chord fault path
+/// restores itself after the post-paste wait and disarms
+/// before re-raising, so the drop never restores early
+/// after a paste that may have landed. The drop restore is
+/// contained, so a faulting host cannot replace the
+/// original error or abort the process on the unwind.
+///
+/// `overwrite_in_flight` marks the span where the dance's
+/// own clear/write may have landed but `expected` /
+/// `expected_counter` have not been re-baselined yet: the
+/// changed-clipboard check in [`restore_or_warn`] would
+/// read that own overwrite as a newer copy and skip the
+/// restore, so a fault in that span restores
+/// unconditionally. Outside it the check runs as usual,
+/// keeping a newer copy made during the dance (the
+/// superseded/adoption paths) instead of putting the older
+/// snapshot back over it.
+struct TypeTextRestoreGuard<'a> {
+    snapshot: Option<ClipboardSnapshot>,
+    host: &'a dyn PlatformHost,
+    expected: Option<String>,
+    expected_counter: Option<u64>,
+    overwrite_in_flight: Cell<bool>,
+}
+
+impl TypeTextRestoreGuard<'_> {
+    fn restore(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            restore_or_warn(
+                snapshot,
+                self.host,
+                self.expected.as_deref(),
+                self.expected_counter,
+            );
+        }
+    }
+}
+
+impl Drop for TypeTextRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            let host = self.host;
+            let (expected, expected_counter) = if self.overwrite_in_flight.get() {
+                (None, None)
+            } else {
+                (self.expected.as_deref(), self.expected_counter)
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                restore_or_warn(snapshot, host, expected, expected_counter);
+            }));
+        }
+    }
+}
+
 /// The exact clipboard dance shared by TYPE TEXT / TYPE DATE / TYPE
 /// ENVIRONMENT:
 /// snapshot -> pause 300ms -> clear -> set text (with poll) -> pause 100ms ->
@@ -1228,20 +1313,29 @@ pub fn type_text_via_clipboard(
     // until one lands it stays at the snapshot-time value,
     // so a copy made while both fail is still told from the
     // pre-dance contents the restore would put back.
-    let mut expected: Option<String> = None;
-    let mut expected_counter = snapshot_counter;
+    let mut guard = TypeTextRestoreGuard {
+        snapshot: Some(snapshot),
+        host,
+        expected: None,
+        expected_counter: snapshot_counter,
+        // The clear below is the first overwrite: a fault
+        // inside it (or in the accounting right after it
+        // lands) restores unconditionally, per the guard.
+        overwrite_in_flight: Cell::new(true),
+    };
     if host.clipboard_try_clear() {
         host.forget_backend_warning_key(WARN_CLEAR_FAILED);
-        expected = Some(String::new());
-        expected_counter = host.clipboard_change_counter();
+        guard.expected = Some(String::new());
+        guard.expected_counter = host.clipboard_change_counter();
     }
+    guard.overwrite_in_flight.set(false);
     if playback.is_stopped() {
         // The abort landed inside the clear: restore the
         // snapshot without evaluating the text producer (a date
         // format for TYPE DATE / compiled TYPE ENVIRONMENT can
         // fail, and that failure must not surface for a command
         // the user already stopped).
-        restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+        guard.restore();
         return;
     }
     // The producer can fail (an invalid TYPE DATE format, or a
@@ -1255,13 +1349,13 @@ pub fn type_text_via_clipboard(
         Ok(text) => text,
         Err(payload) => {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+                guard.restore();
             }));
             std::panic::resume_unwind(payload);
         }
     };
     if playback.is_stopped() {
-        restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+        guard.restore();
         return;
     }
     // Write, then paste — guarding both gaps a newer copy
@@ -1291,24 +1385,27 @@ pub fn type_text_via_clipboard(
     let mut adoptions = 0;
     loop {
         let outcome = {
-            let guard = || {
-                !clipboard_changed_under_dance(
-                    host,
-                    expected.as_deref(),
-                    &baseline,
-                    expected_counter,
-                )
-            };
-            set_clipboard_value_guarded(&text, host, Some(&*playback), Some(&guard))
+            let expected = guard.expected.as_deref();
+            let expected_counter = guard.expected_counter;
+            let unchanged =
+                || !clipboard_changed_under_dance(host, expected, &baseline, expected_counter);
+            set_clipboard_value_guarded(
+                &text,
+                host,
+                Some(&*playback),
+                Some(&unchanged),
+                Some(&guard.overwrite_in_flight),
+            )
         };
         match outcome {
             ClipboardWrite::Written => {
-                expected = Some(text.clone());
-                expected_counter = host.clipboard_change_counter();
+                guard.expected = Some(text.clone());
+                guard.expected_counter = host.clipboard_change_counter();
+                guard.overwrite_in_flight.set(false);
             }
             ClipboardWrite::Failed => {
                 if playback.is_stopped() {
-                    restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+                    guard.restore();
                     return;
                 }
                 // The write never landed (contention gate gave
@@ -1326,7 +1423,7 @@ pub fn type_text_via_clipboard(
                      nothing was pasted"
                         .to_string(),
                 );
-                restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+                guard.restore();
                 return;
             }
             ClipboardWrite::Superseded => {
@@ -1340,30 +1437,38 @@ pub fn type_text_via_clipboard(
                                 .to_string(),
                         );
                     }
-                    restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+                    guard.restore();
                     return;
                 }
                 adoptions += 1;
-                (snapshot, baseline, snapshot_counter) = snapshot_with_baseline(host);
-                expected = None;
-                expected_counter = snapshot_counter;
+                let (adopted, adopted_baseline, adopted_counter) = snapshot_with_baseline(host);
+                guard.snapshot = Some(adopted);
+                baseline = adopted_baseline;
+                snapshot_counter = adopted_counter;
+                guard.expected = None;
+                guard.expected_counter = snapshot_counter;
                 if playback.is_stopped() {
-                    restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+                    guard.restore();
                     return;
                 }
                 continue;
             }
         }
         if playback.is_stopped() {
-            restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+            guard.restore();
             return;
         }
         pause_execution(100, 0, Some(&*playback));
         if playback.is_stopped() {
-            restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+            guard.restore();
             return;
         }
-        if !clipboard_changed_under_dance(host, expected.as_deref(), &baseline, expected_counter) {
+        if !clipboard_changed_under_dance(
+            host,
+            guard.expected.as_deref(),
+            &baseline,
+            guard.expected_counter,
+        ) {
             break;
         }
         if adoptions >= 3 {
@@ -1374,15 +1479,18 @@ pub fn type_text_via_clipboard(
                  newer contents were kept"
                     .to_string(),
             );
-            restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+            guard.restore();
             return;
         }
         adoptions += 1;
-        (snapshot, baseline, snapshot_counter) = snapshot_with_baseline(host);
-        expected = None;
-        expected_counter = snapshot_counter;
+        let (adopted, adopted_baseline, adopted_counter) = snapshot_with_baseline(host);
+        guard.snapshot = Some(adopted);
+        baseline = adopted_baseline;
+        snapshot_counter = adopted_counter;
+        guard.expected = None;
+        guard.expected_counter = snapshot_counter;
         if playback.is_stopped() {
-            restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+            guard.restore();
             return;
         }
     }
@@ -1407,11 +1515,11 @@ pub fn type_text_via_clipboard(
         pause_execution(1000, 0, None);
     }));
     match chord {
-        Ok(()) => restore_or_warn(snapshot, host, expected.as_deref(), expected_counter),
+        Ok(()) => guard.restore(),
         Err(payload) => {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 pause_execution(1000, 0, None);
-                restore_or_warn(snapshot, host, expected.as_deref(), expected_counter);
+                guard.restore();
             }));
             std::panic::resume_unwind(payload);
         }
@@ -1820,6 +1928,19 @@ mod tests {
         /// When set, injecting 'V' KeyDown panics — a backend fault
         /// mid-chord.
         panic_on_v_down: AtomicBool,
+        /// When set, the next `clipboard_try_clear` clears and
+        /// then panics — a backend fault inside the clear,
+        /// after it landed.
+        panic_after_clear: AtomicBool,
+        /// When set, `clipboard_wait_for_free` panics — a
+        /// backend fault in the contention gate, after the
+        /// clear already landed.
+        panic_on_gate: AtomicBool,
+        /// When set, the next successful
+        /// `clipboard_try_set_text` stores the text and then
+        /// panics — a backend fault inside the write, after
+        /// it landed.
+        panic_after_set_text: AtomicBool,
         /// VKs whose upcoming checked keybd KeyUps report failure
         /// without landing, one failure per queued entry.
         fail_keybd_up_checked: Mutex<Vec<i32>>,
@@ -1891,6 +2012,9 @@ mod tests {
                 stop_on_send_key: Mutex::new(None),
                 stop_on_clear: Mutex::new(None),
                 panic_on_v_down: AtomicBool::new(false),
+                panic_after_clear: AtomicBool::new(false),
+                panic_on_gate: AtomicBool::new(false),
+                panic_after_set_text: AtomicBool::new(false),
                 fail_keybd_up_checked: Mutex::new(Vec::new()),
                 fail_keybd_down_checked: Mutex::new(Vec::new()),
                 fail_send_key_checked: Mutex::new(Vec::new()),
@@ -1997,6 +2121,18 @@ mod tests {
         }
         fn panic_on_v_down(self) -> Self {
             self.panic_on_v_down.store(true, Ordering::Relaxed);
+            self
+        }
+        fn panic_after_clear(self) -> Self {
+            self.panic_after_clear.store(true, Ordering::Relaxed);
+            self
+        }
+        fn panic_on_gate(self) -> Self {
+            self.panic_on_gate.store(true, Ordering::Relaxed);
+            self
+        }
+        fn panic_after_set_text(self) -> Self {
+            self.panic_after_set_text.store(true, Ordering::Relaxed);
             self
         }
         fn overwrite_after_write(self, text: &str) -> Self {
@@ -2111,6 +2247,9 @@ mod tests {
             self.text_too_large.store(false, Ordering::Relaxed);
             *self.text.lock().unwrap() = text.to_string();
             self.bump_counter();
+            if self.panic_after_set_text.swap(false, Ordering::Relaxed) {
+                panic!("backend fault after set_text landed");
+            }
             if let Some(other) = self.concurrent_overwrite.lock().unwrap().clone() {
                 *self.text.lock().unwrap() = other;
                 self.bump_counter();
@@ -2123,6 +2262,9 @@ mod tests {
         fn clipboard_wait_for_free(&self) -> bool {
             if let Some(other) = self.copy_during_gate.lock().unwrap().take() {
                 self.user_copy(&other);
+            }
+            if self.panic_on_gate.swap(false, Ordering::Relaxed) {
+                panic!("backend fault in contention gate");
             }
             self.gate_free.load(Ordering::Relaxed)
         }
@@ -2184,6 +2326,9 @@ mod tests {
             if let Some(other) = self.copy_after_clear.lock().unwrap().clone() {
                 *self.text.lock().unwrap() = other;
                 self.bump_counter();
+            }
+            if self.panic_after_clear.swap(false, Ordering::Relaxed) {
+                panic!("backend fault after clear landed");
             }
             true
         }
@@ -2506,6 +2651,51 @@ mod tests {
             Some("set_text(keep)"),
             "entries {entries:?}"
         );
+    }
+
+    #[test]
+    fn type_text_pre_chord_panics_restore_snapshot_and_repanic() {
+        // Faults before the paste chord but after the dance
+        // overwrote the clipboard — the clear landing, the
+        // contention gate, the write landing — unwound past
+        // the snapshot restore, leaving the cleared state or
+        // the typed text where the user's previous contents
+        // were while playback continued after the command
+        // error. The counter is on so the dance's own
+        // clear/write moving it cannot be mistaken for a
+        // newer copy that blocks the restore. Each fault
+        // itself must still propagate, and nothing pastes.
+        for host in [
+            MockHost::new(false)
+                .with_text("keep")
+                .with_counter()
+                .panic_after_clear(),
+            MockHost::new(false)
+                .with_text("keep")
+                .with_counter()
+                .panic_on_gate(),
+            MockHost::new(false)
+                .with_text("keep")
+                .with_counter()
+                .panic_after_set_text(),
+        ] {
+            let mut playback = MockPlayback::running();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+            }));
+            assert!(r.is_err(), "pre-chord panic must propagate");
+            assert_eq!(host.text.lock().unwrap().clone(), "keep");
+            let entries = host.entries();
+            assert_eq!(
+                entries.last().map(String::as_str),
+                Some("set_text(keep)"),
+                "entries {entries:?}"
+            );
+            assert!(
+                !entries.iter().any(|e| e == "keybd_event(86,KeyDown)"),
+                "nothing may paste, entries {entries:?}"
+            );
+        }
     }
 
     #[test]
