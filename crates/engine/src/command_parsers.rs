@@ -535,29 +535,69 @@ impl CommandParser for WaitParser {
                     // segment plus the real flag mimic a canonical
                     // tail) resolves positionally, as it did
                     // before prompt re-joining existed.
+                    //
+                    // A prompt ending in `" :"` with a non-default
+                    // tail has no sacrificial form: the writer's
+                    // canonical tail merges the trailing colon into
+                    // the flag field (`... : prompt : : 1 : 5`
+                    // splits to `prompt`, `: 1`, `5`). A `: 0`/`: 1`
+                    // flag field therefore anchors too, with the
+                    // colon returned to the prompt and the flag
+                    // read after it — like the caption/OPEN FILE
+                    // colon-flag anchoring — instead of losing the
+                    // colon and flipping random repeats off (with
+                    // an interior separator the merged field landed
+                    // in the upper-limit position and aborted the
+                    // whole load). The positional colon-flag pair
+                    // is only read when no anchored tail claims the
+                    // line, so a prompt whose own segments spell
+                    // `: 1 : 5` before the real tail still re-joins
+                    // whole; extra trailing fields after either
+                    // tail stay ignored.
                     let flag_like = |f: &str| matches!(f, "0" | "1");
+                    let colon_flag = |f: &str| match f {
+                        ": 0" => Some(false),
+                        ": 1" => Some(true),
+                        _ => None,
+                    };
                     let anchored = fields.len() > 7
-                        && flag_like(fields[fields.len() - 2])
+                        && (flag_like(fields[fields.len() - 2])
+                            || colon_flag(fields[fields.len() - 2]).is_some())
                         && parse_int64_saturating(fields[fields.len() - 1]).is_ok()
-                        && !(flag_like(fields[5])
-                            && parse_int64_saturating(fields[6]).is_ok());
+                        && !(flag_like(fields[5]) && parse_int64_saturating(fields[6]).is_ok());
+                    let positional_colon = !anchored
+                        && fields.len() > 6
+                        && colon_flag(fields[5]).is_some()
+                        && parse_int64_saturating(fields[6]).is_ok();
                     if anchored {
                         c.prompt_text = fields[4..fields.len() - 2].join(" : ");
+                        if colon_flag(fields[fields.len() - 2]).is_some() {
+                            c.prompt_text.push_str(" :");
+                        }
                     } else if let Some(t) = fields.get(4) {
-                        c.prompt_text = t.to_string();
+                        c.prompt_text = if positional_colon {
+                            format!("{t} :")
+                        } else {
+                            t.to_string()
+                        };
                     }
                     // `array.Length > 6` guards BOTH random fields — a
                     // 6-field `REPEAT : 5 : 0 : 0 : p : 1` leaves
                     // RandomNumberRepeats=false.
                     if fields.len() > 6 {
-                        let (flag, upper) = if anchored {
-                            (fields.len() - 2, fields.len() - 1)
+                        let (random, upper) = if anchored {
+                            (
+                                colon_flag(fields[fields.len() - 2])
+                                    .unwrap_or(fields[fields.len() - 2] == "1"),
+                                fields[fields.len() - 1],
+                            )
+                        } else if positional_colon {
+                            (colon_flag(fields[5]).unwrap(), fields[6])
                         } else {
-                            (5, 6)
+                            (field(&fields, 5)? == "1", field(&fields, 6)?)
                         };
-                        c.set_random_number_repeats(field(&fields, flag)? == "1");
-                        c.random_repeats_upper_limit =
-                            parse_int64_saturating(field(&fields, upper)?)?;
+                        c.set_random_number_repeats(random);
+                        c.random_repeats_upper_limit = parse_int64_saturating(upper)?;
                     }
                     mcr::shared_command(c)
                 }

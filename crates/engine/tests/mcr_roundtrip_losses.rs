@@ -547,3 +547,80 @@ fn open_file_arguments_separator_survives_save() {
         other => panic!("expected FileOpen dialog fields, got {other:?}"),
     }
 }
+
+/// `REPEAT` prompt text is a raw middle field followed by the
+/// random flag/upper-limit tail. A prompt ending in `" :"` only
+/// survives at the default tail (sacrificial form, pinned in
+/// `middle_field_trailing_colon_survives_save`); with a non-default
+/// tail the writer's canonical line merges the trailing colon into
+/// the flag field (`... : prompt : : 1 : 5` splits to `prompt`,
+/// `: 1`, `5`). Reloading used to lose the colon and flip random
+/// repeats off — and with an interior separator too
+/// (`a : b : : 1 : 5`) the merged `: 1` landed in the upper-limit
+/// position, aborting the whole load. Like the caption and
+/// OPEN FILE colon-flag anchoring, a `: 0`/`: 1` flag field must
+/// return the colon to the prompt and read the flag after it, at
+/// the canonical length and anchored to the last two fields.
+#[test]
+fn repeat_prompt_trailing_colon_with_non_default_tail_survives_save() {
+    for line in [
+        "REPEAT : 0 : 0 : 0 : prompt : : 1 : 5",
+        "REPEAT : 2 : 0 : 0 : prompt : : 0 : 5",
+        "REPEAT : 0 : 0 : 0 : a : b : : 1 : 5",
+        "REPEAT : 2 : 0 : 0 : a : b : : 0 : 5",
+    ] {
+        let cmd = parse_one(line);
+        assert_eq!(cmd.lock().unwrap().to_line(), line, "{line:?}");
+        let reloaded = roundtrip(line);
+        assert_eq!(reloaded.lock().unwrap().to_line(), line, "{line:?}");
+        assert_eq!(
+            format!("{:?}", reloaded.lock().unwrap().edit_dialog_fields()),
+            format!("{:?}", cmd.lock().unwrap().edit_dialog_fields()),
+            "{line:?}"
+        );
+    }
+    // The loaded values really carry the trailing colon and tail.
+    match parse_one("REPEAT : 0 : 0 : 0 : prompt : : 1 : 5")
+        .lock()
+        .unwrap()
+        .edit_dialog_fields()
+    {
+        Some(EditDialogFields::Repeat(f)) => {
+            assert_eq!(f.prompt_text, "prompt :");
+            assert!(f.random_number_repeats, "random must not flip off");
+            assert_eq!(f.random_repeats_upper_limit, 5);
+        }
+        other => panic!("expected Repeat dialog fields, got {other:?}"),
+    }
+    // Extra trailing fields after the colon-flag tail stay ignored,
+    // like after a canonical tail.
+    match parse_one("REPEAT : 0 : 0 : 0 : prompt : : 1 : 5 : extra")
+        .lock()
+        .unwrap()
+        .edit_dialog_fields()
+    {
+        Some(EditDialogFields::Repeat(f)) => {
+            assert_eq!(f.prompt_text, "prompt :");
+            assert!(f.random_number_repeats);
+            assert_eq!(f.random_repeats_upper_limit, 5);
+        }
+        other => panic!("expected Repeat dialog fields, got {other:?}"),
+    }
+    // Canonical lines, extra trailing fields after a canonical
+    // tail, and a prompt whose own segments spell a colon-flag
+    // pair before the real tail all parse exactly as before (the
+    // last anchors to the real tail and re-joins whole).
+    for line in [
+        "REPEAT : 0 : 0 : 0 : prompt : 1 : 5",
+        "REPEAT : 2 : 0 : 0 : prompt : 0 : 0",
+        "REPEAT : 0 : 0 : 0 : x : : 1 : 5 : 0 : 0",
+    ] {
+        let reloaded = roundtrip(line);
+        assert_eq!(reloaded.lock().unwrap().to_line(), line, "{line:?}");
+    }
+    let reloaded = roundtrip("REPEAT : 3 : 0 : 0 : prompt : 0 : 0 : extra1 : extra2");
+    assert_eq!(
+        reloaded.lock().unwrap().to_line(),
+        "REPEAT : 3 : 0 : 0 : prompt : 0 : 0"
+    );
+}
