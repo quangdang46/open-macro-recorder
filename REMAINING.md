@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  f8b77169, targeted green `-j1` flock on merged head:
+  engine file_exists 15/0, ui line_break 7/0 under
+  Xvfb; both slices fail-first): the remaining
+  single-line dialog fields (OPEN parameters, clipboard
+  prompt, TYPE DATE format, LABEL/GOTO, RAS name,
+  REPEAT prompt, URL) silently dropped a lone CR /
+  turned LF into a space, storing a different value
+  than entered (wrong launch arguments, a GOTO to a
+  nonexistent label, a different host); they now reject
+  line breaks like captions/paths, stored values
+  verbatim on untouched OK. IF FILE EXISTS wildcard
+  matching allocated a quadratic DP table per directory
+  entry, so a very long pattern hung playback
+  unabortably / risked OOM; it is now a rolling bitset
+  row, linear in pattern length. Residuals: URL Test
+  launch still launches the mangled form, COMMENT
+  lone-CR conversion is deliberate, DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   aa691448, targeted green `-j1` flock on merged head:
   app file_assoc 33/0, ui line_break 5/0 under Xvfb;
   both slices fail-first): a readable desktop entry
