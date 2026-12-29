@@ -540,9 +540,26 @@ fn restore_or_warn(
         ClipboardSnapshot::TooLarge { .. } => Some(2),
         _ => None,
     };
-    if expected.is_some_and(|expected| clipboard_changed_since(host, expected))
-        || clipboard_counter_changed(expected_counter, host.clipboard_change_counter())
-    {
+    // Each half of the changed check is contained on its own:
+    // a faulting read (backend panic) is no positive evidence
+    // of a newer copy — like an unreadable read, it must not
+    // sacrifice the snapshot, and on the unwind paths the
+    // guard's containment would otherwise swallow the check
+    // fault with the restore write never issued, leaving the
+    // cleared state or the typed text in place. Containing
+    // the halves separately keeps a fault in one from masking
+    // positive evidence from the other.
+    let text_changed = expected.is_some_and(|expected| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            clipboard_changed_since(host, expected)
+        }))
+        .unwrap_or(false)
+    });
+    let counter_changed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        clipboard_counter_changed(expected_counter, host.clipboard_change_counter())
+    }))
+    .unwrap_or(false);
+    if text_changed || counter_changed {
         let warnings = clipboard_loss_warnings();
         if let Some(loss) = loss {
             let (key, msg) = warnings[loss].clone();
@@ -1937,6 +1954,18 @@ mod tests {
         /// panics — a backend fault inside the write, after
         /// it landed.
         panic_after_set_text: AtomicBool,
+        /// When set, the contention gate arms a one-shot
+        /// change-counter panic and then panics itself — a
+        /// pre-chord fault whose unwind restore then faults
+        /// in its changed-clipboard check.
+        panic_counter_on_gate: AtomicBool,
+        /// One-shot panic for the next change-counter read.
+        panic_on_counter: AtomicBool,
+        /// When set, the all-formats snapshot read panics.
+        panic_on_snapshot: AtomicBool,
+        /// When set, asking for the paste modifier panics —
+        /// a fault in chord setup, before any key goes down.
+        panic_on_shortcut_modifier: AtomicBool,
         /// VKs whose upcoming checked keybd KeyUps report failure
         /// without landing, one failure per queued entry.
         fail_keybd_up_checked: Mutex<Vec<i32>>,
@@ -2011,6 +2040,10 @@ mod tests {
                 panic_after_clear: AtomicBool::new(false),
                 panic_on_gate: AtomicBool::new(false),
                 panic_after_set_text: AtomicBool::new(false),
+                panic_counter_on_gate: AtomicBool::new(false),
+                panic_on_counter: AtomicBool::new(false),
+                panic_on_snapshot: AtomicBool::new(false),
+                panic_on_shortcut_modifier: AtomicBool::new(false),
                 fail_keybd_up_checked: Mutex::new(Vec::new()),
                 fail_keybd_down_checked: Mutex::new(Vec::new()),
                 fail_send_key_checked: Mutex::new(Vec::new()),
@@ -2131,6 +2164,19 @@ mod tests {
             self.panic_after_set_text.store(true, Ordering::Relaxed);
             self
         }
+        fn panic_counter_on_gate(self) -> Self {
+            self.panic_counter_on_gate.store(true, Ordering::Relaxed);
+            self
+        }
+        fn panic_on_snapshot(self) -> Self {
+            self.panic_on_snapshot.store(true, Ordering::Relaxed);
+            self
+        }
+        fn panic_on_shortcut_modifier(self) -> Self {
+            self.panic_on_shortcut_modifier
+                .store(true, Ordering::Relaxed);
+            self
+        }
         fn overwrite_after_write(self, text: &str) -> Self {
             *self.concurrent_overwrite.lock().unwrap() = Some(text.to_string());
             self
@@ -2197,6 +2243,9 @@ mod tests {
             }
         }
         fn clipboard_snapshot_formats_capped(&self, _max_bytes: usize) -> ClipboardFormatsSnapshot {
+            if self.panic_on_snapshot.swap(false, Ordering::Relaxed) {
+                panic!("backend fault in snapshot read");
+            }
             if self.formats_too_large.load(Ordering::Relaxed) {
                 self.log
                     .lock()
@@ -2222,7 +2271,19 @@ mod tests {
             self.bump_counter();
         }
         fn clipboard_change_counter(&self) -> Option<u64> {
+            if self.panic_on_counter.swap(false, Ordering::Relaxed) {
+                panic!("backend fault in change-counter read");
+            }
             *self.counter.lock().unwrap()
+        }
+        fn shortcut_modifier_vk(&self) -> i32 {
+            if self
+                .panic_on_shortcut_modifier
+                .swap(false, Ordering::Relaxed)
+            {
+                panic!("backend fault in shortcut-modifier lookup");
+            }
+            0xA2
         }
         fn clipboard_has_non_text_content(&self) -> Option<bool> {
             Some(self.non_text_content.load(Ordering::Relaxed))
@@ -2258,6 +2319,10 @@ mod tests {
         fn clipboard_wait_for_free(&self) -> bool {
             if let Some(other) = self.copy_during_gate.lock().unwrap().take() {
                 self.user_copy(&other);
+            }
+            if self.panic_counter_on_gate.swap(false, Ordering::Relaxed) {
+                self.panic_on_counter.store(true, Ordering::Relaxed);
+                panic!("backend fault in contention gate");
             }
             if self.panic_on_gate.swap(false, Ordering::Relaxed) {
                 panic!("backend fault in contention gate");
@@ -2722,6 +2787,77 @@ mod tests {
                 "nothing may paste, entries {entries:?}"
             );
         }
+    }
+
+    #[test]
+    fn type_text_restore_check_fault_still_restores_and_repanics() {
+        // A pre-chord fault (contention gate, after the clear
+        // landed) unwinds through the restore guard, but the
+        // restore's changed-clipboard check then faults itself
+        // (change-counter read): the check panic was contained
+        // by the guard's drop, so the restore write never ran
+        // and the cleared state stayed where the user's
+        // previous contents were. A faulting check is no
+        // positive evidence of a newer copy — like an
+        // unreadable read, it must not sacrifice the snapshot.
+        // The original gate fault must still propagate.
+        let host = MockHost::new(false)
+            .with_text("keep")
+            .with_counter()
+            .panic_counter_on_gate();
+        let mut playback = MockPlayback::running();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        }));
+        let payload = r.expect_err("gate panic must propagate");
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("backend fault in contention gate")
+        );
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        assert_eq!(
+            host.entries().last().map(String::as_str),
+            Some("set_text(keep)"),
+            "entries {:?}",
+            host.entries()
+        );
+    }
+
+    #[test]
+    fn type_text_snapshot_read_panic_leaves_clipboard_untouched() {
+        // A fault during the snapshot read happens before the
+        // dance overwrites anything: nothing to restore, and
+        // no clear/write may be issued on the unwind.
+        let host = MockHost::new(false).with_text("keep").panic_on_snapshot();
+        let mut playback = MockPlayback::running();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        }));
+        assert!(r.is_err(), "snapshot panic must propagate");
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        assert!(host.entries().is_empty(), "entries {:?}", host.entries());
+    }
+
+    #[test]
+    fn type_text_chord_setup_panic_restores_snapshot_and_repanics() {
+        // A fault in paste-chord setup (modifier lookup, before
+        // any key goes down) with the typed text already on the
+        // clipboard must still restore the snapshot.
+        let host = MockHost::new(false)
+            .with_text("keep")
+            .panic_on_shortcut_modifier();
+        let mut playback = MockPlayback::running();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+        }));
+        assert!(r.is_err(), "chord-setup panic must propagate");
+        assert_eq!(host.text.lock().unwrap().clone(), "keep");
+        assert_eq!(
+            host.entries().last().map(String::as_str),
+            Some("set_text(keep)"),
+            "entries {:?}",
+            host.entries()
+        );
     }
 
     #[test]
