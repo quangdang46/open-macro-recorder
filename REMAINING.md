@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  95dc3be7, targeted green `-j1` flock on merged head:
+  engine mcr_roundtrip_losses 10/0, app compile-bin
+  40/0; both slices fail-first): a window caption/process
+  name containing the overlapping separator " : : "
+  corrupted on save/reload (caption truncated, regex
+  flipped off, WAIT appear flipped to disappear, MOVE
+  WINDOW state/rect shifted) across 8 window/process
+  commands; parser now anchors the canonical tail and
+  re-joins the caption. `openrecorder-compile` took path
+  arguments verbatim while `--play`/runner strip one
+  surrounding quote pair, so a quoted input failed to
+  read and a quoted `-o` silently wrote an exe literally
+  named with quotes; compile now strips one pair from
+  input/`-o`/`--output`/`--runner` (space and `=` forms).
+  Residuals: UI edit dialogs still reject " : : " in
+  captions (engine load/save now exact), GUI positional
+  quoted path keeps C# parity, quoted non-path values not
+  stripped, DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   163d582b, targeted green `-j1` flock on merged head:
   engine mcr_roundtrip_losses 9/0, app lib runner_prompt
   16/0; both slices fail-first): a window caption/process
