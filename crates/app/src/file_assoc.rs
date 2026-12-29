@@ -778,20 +778,47 @@ fn desktop_entry_text_merged(
 }
 
 /// The existing desktop entry's text for preservation, when
-/// there is a plausibly-sized regular file to read. Anything
-/// else (missing, non-regular, oversize, unreadable) yields
-/// `None` and registration writes the canonical entry as
-/// before — the atomic writer still refuses a non-regular
-/// destination and errors on a read-only one, so no new
-/// failure mode is introduced here.
+/// there is a plausibly-sized regular file to read. A missing
+/// entry yields `Ok(None)` (registration writes the canonical
+/// entry) and a non-regular one also yields `Ok(None)`, so the
+/// atomic writer still refuses it exactly as before. An entry
+/// that exists as a regular file but is oversize or unreadable
+/// is an `Err` instead: it is the file menu editors customise
+/// in place, and merging from nothing there silently wiped
+/// every customisation in it on the next launch — the same
+/// loss [`read_mimeapps`] refuses for the shared defaults
+/// file. The caller leaves such an entry untouched and
+/// reports the error.
 #[cfg(target_os = "linux")]
-fn read_existing_desktop_entry(path: &Path) -> Option<String> {
+fn read_existing_desktop_entry(path: &Path) -> io::Result<Option<String>> {
     const MAX_DESKTOP_ENTRY_BYTES: u64 = 256 * 1024;
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_DESKTOP_ENTRY_BYTES {
-        return None;
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !metadata.is_file() {
+        return Ok(None);
     }
-    openrecorder_engine::read_store_text(path).ok()
+    if metadata.len() > MAX_DESKTOP_ENTRY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "existing desktop entry {} is {} bytes, over the \
+                 {MAX_DESKTOP_ENTRY_BYTES}-byte preservation limit; \
+                 refusing to overwrite it",
+                crate::bounded_path_line(path),
+                metadata.len()
+            ),
+        ));
+    }
+    match openrecorder_engine::read_store_text(path) {
+        Ok(text) => Ok(Some(text)),
+        // Deleted between the metadata check and the read: the
+        // canonical entry simply recreates it.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Full text of the shared-mime-info package declaring `*.mcr`.
@@ -1313,15 +1340,26 @@ pub fn register_linux_association(
     // wholesale: registration runs on every launch, and the
     // entry is the file menu editors customise in place.
     let desktop_path = apps_dir.join(MCR_DESKTOP_FILE);
-    let existing_desktop = read_existing_desktop_entry(&desktop_path);
-    let entry =
-        desktop_entry_text_merged(exe, icon, existing_desktop.as_deref()).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "executable path is not valid UTF-8",
-            )
-        })?;
-    write_if_changed(&desktop_path, entry.as_bytes())?;
+    // An existing entry that cannot be read back for the
+    // preservation merge (oversize/unreadable) is left exactly
+    // as found and reported at the end, instead of being
+    // silently replaced with the canonical entry; the rest of
+    // the registration below does not depend on reading it and
+    // still lands.
+    let mut desktop_error = None;
+    match read_existing_desktop_entry(&desktop_path) {
+        Ok(existing_desktop) => {
+            let entry = desktop_entry_text_merged(exe, icon, existing_desktop.as_deref())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "executable path is not valid UTF-8",
+                    )
+                })?;
+            write_if_changed(&desktop_path, entry.as_bytes())?;
+        }
+        Err(e) => desktop_error = Some(e),
+    }
 
     if let Some(parent) = mimeapps.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1334,7 +1372,10 @@ pub fn register_linux_association(
 
     refresh_linux_mime_database(&data_home.join("mime"));
     refresh_linux_desktop_database(&apps_dir);
-    Ok(())
+    match desktop_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Best-effort: `update-mime-database <mime_dir>`; missing binary or
@@ -2517,6 +2558,91 @@ mod tests {
             assert!(healed.contains("[Desktop Action NewMacro]\n"), "{healed}");
             register_linux_association(&new_exe, &data_home, &config_home).unwrap();
             assert_eq!(std::fs::read_to_string(&desktop_path).unwrap(), healed);
+        }
+
+        #[test]
+        fn linux_register_never_wipes_unreadable_or_oversize_desktop_entry() {
+            // The desktop entry is the file menu editors customise
+            // in place, and registration runs on every launch. An
+            // existing entry this build cannot read back for the
+            // preservation merge — oversize, or unreadable — used
+            // to fall back to the canonical text and silently wipe
+            // every customisation in it, the same loss the
+            // unreadable-`mimeapps.list` guard above refuses for
+            // the shared defaults file. Registration must instead
+            // leave the entry byte-for-byte as found and report
+            // the failure, while still completing the rest of the
+            // registration (mime package, `mimeapps.list` default)
+            // that does not depend on reading it.
+            let (dir, _guard) = tmp_dir("register-oversize-desktop");
+            let data_home = dir.join("data");
+            let config_home = dir.join("config");
+            let exe = dir.join("openrecorder");
+            std::fs::write(&exe, b"fake exe").unwrap();
+            let desktop_path = data_home.join("applications").join(MCR_DESKTOP_FILE);
+            std::fs::create_dir_all(desktop_path.parent().unwrap()).unwrap();
+            // A customised entry padded past the preservation
+            // read cap with comment lines.
+            let mut oversize =
+                String::from("[Desktop Entry]\nType=Application\nName=My Macros\nNoDisplay=true\n");
+            while oversize.len() <= 256 * 1024 {
+                oversize.push_str("# menu-editor notes padding the entry past the cap\n");
+            }
+            std::fs::write(&desktop_path, &oversize).unwrap();
+
+            let result = register_linux_association(&exe, &data_home, &config_home);
+            assert!(
+                result.is_err(),
+                "oversize entry must be reported, not wiped"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&desktop_path).unwrap(),
+                oversize,
+                "oversize entry must survive registration byte-for-byte"
+            );
+            // The rest of the registration still landed.
+            let mimeapps = std::fs::read_to_string(config_home.join("mimeapps.list")).unwrap();
+            assert!(
+                mimeapps.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")),
+                "{mimeapps}"
+            );
+            assert!(data_home
+                .join("mime")
+                .join("packages")
+                .join(MCR_MIME_PACKAGE_FILE)
+                .exists());
+
+            // Same for an entry that exists but cannot be read at
+            // all (permission-denied here; skipped where the test
+            // process can read regardless, e.g. as root).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let customised =
+                    "[Desktop Entry]\nType=Application\nName=My Macros\nNoDisplay=true\n";
+                std::fs::write(&desktop_path, customised).unwrap();
+                std::fs::set_permissions(&desktop_path, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
+                if std::fs::read(&desktop_path).is_err() {
+                    let result = register_linux_association(&exe, &data_home, &config_home);
+                    // Restore readability before asserting so the
+                    // temp-dir cleanup and the read-back work.
+                    std::fs::set_permissions(&desktop_path, std::fs::Permissions::from_mode(0o644))
+                        .unwrap();
+                    assert!(
+                        result.is_err(),
+                        "unreadable entry must be reported, not wiped"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(&desktop_path).unwrap(),
+                        customised,
+                        "unreadable entry must survive registration byte-for-byte"
+                    );
+                } else {
+                    std::fs::set_permissions(&desktop_path, std::fs::Permissions::from_mode(0o644))
+                        .unwrap();
+                }
+            }
         }
     }
 }
