@@ -896,8 +896,10 @@ impl CompileOutputExpectation {
 
     /// No identity check: replace whatever occupies the output.
     /// Prefer [`CompileOutputExpectation::any_for`] when the
-    /// output path is known, so a retargeted symlink is still
-    /// refused.
+    /// output path is known, so a link retargeted before the
+    /// compile starts is refused too; a retarget during the tmp
+    /// write is refused for every form, against the target
+    /// resolved when the compile started.
     pub fn any() -> Self {
         Self {
             state: CompileOutputState::Any { effective: None },
@@ -1622,8 +1624,12 @@ fn compile_commands_inner(
         .and_then(|()| ensure_compile_output_not_app_binary(output))
         .and_then(|()| ensure_compile_output_name_not_mangled(output))
         .and_then(|()| expectation.verify(output))
+        .and_then(|(verified_effective, no_replace)| {
+            ensure_compile_effective_unchanged(output, &effective_output, &verified_effective)
+                .map(|()| no_replace)
+        })
     {
-        Ok((_, no_replace)) => no_replace,
+        Ok(no_replace) => no_replace,
         // `tmp_guard` removes the tmp on return.
         Err(e) => return Err(e),
     };
@@ -1695,6 +1701,38 @@ fn compile_output_mode(previous: Option<u32>, acl_mask: Option<u32>) -> u32 {
             mode & !0o002
         }
     }
+}
+
+/// The rename must land on the symlink-resolved target resolved
+/// when the compile started (`effective_output`, where the tmp
+/// was written and whose mode/attributes were carried over).
+/// The expectation snapshot pins that target for the captured /
+/// `--force` forms, but the path-less
+/// [`CompileOutputExpectation::any`] form and an `Unknown`
+/// snapshot whose capture-time resolve failed pin nothing: their
+/// pre-rename `verify` happily returned a NEW resolved target
+/// after a link retargeted during the tmp write, the caller
+/// discarded it, and the rename landed on the old target while
+/// success was reported for a link now pointing at an untouched
+/// different file (the old target clobbered unasked). Compare
+/// the re-verified target against the compile-start one here so
+/// every expectation form refuses a retarget the same way.
+fn ensure_compile_effective_unchanged(
+    output: &Path,
+    effective_output: &Path,
+    verified_effective: &Path,
+) -> Result<()> {
+    if !paths_eq(
+        &normalized_absolute(verified_effective),
+        &normalized_absolute(effective_output),
+    ) {
+        bail!(
+            "output changed since the overwrite check: {} — \
+             re-run to confirm overwriting the current file",
+            bounded_path_line(output)
+        );
+    }
+    Ok(())
 }
 
 /// Reject a compile output the final tmp+rename must not replace.
@@ -6683,6 +6721,113 @@ mod tests {
             .unwrap();
         assert_ne!(std::fs::read(&target_b).unwrap(), b"TARGET-B-UNTOUCHED");
         assert!(std::fs::symlink_metadata(&out)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// The pre-rename re-verification must land on the target
+    /// resolved when the compile started, for EVERY expectation
+    /// form. The captured / `--force` snapshots pin that target
+    /// themselves, but the path-less `any()` form (and an
+    /// `Unknown` snapshot whose capture-time resolve failed) pin
+    /// nothing: a link retargeted during the tmp write used to
+    /// re-verify cleanly against the NEW target, whose path the
+    /// caller discarded, so the rename clobbered the OLD target
+    /// while success was reported for a link now pointing at an
+    /// untouched different file. The compile-start comparison
+    /// refuses that retarget; the same target (any spelling)
+    /// stays allowed.
+    #[test]
+    fn compile_effective_unchanged_rejects_retarget() {
+        let out = Path::new("/tmp/out.exe");
+        ensure_compile_effective_unchanged(
+            out,
+            Path::new("/tmp/a.exe"),
+            Path::new("/tmp/sub/../a.exe"),
+        )
+        .unwrap();
+        let err = ensure_compile_effective_unchanged(
+            out,
+            Path::new("/tmp/a.exe"),
+            Path::new("/tmp/b.exe"),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("changed since the overwrite check"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    /// Symlinked `-o` semantics at the writer level, beyond the
+    /// link-preservation pin above: a dangling link creates its
+    /// target (fresh-output mode 0755, no tmp litter in the
+    /// target's directory); an existing target keeps its
+    /// permission classes through the link (0600 stays private,
+    /// world-writable is dropped, never widened); and a failed
+    /// compile leaves the target's bytes and mode untouched —
+    /// the tmp+rename never writes through the link in place.
+    #[cfg(unix)]
+    #[test]
+    fn compile_symlink_dangling_mode_and_failure_semantics() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!(
+            "or_compile_symlink_semantics_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let settings = eng::CompiledExeSettings::default();
+        let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        // Dangling link into another directory: target created,
+        // link kept, fresh mode, no tmp litter beside the target.
+        let elsewhere = tmp.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let target = elsewhere.join("created.exe");
+        let link = tmp.join("dangling.exe");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        compile_commands(&commands, &link, &runner, &settings, true).unwrap();
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!std::fs::read(&target).unwrap().is_empty());
+        assert_eq!(mode_of(&target), 0o755);
+        let litter: Vec<_> = std::fs::read_dir(&elsewhere)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(litter.is_empty(), "tmp litter: {litter:?}");
+
+        // Existing target mode through the link: private stays
+        // private (execute added for the owner only), and a
+        // world-writable target never yields a world-writable exe.
+        for (before, after) in [(0o600, 0o700), (0o666, 0o775)] {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(before)).unwrap();
+            compile_commands(&commands, &link, &runner, &settings, true).unwrap();
+            assert_eq!(mode_of(&target), after, "mode {before:o} through link");
+            assert!(std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+
+        // Failed compile (foreign template): target bytes + mode
+        // and the link itself are exactly as before.
+        let bytes_before = std::fs::read(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let foreign = tmp.join("foreign");
+        std::fs::write(&foreign, b"\x7fELF\x02\x01\x01\x00FAKE-ELF").unwrap();
+        assert!(compile_commands(&commands, &link, &foreign, &settings, true).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), bytes_before);
+        assert_eq!(mode_of(&target), 0o640);
+        assert!(std::fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
             .is_symlink());
