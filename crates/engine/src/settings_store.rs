@@ -1740,11 +1740,19 @@ pub(crate) fn ensure_config_dir(dir: &Path) -> io::Result<()> {
 /// keeps its target's mode), owned by the effective user — and
 /// the chmod goes through an opened fd whose identity is
 /// re-checked against the named entry, so a swap between the
-/// check and the chmod cannot redirect it. Owner bits are
-/// preserved, so a read-only directory stays read-only. An
-/// unrelated existing directory is never chmod-ed. Tightening
-/// failure is ignored: it must never turn a save or a lock
-/// acquire into an error. Off unix this is plain
+/// check and the chmod cannot redirect it. Owner read/write
+/// bits are preserved, so a read-only directory stays
+/// read-only; the one owner bit restored is execute, without
+/// which the owner cannot reach anything inside the leaf at
+/// all — a trial leaf that lost it (stray recursive chmod,
+/// backup restore) made even an existing marker answer EACCES
+/// and panicked startup, though the owner could still chmod
+/// the leaf itself. A leaf with no owner read bit cannot be
+/// opened for the fd chmod, so that one case chmods the named
+/// entry under the same guards, re-checked immediately
+/// before. An unrelated existing directory is never chmod-ed.
+/// Tightening failure is ignored: it must never turn a save or
+/// a lock acquire into an error. Off unix this is plain
 /// `create_dir_all`, as before.
 pub(crate) fn ensure_owner_only_dir(dir: &Path, owned_leaf_names: &[&str]) -> io::Result<()> {
     match fs::symlink_metadata(dir) {
@@ -1809,8 +1817,8 @@ fn create_owner_only_dir(dir: &Path, owned_leaf_names: &[&str]) -> io::Result<()
 }
 
 /// Best-effort strip of group/other access from an existing
-/// app-owned directory; see [`ensure_owner_only_dir`] for the
-/// guards.
+/// app-owned directory, restoring a missing owner execute
+/// bit; see [`ensure_owner_only_dir`] for the guards.
 fn tighten_owner_only_dir_mode(dir: &Path, named: &fs::Metadata, owned_leaf_names: &[&str]) {
     #[cfg(unix)]
     {
@@ -1822,15 +1830,45 @@ fn tighten_owner_only_dir_mode(dir: &Path, named: &fs::Metadata, owned_leaf_name
             return;
         }
         // SAFETY: geteuid has no preconditions.
-        if named.uid() != unsafe { libc::geteuid() } {
+        let euid = unsafe { libc::geteuid() };
+        if named.uid() != euid {
             return;
         }
+        // Owner read/write preserved, owner execute restored,
+        // group/other stripped.
+        let healed = |mode: u32| (mode & 0o700) | 0o100;
         let mode = named.permissions().mode() & 0o777;
-        if mode & 0o077 == 0 {
+        if healed(mode) == mode {
             return;
         }
-        let Ok(opened) = fs::File::open(dir) else {
-            return;
+        let opened = match fs::File::open(dir) {
+            Ok(opened) => opened,
+            Err(_) => {
+                // Unopenable (no owner read bit): no fd to chmod
+                // through, but the owner can still chmod the
+                // named entry, so a `0077`/`0200` leaf does not
+                // stay unreachable — and group/world-accessible
+                // — forever. Re-check the named entry
+                // immediately before the path chmod; a swapper
+                // would need write access to the containing
+                // directory, where they could already replace
+                // the leaf outright.
+                if let Ok(rechecked) = fs::symlink_metadata(dir) {
+                    let rechecked_mode = rechecked.permissions().mode() & 0o777;
+                    if rechecked.file_type().is_dir()
+                        && rechecked.uid() == euid
+                        && rechecked.dev() == named.dev()
+                        && rechecked.ino() == named.ino()
+                        && healed(rechecked_mode) != rechecked_mode
+                    {
+                        let _ = fs::set_permissions(
+                            dir,
+                            fs::Permissions::from_mode(healed(rechecked_mode)),
+                        );
+                    }
+                }
+                return;
+            }
         };
         let Ok(current) = opened.metadata() else {
             return;
@@ -1842,8 +1880,8 @@ fn tighten_owner_only_dir_mode(dir: &Path, named: &fs::Metadata, owned_leaf_name
             return;
         }
         let current_mode = current.permissions().mode() & 0o777;
-        if current_mode & 0o077 != 0 {
-            let _ = opened.set_permissions(fs::Permissions::from_mode(current_mode & 0o700));
+        if healed(current_mode) != current_mode {
+            let _ = opened.set_permissions(fs::Permissions::from_mode(healed(current_mode)));
         }
     }
     #[cfg(not(unix))]
