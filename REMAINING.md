@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  3937d4bf, targeted green `-j1` flock on merged head:
+  app lib launchd 12/0, engine lib type_text 33/0;
+  slice-level fail-first both): externally added
+  launchd Sockets/MachServices demand activation and
+  load-restricting LimitLoad* keys read as current and
+  survived heals, firing extra or never; proven drift
+  now heals, inert spellings (empty sockets, all-false
+  MachServices, Aqua-only session) preserved. Faults
+  in TYPE TEXT before the paste chord, after the
+  clipboard overwrite landed, skipped restoring prior
+  contents; a restore guard now covers every fault
+  after overwrite. Residuals: launchd LaunchEvents
+  still a user extra, pre-existing failing clipboard
+  warnings test on base, real Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+
+- Two more audit slices merged 2026-12-29 (merged head
   955e05dc, targeted green `-j1` flock on merged head:
   app lib launchd drift/preserves 2/0, engine lib
   type_text_/paste_panic 45/0; slice-level fail-first
