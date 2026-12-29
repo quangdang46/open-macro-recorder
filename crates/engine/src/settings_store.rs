@@ -538,6 +538,66 @@ fn bak_slot_is_usable(bak: &Path) -> bool {
     }
 }
 
+/// Whether backup slot `bak` resolves to the very file the store
+/// at `path` resolves to — a `.bak` symlink or hard link to the
+/// store, the store symlinked onto its own `.bak` slot, or any
+/// spelling of those. Such a slot's bytes are identical to the
+/// original only because it IS the original: counting it as the
+/// preserved copy lets the save destroy the only copy (an
+/// in-place save rewrites the shared inode, a rename save
+/// replaces the target the slot link points at). Identity first
+/// (catches hard links, whose canonical paths differ), canonical
+/// path second (catches a symlink alias whose identity probe
+/// cannot open the file).
+fn bak_slot_aliases_store(path: &Path, bak: &Path) -> bool {
+    let identity = recent_file_identity(path);
+    if identity.is_some() && identity == recent_file_identity(bak) {
+        return true;
+    }
+    match (fs::canonicalize(path), fs::canonicalize(bak)) {
+        (Ok(store), Ok(slot)) => store == slot,
+        _ => false,
+    }
+}
+
+/// Whether backup slot `bak` is the path the store's own symlink
+/// chain lands on — the store symlinked onto its own `.bak`
+/// slot. That slot cannot hold the preserved copy at all: it is
+/// where the save itself lands, so a copy written there is
+/// overwritten by the save, and renaming the store link onto it
+/// would replace the target with the link and unlink the
+/// original. The preserve must use a later slot. Compared by
+/// [`snapshot_key`] so `./` and symlinked-parent spellings of
+/// the same landing path still match.
+fn bak_slot_is_store_target(path: &Path, bak: &Path) -> bool {
+    resolve_symlink_target(path).is_ok_and(|target| snapshot_key(&target) == snapshot_key(bak))
+}
+
+/// Whether `bak` is another name for the store's own directory
+/// ENTRY (a hard link to the store file, or to the store link
+/// itself): `rename(path, bak)` is then a no-op success that
+/// moves nothing, so a rename-aside preserve claiming that slot
+/// would leave the original in place for the save to refuse —
+/// or, where the writer's own re-check also mistook the alias
+/// for a preserved copy, destroy. Unix-only entry identity; off
+/// unix the copy preserve's alias check still covers the
+/// readable case.
+fn bak_entry_is_store_entry(path: &Path, bak: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::symlink_metadata(path), fs::symlink_metadata(bak)) {
+            (Ok(store), Ok(slot)) => store.dev() == slot.dev() && store.ino() == slot.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, bak);
+        false
+    }
+}
+
 /// A store whose original bytes a preserve step needed to copy
 /// or rename aside but could not: every backup slot blocked, the
 /// slot writes erroring, or an unreadable/over-cap file that
@@ -781,7 +841,15 @@ fn preserve_store_aside(path: &Path, reason: &'static str, log: bool) -> bool {
     let mut last_err: Option<io::Error> = None;
     for slot in 0..MAX_BAK_SLOTS {
         let bak = bak_candidate(path, slot);
-        if !bak_slot_is_usable(&bak) {
+        if !bak_slot_is_usable(&bak)
+            || bak_slot_is_store_target(path, &bak)
+            || bak_entry_is_store_entry(path, &bak)
+        {
+            // A slot that is the store's own landing path, or
+            // another name for its entry, cannot receive the
+            // rename-aside (see the helpers): the first would
+            // unlink the original, the second is a no-op rename
+            // that preserves nothing. A later slot still can.
             continue;
         }
         match fs::rename(path, &bak) {
@@ -806,7 +874,7 @@ fn preserve_store_aside(path: &Path, reason: &'static str, log: bool) -> bool {
     }
     let detail = match &last_err {
         Some(e) => e.to_string(),
-        None => "every backup slot is owned by another user or not a regular file".to_string(),
+        None => "every backup slot is owned by another user, not a regular file, or aliases the store itself".to_string(),
     };
     if log {
         crate::err_line!(
@@ -848,7 +916,10 @@ fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &'static str, 
     let mut last_err: Option<io::Error> = None;
     for slot in 0..MAX_BAK_SLOTS {
         let bak = bak_candidate(path, slot);
-        if !bak_slot_is_usable(&bak) {
+        if !bak_slot_is_usable(&bak) || bak_slot_is_store_target(path, &bak) {
+            // The store's own landing path cannot hold the copy:
+            // the save lands there and would overwrite it (see
+            // `bak_slot_is_store_target`). A later slot still can.
             continue;
         }
         // Identical backup left alone — but only compare through
@@ -857,8 +928,14 @@ fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &'static str, 
         // different-length backup cannot be identical anyway.
         // Only a usable (our own) slot is compared: an identical
         // other-owned `.bak` is still bypassed, so the preserved
-        // bytes also exist in a copy we own.
+        // bytes also exist in a copy we own. A slot aliasing the
+        // store itself is not identical-by-preservation either —
+        // it is the original, and the save is about to replace
+        // or rewrite it — so it falls through to the copy below,
+        // whose rename replaces the alias entry with a real copy
+        // while the store stays put.
         if fs::metadata(&bak).is_ok_and(|md| md.is_file() && md.len() == bytes.len() as u64)
+            && !bak_slot_aliases_store(path, &bak)
             && read_store_bytes(&bak).is_ok_and(|existing| existing == bytes)
         {
             // Already preserved in a slot of our own (an earlier
@@ -888,7 +965,7 @@ fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &'static str, 
         Some(e) => (e.kind(), e.to_string()),
         None => (
             io::ErrorKind::PermissionDenied,
-            "every backup slot is owned by another user or not a regular file".to_string(),
+            "every backup slot is owned by another user, not a regular file, or aliases the store itself".to_string(),
         ),
     };
     if log {
@@ -13333,6 +13410,98 @@ mod tests {
             fs::metadata(&bak).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    /// A leftover `.bak` that ALIASES the store itself — a symlink
+    /// or hard link to the store, or the store symlinked onto its
+    /// own `.bak` slot — must not count as the preserved copy:
+    /// its bytes are identical only because it IS the original,
+    /// so the identical-backup shortcut left the save to destroy
+    /// the only copy of the corrupt document. The preserve must
+    /// land a real copy in a slot that survives the save.
+    #[cfg(unix)]
+    #[test]
+    fn corrupt_store_bak_aliasing_store_does_not_count_as_preserved() {
+        let original = b"{\"Email\": \"a@b.c\", \"Code\": \"XYZ";
+
+        // `.bak` symlink -> store.
+        let dir = temp_file("corrupt-bak-alias-symlink")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let store = dir.join("license.json");
+        fs::write(&store, original).unwrap();
+        let bak = dir.join("license.json.bak");
+        std::os::unix::fs::symlink(&store, &bak).unwrap();
+        save_license_to(&store, &LicenseRecord::default()).unwrap();
+        assert_eq!(fs::read(&bak).unwrap(), original);
+        assert!(!fs::symlink_metadata(&bak).unwrap().file_type().is_symlink());
+
+        // `.bak` hard link -> store: the save writes the shared
+        // inode in place, so an aliased `.bak` would show the new
+        // document instead of the preserved original.
+        let dir = temp_file("corrupt-bak-alias-hardlink")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let store = dir.join("license.json");
+        fs::write(&store, original).unwrap();
+        let bak = dir.join("license.json.bak");
+        fs::hard_link(&store, &bak).unwrap();
+        save_license_to(&store, &LicenseRecord::default()).unwrap();
+        assert_eq!(fs::read(&bak).unwrap(), original);
+
+        // Store symlink -> its own `.bak` slot: that slot is where
+        // the save lands, so the preserved copy must go to the
+        // next slot instead of being overwritten by the save.
+        let dir = temp_file("corrupt-store-links-to-bak")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let store = dir.join("license.json");
+        let bak = dir.join("license.json.bak");
+        fs::write(&bak, original).unwrap();
+        std::os::unix::fs::symlink(&bak, &store).unwrap();
+        save_license_to(&store, &LicenseRecord::default()).unwrap();
+        assert_eq!(fs::read(dir.join("license.json.bak.1")).unwrap(), original);
+        assert_eq!(load_license_from(&store), LicenseRecord::default());
+
+        // Rename-aside path (over-cap store): a `.bak` hard link
+        // makes `rename(store, bak)` a no-op success, and a store
+        // symlinked onto its `.bak` would rename the LINK over
+        // its own target, unlinking the original. Both must move
+        // the store to a later slot instead.
+        let dir = temp_file("overcap-bak-alias-hardlink")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let store = dir.join("license.json");
+        fs::File::create(&store)
+            .unwrap()
+            .set_len(MAX_STORE_BYTES + 1)
+            .unwrap();
+        fs::hard_link(&store, dir.join("license.json.bak")).unwrap();
+        save_license_to(&store, &LicenseRecord::default()).unwrap();
+        assert_eq!(
+            fs::metadata(dir.join("license.json.bak.1")).unwrap().len(),
+            MAX_STORE_BYTES + 1
+        );
+        assert_eq!(load_license_from(&store), LicenseRecord::default());
+
+        let dir = temp_file("overcap-store-links-to-bak")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let store = dir.join("license.json");
+        let bak = dir.join("license.json.bak");
+        fs::File::create(&bak)
+            .unwrap()
+            .set_len(MAX_STORE_BYTES + 1)
+            .unwrap();
+        std::os::unix::fs::symlink(&bak, &store).unwrap();
+        save_license_to(&store, &LicenseRecord::default()).unwrap();
+        assert_eq!(fs::metadata(&bak).unwrap().len(), MAX_STORE_BYTES + 1);
+        assert_eq!(load_license_from(&store), LicenseRecord::default());
     }
 
     #[test]
