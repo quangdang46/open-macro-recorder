@@ -394,11 +394,15 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
     // own settings/trailer spelling, `hideplaybox=1`), `yes`/`no`,
     // `on`/`off`, the single-letter `y`/`n` (`y` is this
     // binary's own overwrite-prompt spelling) and `t`/`f`, and
-    // `enabled`/`disabled` — the `=value` forms of the latter
-    // spellings are already rejected, so their space forms must
-    // not silently become the input either (`--licensed 0`
-    // compiled a same-named file licensed, `--licensed n` and
-    // `--licensed disabled` likewise). An input genuinely
+    // `enabled`/`disabled`/`enable`/`disable` — the `=value`
+    // forms of the latter spellings are already rejected, so
+    // their space forms must not silently become the input
+    // either (`--licensed 0` compiled a same-named file
+    // licensed, `--licensed n` and `--licensed disabled`
+    // likewise). The detached `=value` tail (`--licensed
+    // =false`, a space inside the documented spelling) is the
+    // same mistake and trips the guard the same way. An input
+    // genuinely
     // named e.g. `false`/`0`/`on`/`y` still parses before the
     // flag, after `--`, or after the `=value` spelling. The flag is
     // remembered with the token so the error can give the right
@@ -576,12 +580,17 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                         .to_str()
                         .unwrap_or_default()
                         .trim();
+                    // A detached `=value` tail (`--licensed
+                    // =false`) judges by the value after the `=`;
+                    // the token kept for the error is the whole
+                    // positional, as typed.
+                    let value = next.strip_prefix('=').unwrap_or(next).trim();
                     if [
                         "true", "false", "1", "0", "yes", "no", "on", "off", "y", "n", "t", "f",
-                        "enabled", "disabled",
+                        "enabled", "disabled", "enable", "disable",
                     ]
                     .iter()
-                    .any(|spelling| next.eq_ignore_ascii_case(spelling))
+                    .any(|spelling| value.eq_ignore_ascii_case(spelling))
                     {
                         stray_bool_value = Some((next.to_string(), flag));
                     }
@@ -2358,6 +2367,57 @@ mod tests {
             let a = args_of(parse(&parts).unwrap());
             assert!(
                 ["enabled", "disabled"].contains(&a.input.to_str().unwrap_or_default()),
+                "{parts:?}: {:?}",
+                a.input
+            );
+        }
+    }
+
+    #[test]
+    fn bare_bool_flag_detached_equals_and_enable_disable_are_not_the_input() {
+        // Two more spellings of the same space-form mistake slipped
+        // past the stray-value guard and became the input:
+        // `--licensed =false` (the documented `=value` tail detached
+        // by a space) compiled a same-named file LICENSED, and
+        // `--licensed disable` did the same — while
+        // `--hideplaybox=disable` is already rejected as not
+        // true/false, so neither space form may silently mean the
+        // opposite either.
+        for parts in [
+            vec!["--licensed", "=false", "-o", "out.exe"],
+            vec!["--hideplaybox", "=0", "-o", "out.exe"],
+            vec!["--blockinput", "\"=disabled\"", "-o", "out.exe"],
+            vec!["--licensed", "disable", "-o", "out.exe"],
+            vec!["--hideplaybox", "ENABLE", "-o", "out.exe"],
+        ] {
+            let err = parse(&parts).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("=true/=false"), "{parts:?}: {msg}");
+            assert!(msg.contains("missing <input.mcr>"), "{parts:?}: {msg}");
+        }
+        let err = parse(&["--force", "=true", "-o", "out.exe"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("`--force` does not take a value"), "{msg}");
+        assert!(msg.contains("missing <input.mcr>"), "{msg}");
+        // With the real input after it, the stray token — not the
+        // input — is the extra argument named.
+        let err = parse(&["--hideplaybox", "=false", "in.mcr", "-o", "out.exe"]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("unexpected extra argument `=false`"),
+            "{msg}"
+        );
+        // Inputs genuinely named `enable`/`=false` still parse
+        // before the flag, after `--`, and after the `=value`
+        // spelling.
+        for parts in [
+            vec!["enable", "--hideplaybox", "-o", "out.exe"],
+            vec!["--licensed", "-o", "out.exe", "--", "=false"],
+            vec!["--hideplaybox=false", "disable", "-o", "out.exe"],
+        ] {
+            let a = args_of(parse(&parts).unwrap());
+            assert!(
+                ["enable", "disable", "=false"].contains(&a.input.to_str().unwrap_or_default()),
                 "{parts:?}: {:?}",
                 a.input
             );
