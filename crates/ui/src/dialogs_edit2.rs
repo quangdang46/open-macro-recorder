@@ -105,7 +105,8 @@ use crate::dialogs_edit1::{
     process_combo_refresh_index, process_names_for_dialog, raw_trailing_colon_preservable,
     reject_caption_line_break, reject_caption_nul, reject_caption_unrepresentable,
     reject_escaped_last_field_unrepresentable, reject_field_separator, reject_last_field_separator,
-    reject_open_file_arguments_unrepresentable, reject_process_name_line_break,
+    reject_open_file_arguments_unrepresentable, reject_path_line_break,
+    reject_process_name_line_break,
     reject_set_clipboard_text_unrepresentable, reject_unmatchable_regex, single_line_text,
     text_has_line_break, window_combo_index_for_text, window_combo_refresh_index,
     window_titles_for_dialog, CaptionTail, DialogReject, EditDialogHooks, FocusField,
@@ -487,6 +488,9 @@ impl FileOpenDraft {
             && !self.run_as_admin
             && params.stored.is_empty()
             && raw_trailing_colon_preservable(&path.stored);
+        if path.needs_representability_check() {
+            reject_path_line_break(&self.path_text, "path")?;
+        }
         if path.needs_representability_check() && !path_preservable {
             reject_field_separator(&path.stored)?;
         }
@@ -646,9 +650,11 @@ impl CopyFileDraft {
             });
         }
         if from.needs_representability_check() {
+            reject_path_line_break(&self.from_text, "from")?;
             reject_field_separator(&from.stored)?;
         }
         if to.needs_representability_check() {
+            reject_path_line_break(&self.to_text, "to")?;
             reject_last_field_separator(&to.stored)?;
         }
         // A NUL in either path round-trips (the source is a
@@ -725,6 +731,7 @@ impl DelFileDraft {
             });
         }
         if path.needs_representability_check() {
+            reject_path_line_break(&self.path_text, "path")?;
             reject_last_field_separator(&path.stored)?;
         }
         // An interior NUL round-trips in this raw last field but
@@ -791,6 +798,9 @@ impl IfFileExistsDraft {
                 text: INVALID_PATH_MESSAGE,
                 focus: "path",
             });
+        }
+        if path.needs_representability_check() {
+            reject_path_line_break(&self.path_text, "path")?;
         }
         // No separator check: IF FILE EXISTS is a raw last field
         // whose loader re-joins the tail, and the writer's
@@ -4636,6 +4646,126 @@ mod tests {
         );
     }
 
+    #[test]
+    fn path_drafts_reject_line_break_paths() {
+        // A file picked in the browse dialog can carry a real line
+        // break in its name (legal on Unix), which the line-based
+        // macro file cannot store: `single_line_text` silently
+        // rewrote `\n` to a space and stripped a lone `\r`, so the
+        // stored command opened / copied / deleted / tested a
+        // different file than the one picked. Reject it in every
+        // path draft, leaving the command untouched; the
+        // pasted-CRLF artefact (`\r` + the space the editor
+        // substituted for `\n`) still collapses, and a stored
+        // line-break path stays verbatim on an untouched OK.
+        for bad in ["a\nb.txt", "a\r\nb.txt", "a\rb.txt", "name\r", "\rname.txt"] {
+            let cmd = shared(FileOpenCommand {
+                filename: "orig".into(),
+                arguments: String::new(),
+                run_as_administrator: false,
+            });
+            assert!(
+                matches!(
+                    FileOpenDraft {
+                        path_text: bad.into(),
+                        parameters_text: String::new(),
+                        run_as_admin: false,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::MessageFocused { focus: "path", .. })
+                ),
+                "open path {bad:?} must be rejected"
+            );
+            assert!(lock_command(&cmd).unwrap().to_line().contains(" : orig"));
+
+            for (from_text, to_text, focus) in [
+                (bad.to_string(), "to.txt".to_string(), "from"),
+                ("from.txt".to_string(), bad.to_string(), "to"),
+            ] {
+                let cmd = shared(CopyFileCommand {
+                    from_filename: "orig-from".into(),
+                    to_filename: "orig-to".into(),
+                });
+                assert!(
+                    matches!(
+                        CopyFileDraft { from_text, to_text }.commit(&cmd),
+                        Err(DialogReject::MessageFocused { focus: f, .. }) if f == focus
+                    ),
+                    "copy path {bad:?} must be rejected"
+                );
+                assert_eq!(
+                    lock_command(&cmd).unwrap().to_line(),
+                    "COPY FILE : orig-from : orig-to"
+                );
+            }
+
+            let cmd = shared(DeleteFileCommand {
+                filename: "orig".into(),
+            });
+            assert!(
+                matches!(
+                    DelFileDraft {
+                        path_text: bad.into()
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::MessageFocused { focus: "path", .. })
+                ),
+                "delete path {bad:?} must be rejected"
+            );
+            assert_eq!(
+                lock_command(&cmd).unwrap().to_line(),
+                "DELETE FILE : orig"
+            );
+
+            let cmd = shared(IfFileExistsCommand {
+                filename: "orig".into(),
+            });
+            assert!(
+                matches!(
+                    IfFileExistsDraft {
+                        path_text: bad.into()
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::MessageFocused { focus: "path", .. })
+                ),
+                "if-file path {bad:?} must be rejected"
+            );
+            assert_eq!(
+                lock_command(&cmd).unwrap().to_line(),
+                "IF FILE EXISTS : orig"
+            );
+        }
+        // Paste artefact still collapses to the one space.
+        let cmd = shared(DeleteFileCommand {
+            filename: "orig".into(),
+        });
+        DelFileDraft {
+            path_text: "my\r file.txt".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "DELETE FILE : my file.txt"
+        );
+        // A stored line-break path stays verbatim on an untouched
+        // OK (the form hands an LF back as a space, CR kept) —
+        // only introducing one rejects.
+        for stored in ["dir/my\rfile.txt", "dir/my\r\nfile.txt"] {
+            let cmd = shared(DeleteFileCommand {
+                filename: stored.into(),
+            });
+            DelFileDraft {
+                path_text: stored.replace('\n', " "),
+            }
+            .commit(&cmd)
+            .unwrap();
+            assert_eq!(
+                lock_command(&cmd).unwrap().to_line(),
+                format!("DELETE FILE : {stored}")
+            );
+        }
+    }
 
     #[test]
     fn window_caption_drafts_reject_ignorable_only_titles() {

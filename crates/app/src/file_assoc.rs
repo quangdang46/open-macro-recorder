@@ -437,9 +437,10 @@ struct PreservedDesktopEntry {
 
 /// Read the user configuration out of an existing desktop
 /// entry, or `None` when it carries more than the caps below
-/// (the caller then falls back to the canonical entry rather
-/// than splicing an unbounded file into every launch's
-/// rewrite).
+/// (the caller then leaves the entry untouched and reports
+/// the failure rather than splicing an unbounded file into
+/// every launch's rewrite — or wiping the customisation a
+/// canonical fallback would lose).
 ///
 /// Registration runs on every launch, and this entry is
 /// exactly the file Linux menu editors customise in place —
@@ -701,20 +702,32 @@ fn preserve_desktop_entry(
 /// [`preserve_desktop_entry`]). Merging is idempotent — the
 /// merged text merges to itself — so re-registering an
 /// already-correct customised entry rewrites nothing. An
-/// existing entry that cannot be carried within the caps
-/// falls back to the canonical text, exactly the previous
-/// behaviour, so a moved binary's `Exec` still heals.
+/// existing entry that cannot be carried within the
+/// preservation caps is an `Err`, not a canonical fallback:
+/// falling back silently wiped every customisation in a
+/// readable entry that merely exceeded a cap, the same loss
+/// [`read_existing_desktop_entry`] refuses for an oversize or
+/// unreadable one. The caller leaves such an entry
+/// byte-for-byte as found and reports the error; only a
+/// missing entry (`existing` is `None`) gets the canonical
+/// text. The inner `None` is [`desktop_entry_text`]'s
+/// non-UTF-8-`exe` case.
 #[cfg(target_os = "linux")]
 fn desktop_entry_text_merged(
     exe: &Path,
     icon: Option<&Path>,
     existing: Option<&str>,
-) -> Option<String> {
+) -> io::Result<Option<String>> {
     let canonical_icon = icon.and_then(|p| p.to_str()).map(desktop_string_escape);
-    let Some(preserved) =
-        existing.and_then(|text| preserve_desktop_entry(text, canonical_icon.as_deref()))
-    else {
-        return desktop_entry_text(exe, icon);
+    let Some(existing) = existing else {
+        return Ok(desktop_entry_text(exe, icon));
+    };
+    let Some(preserved) = preserve_desktop_entry(existing, canonical_icon.as_deref()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "existing desktop entry exceeds the preservation limits; \
+             refusing to overwrite it",
+        ));
     };
     // A preserved user key wins over the canonical value for
     // the same key: emitting both would duplicate the key,
@@ -738,7 +751,10 @@ fn desktop_entry_text_merged(
     if !user_has("Comment") {
         text.push_str("Comment=Play OpenMacroRecorder macros (.mcr)\n");
     }
-    text.push_str(&format!("Exec={}\n", desktop_exec_value(exe)?));
+    let Some(exec) = desktop_exec_value(exe) else {
+        return Ok(None);
+    };
+    text.push_str(&format!("Exec={exec}\n"));
     if !user_has("Icon") {
         if let Some(icon) = &canonical_icon {
             text.push_str(&format!("Icon={icon}\n"));
@@ -774,7 +790,7 @@ fn desktop_entry_text_merged(
             text.push_str(&format!("{key}={value}\n"));
         }
     }
-    Some(text)
+    Ok(Some(text))
 }
 
 /// The existing desktop entry's text for preservation, when
@@ -1340,23 +1356,33 @@ pub fn register_linux_association(
     // wholesale: registration runs on every launch, and the
     // entry is the file menu editors customise in place.
     let desktop_path = apps_dir.join(MCR_DESKTOP_FILE);
-    // An existing entry that cannot be read back for the
-    // preservation merge (oversize/unreadable) is left exactly
-    // as found and reported at the end, instead of being
-    // silently replaced with the canonical entry; the rest of
-    // the registration below does not depend on reading it and
+    // An existing entry that cannot be preserved through the
+    // merge — unreadable, oversize, or readable but over a
+    // preservation cap — is left exactly as found and
+    // reported at the end, instead of being silently
+    // replaced with the canonical entry; the rest of the
+    // registration below does not depend on merging it and
     // still lands.
     let mut desktop_error = None;
     match read_existing_desktop_entry(&desktop_path) {
         Ok(existing_desktop) => {
-            let entry = desktop_entry_text_merged(exe, icon, existing_desktop.as_deref())
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "executable path is not valid UTF-8",
-                    )
-                })?;
-            write_if_changed(&desktop_path, entry.as_bytes())?;
+            match desktop_entry_text_merged(exe, icon, existing_desktop.as_deref()) {
+                Ok(entry) => {
+                    let entry = entry.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "executable path is not valid UTF-8",
+                        )
+                    })?;
+                    write_if_changed(&desktop_path, entry.as_bytes())?;
+                }
+                Err(e) => {
+                    desktop_error = Some(io::Error::new(
+                        e.kind(),
+                        format!("{}: {e}", crate::bounded_path_line(&desktop_path)),
+                    ));
+                }
+            }
         }
         Err(e) => desktop_error = Some(e),
     }
@@ -2642,6 +2668,81 @@ mod tests {
                     std::fs::set_permissions(&desktop_path, std::fs::Permissions::from_mode(0o644))
                         .unwrap();
                 }
+            }
+        }
+
+        #[test]
+        fn linux_register_never_wipes_over_cap_desktop_entry() {
+            // A readable entry under the 256 KiB read cap can
+            // still exceed a preservation-merge cap (comment
+            // count, key count, group count, value length,
+            // carried bytes). That used to fall back to the
+            // canonical text and silently wipe every
+            // customisation in it — the same loss the
+            // oversize/unreadable guard above refuses. Like
+            // that case, registration must leave the entry
+            // byte-for-byte as found and report the failure,
+            // while still completing the rest of the
+            // registration that does not depend on merging it.
+            let header = "[Desktop Entry]\nType=Application\nName=My Macros\nNoDisplay=true\n";
+            let mut many_comments = String::from(header);
+            for i in 0..300 {
+                many_comments.push_str(&format!("# menu-editor note {i}\n"));
+            }
+            let mut many_keys = String::from(header);
+            for i in 0..300 {
+                many_keys.push_str(&format!("X-Custom-{i}=value{i}\n"));
+            }
+            let mut many_groups = String::from(header);
+            for i in 0..70 {
+                many_groups.push_str(&format!("[Desktop Action Action{i}]\nName=Action {i}\n"));
+            }
+            let long_value = format!("{header}X-Custom={}\n", "v".repeat(5000));
+            let mut carried_bytes = String::from(header);
+            for i in 0..20 {
+                carried_bytes.push_str(&format!("X-Custom-{i}={}\n", "v".repeat(4000)));
+            }
+            for (tag, customised) in [
+                ("register-over-cap-comments", many_comments),
+                ("register-over-cap-keys", many_keys),
+                ("register-over-cap-groups", many_groups),
+                ("register-over-cap-value", long_value),
+                ("register-over-cap-carried", carried_bytes),
+            ] {
+                assert!(
+                    customised.len() < 256 * 1024,
+                    "{tag}: fixture must stay under the read cap"
+                );
+                let (dir, _guard) = tmp_dir(tag);
+                let data_home = dir.join("data");
+                let config_home = dir.join("config");
+                let exe = dir.join("openrecorder");
+                std::fs::write(&exe, b"fake exe").unwrap();
+                let desktop_path = data_home.join("applications").join(MCR_DESKTOP_FILE);
+                std::fs::create_dir_all(desktop_path.parent().unwrap()).unwrap();
+                std::fs::write(&desktop_path, &customised).unwrap();
+
+                let result = register_linux_association(&exe, &data_home, &config_home);
+                assert!(
+                    result.is_err(),
+                    "{tag}: over-cap entry must be reported, not wiped"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&desktop_path).unwrap(),
+                    customised,
+                    "{tag}: over-cap entry must survive registration byte-for-byte"
+                );
+                // The rest of the registration still landed.
+                let mimeapps = std::fs::read_to_string(config_home.join("mimeapps.list")).unwrap();
+                assert!(
+                    mimeapps.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")),
+                    "{tag}: {mimeapps}"
+                );
+                assert!(data_home
+                    .join("mime")
+                    .join("packages")
+                    .join(MCR_MIME_PACKAGE_FILE)
+                    .exists());
             }
         }
     }
