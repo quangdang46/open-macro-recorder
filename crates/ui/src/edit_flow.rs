@@ -5857,9 +5857,17 @@ impl AppState {
         // known so saving again after the refusal (or declining
         // the prompt) deliberately overwrites. A picker-confirmed
         // Save-As (`expecting`) already guards its overwrite
-        // against the confirm-time snapshot, and a clean save
-        // never reaches here (the no-op above preserves the
-        // external version and its prompt).
+        // against the confirm-time snapshot. A clean save over a
+        // still-regular file never reaches here (the no-op above
+        // preserves the external version and its prompt), but a
+        // clean document whose file was replaced by a non-file
+        // (directory, FIFO, …) falls through the no-op and lands
+        // here: the path no longer holds the document, so the
+        // refusal must dirty it like any other failed save —
+        // otherwise closing skips the save prompt and the only
+        // copy is lost. Invalidate the saved snapshot too, so
+        // undoing back to the loaded content cannot read clean
+        // against a path that holds something else.
         if expecting.is_none() && self.file_path.as_deref() == Some(path) {
             if let Some(w) = &self.file_watch {
                 if let Some(disk_bytes) = w.unacknowledged_disk_change(path, text.as_bytes()) {
@@ -5867,6 +5875,8 @@ impl AppState {
                         w.note_known_content(path, bytes);
                     }
                     w.queue_reload_prompt(path);
+                    self.saved_text = None;
+                    self.dirty = true;
                     return Err(crate::file_watch::external_change_error(path));
                 }
             }
