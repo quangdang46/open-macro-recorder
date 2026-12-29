@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  c93bc319, targeted green `-j1` flock on merged head:
+  app lib compile_ 46/0, engine lib settings_store::
+  175/0; both slices fail-first): a compile output whose
+  parent directory was renamed away and replaced at the
+  same spelling silently landed in the replacement (or
+  orphaned its tmp); the parent (dev, inode) is now
+  pinned at capture and compile start, and on Linux/macOS
+  the tmp is created/renamed/removed fd-relative to the
+  held parent dir, with identity re-checked before sweep,
+  before rename, and after rename (final-window swap
+  lands only in the original dir and reports error).
+  Macro save resolved a symlinked destination once and
+  renamed over it unconditionally, so a mid-save
+  retarget/replacement/hard-link-added/parent-link
+  retarget clobbered the old target while reporting
+  success; the shared atomic writer now pins resolved
+  target, landing path and existing-file identity and
+  re-verifies before every commit point, refusing with
+  a save-again error and no orphan tmp. Residuals:
+  unreadable parent / non-Linux-macOS unix / Windows
+  compile landing stays spelling-based, JSON store
+  writer has the analogous retarget window, off-unix
+  macro-save identity is spelling/presence only, real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   9a5ed0ac, targeted green `-j1` flock on merged head:
   app lib compile_ 44/0, engine lib settings_store::
   174/0; both slices fail-first): a compile output whose
