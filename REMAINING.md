@@ -8536,6 +8536,31 @@ evidence from the named platform before it is marked done.
   clean 01b1b515 too (root env?), worth a look;
   maintainer decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-29 (merged head
+  b775e8ee, targeted green `-j1` flock Xvfb on merged
+  head: engine lib linux_wayland_clipboard 7/0, ui lib
+  failed_save_of_clean_document_stays_dirty 1/0;
+  slice-level fail-first both): the long-failing dirty-
+  save test was a real defect, not root-env — when the
+  open file was replaced by a directory, the external-
+  change refusal returned early without setting dirty
+  or invalidating the saved snapshot, so a clean
+  document whose save was refused still read clean and
+  closing skipped the save prompt; the refusal now
+  mirrors the write-failure path. The Wayland portal
+  clipboard reader matched owner MIME types exactly
+  against lowercase spellings, so an owner advertising
+  only `text/plain;charset=UTF-8` read as an empty
+  clipboard (IF CLIPBOARD EMPTY branch, TYPE TEXT
+  snapshot restore wiping real contents); matching is
+  now case-insensitive, returning the owner's spelling.
+  Residuals: refusal message wording when the path is
+  a directory ("save again" refuses identically), live
+  Wayland portal session unverified, MIME parameter-
+  spacing variants unmatched, real Windows/macOS/
+  desktop DOC-20; maintainer decisions, glyph/halftone
+  oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
