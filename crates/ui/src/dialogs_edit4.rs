@@ -104,7 +104,7 @@ use crate::dialogs_edit1::{
     arm_prevent_form_close, multiline_text, notify_reject_focus, path_field_text,
     preserved_path_field, preserved_single_line_field, preserved_text_field,
     preserved_trimmed_field, reject_escaped_last_field_unrepresentable,
-    reject_if_clipboard_text_unrepresentable, reject_last_field_separator,
+    reject_if_clipboard_text_unrepresentable, reject_last_field_separator, reject_path_line_break,
     reject_repeat_prompt_unrepresentable, reject_trailing_nul, DialogOutcome, DialogReject,
     EditDialogHooks, FocusField, NotifyRequest,
 };
@@ -1200,6 +1200,9 @@ impl PlayMacroDraft {
                 text: PLAY_MACRO_PATH_TOO_LONG_MESSAGE,
                 focus: "path",
             });
+        }
+        if path.needs_representability_check() {
+            reject_path_line_break(&self.path, "path")?;
         }
         // No separator check: PLAY MACRO is a raw last field
         // whose loader re-joins the tail, and the writer's
@@ -5649,6 +5652,44 @@ mod tests {
                 EditDialogFields::PlayMacro(ref f) if f.filename == ok
             ));
         }
+    }
+
+    #[test]
+    fn play_macro_rejects_line_break_path() {
+        // Same rule as the other path drafts: a picked macro file
+        // whose name carries `\n` or a lone `\r` was silently
+        // stored with the break rewritten to a space / stripped,
+        // so playback inlined a different (or no) macro than the
+        // one picked. The pasted-CRLF artefact still collapses
+        // and a stored line-break path stays verbatim untouched.
+        for bad in ["a\nb.mcr", "a\r\nb.mcr", "a\rb.mcr", "name\r"] {
+            let cmd = shared(PlayMacroCommand {
+                filename: "orig.mcr".into(),
+            });
+            assert!(
+                matches!(
+                    PlayMacroDraft { path: bad.into() }.commit(&cmd),
+                    Err(DialogReject::MessageFocused { focus: "path", .. })
+                ),
+                "play-macro path {bad:?} must be rejected"
+            );
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::PlayMacro(ref f) if f.filename == "orig.mcr"
+            ));
+        }
+        let cmd = shared(PlayMacroCommand {
+            filename: "orig.mcr".into(),
+        });
+        PlayMacroDraft {
+            path: "my\r macro.mcr".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlayMacro(ref f) if f.filename == "my macro.mcr"
+        ));
     }
 
     #[test]

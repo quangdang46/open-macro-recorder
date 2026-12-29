@@ -793,6 +793,19 @@ pub(crate) fn reject_process_name_line_break(text: &str) -> Result<(), DialogRej
     )
 }
 
+/// [`reject_name_line_break`] for a file path. A file picked in
+/// the browse dialog can carry a line break in its name (legal
+/// on Unix), but no path field escapes one, so storing it would
+/// name the mangled spelling's file instead — for DELETE FILE,
+/// delete it. `focus` is the dialog's path-field key.
+pub(crate) fn reject_path_line_break(text: &str, focus: &'static str) -> Result<(), DialogReject> {
+    reject_name_line_break(
+        text,
+        "This path contains a line break, which the macro file format cannot store — the path would change when the macro is saved and reloaded, naming a different file. Please rename the file or choose a different one.",
+        focus,
+    )
+}
+
 /// Reject a literal NUL in a window caption / process name that
 /// can never match, for the OPEN FILE / TYPE ENVIRONMENT reason
 /// rather than a file-format one: as a middle field it
