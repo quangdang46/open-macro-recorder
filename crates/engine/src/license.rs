@@ -1135,7 +1135,10 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     // GUID/`.trial` leaf an older build left at `0755` is
     // tightened best-effort when it is a real directory owned
     // by us — never through a symlink, never an unrelated
-    // directory), ancestors capped at `0755`. The marker's
+    // directory — and a leaf that lost its owner execute bit
+    // has it restored, so permission damage degrades to a
+    // healed leaf instead of a startup panic), ancestors
+    // capped at `0755`. The marker's
     // timestamps are the trial state, so another local user
     // must not be able to traverse in and reach it, exactly
     // like the config directory's stores.
@@ -2460,6 +2463,66 @@ mod tests {
                 mtime_before,
                 "{tag}: tightening moved the trial start"
             );
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trial_leaf_without_owner_execute_is_healed_instead_of_panicking() {
+        // A trial leaf that lost its owner execute bit (a stray
+        // recursive chmod, a backup restore, permission damage)
+        // is unreachable by its owner: even with a valid marker
+        // inside, the exclusive create answers EACCES instead
+        // of AlreadyExists and startup panics through the fatal
+        // boundary. The leaf is app-owned and the owner can
+        // still chmod it, so the missing execute bit must be
+        // restored best-effort — owner read/write bits preserved
+        // (a read-only leaf stays read-only, no write is
+        // granted), group/other bits stripped in the same pass
+        // — and the trial answer must come from the existing
+        // marker, untouched. A leaf with no owner read bit
+        // cannot even be opened for an fd chmod, so that case
+        // chmods by path under the same guards.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+        let base = trial_test_dir("leaf-no-owner-execute");
+        for (tag, leaf, before, after, with_marker) in [
+            ("lost-x", TRIAL_APP_GUID, 0o600, 0o700, true),
+            ("lost-x-wide", TRIAL_DIR_NAME, 0o655, 0o700, true),
+            ("read-only", TRIAL_APP_GUID, 0o400, 0o500, true),
+            ("group-world-only", TRIAL_APP_GUID, 0o077, 0o100, true),
+            ("write-only-fresh", TRIAL_DIR_NAME, 0o200, 0o300, false),
+        ] {
+            let dir = base.join(tag).join(leaf);
+            fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join(TRIAL_MARKER_NAME);
+            let mtime_before = if with_marker {
+                fs::write(&marker, "existing marker").unwrap();
+                Some(fs::metadata(&marker).unwrap().modified().unwrap())
+            } else {
+                None
+            };
+            fs::set_permissions(&dir, fs::Permissions::from_mode(before)).unwrap();
+            for run in 0..2 {
+                let left = trial_days_left_in(&dir, 40, Local::now().naive_local());
+                assert!((39..=40).contains(&left), "{tag} run {run} left={left}");
+                assert_eq!(
+                    mode(&dir),
+                    after,
+                    "{tag} run {run}: leaf execute bit not healed"
+                );
+            }
+            if let Some(mtime_before) = mtime_before {
+                assert_eq!(
+                    fs::metadata(&marker).unwrap().modified().unwrap(),
+                    mtime_before,
+                    "{tag}: healing moved the trial start"
+                );
+            }
+            // Restore full access so cleanup can remove the tree
+            // on a non-root test host too.
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let _ = fs::remove_dir_all(&base);
     }

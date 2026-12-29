@@ -133,8 +133,15 @@ impl CliArgs {
     /// second-instance forward) and the macro silently never plays.
     pub fn headless_play_missing_file(&self) -> bool {
         let first = self.raw.first().map(OsString::as_os_str);
-        (first == Some(OsStr::new("--play")) || first == Some(OsStr::new("--play=")))
-            && self.headless_play.is_none()
+        // `--play=<value>` with an empty or quoted-empty value
+        // (`--play=`, `--play='""'`) is missing too: `parse_cli_args`
+        // filters both to no headless file, and the bare `--play`
+        // spelling covers its own empty/quoted-empty file argument
+        // the same way.
+        let equals_empty = first
+            .and_then(|f| strip_ascii_prefix_os(f, "--play="))
+            .is_some_and(|v| strip_surrounding_quote_pair(&v).is_empty());
+        (first == Some(OsStr::new("--play")) || equals_empty) && self.headless_play.is_none()
     }
 
     /// Arguments after the `--play` file (`--play a.mcr b.mcr`,
@@ -457,7 +464,12 @@ where
     // or the `--play=<file>` spelling with a non-empty value. An
     // empty value in either spelling (`--play=`, `--play ""` — a
     // shell variable that expanded away) is the missing-file usage
-    // error, not a file named "".
+    // error, not a file named "". The quoted-empty spelling
+    // (`--play '""'`, `--play='""'` — nested quoting copied from a
+    // script/task definition) is the same: `main` strips one
+    // surrounding quote pair before opening, so it named the empty
+    // path and failed with a bare "cannot read : ..." instead of
+    // the usage error the runner/compile quoted-empty paths get.
     let headless_play = match raw.first() {
         Some(first) if first == "--play" => {
             // `--play -- <file>` takes the separator every other
@@ -471,9 +483,12 @@ where
             } else {
                 1
             };
-            raw.get(file_index).filter(|v| !v.is_empty()).cloned()
+            raw.get(file_index)
+                .filter(|v| !strip_surrounding_quote_pair(v).is_empty())
+                .cloned()
         }
-        Some(first) => strip_ascii_prefix_os(first, "--play=").filter(|v| !v.is_empty()),
+        Some(first) => strip_ascii_prefix_os(first, "--play=")
+            .filter(|v| !strip_surrounding_quote_pair(v).is_empty()),
         None => None,
     };
 
@@ -1308,6 +1323,43 @@ mod tests {
         // value — `main` reports the usage error either way.
         let a = parse_cli_args(["--play", "", "x.mcr"]);
         assert!(a.headless_play_missing_file());
+    }
+
+    #[test]
+    fn play_quoted_empty_file_arg_is_missing_file_usage_error() {
+        // The quoted-empty spelling (`--play '""'`, copied from a
+        // script/task definition with nested quoting) strips to
+        // the empty path in `main`, so it must be the same
+        // missing-file usage error as `--play ""` / `--play=` —
+        // the runner and compile binaries already treat their
+        // quoted-empty path arguments that way. It used to become
+        // a file named `""`, strip to `` in `main`, and fail with
+        // a bare "cannot read : ..." instead of the usage error.
+        for args in [
+            vec!["--play", "\"\""],
+            vec!["--play=\"\""],
+            vec!["--play", "--", "\"\""],
+        ] {
+            let a = parse_cli_args(args.clone());
+            assert_eq!(a.headless_play, None, "{args:?}");
+            assert!(a.headless_play_missing_file(), "{args:?}");
+            assert!(!a.headless_play_extra_args(), "{args:?}");
+            assert_eq!(a.unknown_arg(), None, "{args:?}");
+        }
+        // Still missing (not extra) when more args follow.
+        let a = parse_cli_args(["--play", "\"\"", "x.mcr"]);
+        assert!(a.headless_play_missing_file());
+        // A quoted real path still plays (one pair stripped in
+        // `main`), and a double-quoted name keeps its inner pair.
+        let a = parse_cli_args(["--play", "\"x.mcr\""]);
+        assert_eq!(a.headless_play.as_deref(), Some(OsStr::new("\"x.mcr\"")));
+        assert!(!a.headless_play_missing_file());
+        let a = parse_cli_args(["--play=\"\"x.mcr\"\""]);
+        assert_eq!(
+            a.headless_play.as_deref(),
+            Some(OsStr::new("\"\"x.mcr\"\""))
+        );
+        assert!(!a.headless_play_missing_file());
     }
 
     #[test]
