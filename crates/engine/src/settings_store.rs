@@ -5723,6 +5723,13 @@ fn sync_parent_dir(path: &Path) {
 /// - a symlinked path stays a symlink — the write lands on the
 ///   resolved target (a dangling link creates its target), like
 ///   `StreamWriter`/`fs::write` following the link;
+/// - a destination changed mid-save — final or parent link
+///   retargeted, existing file replaced/deleted, a file
+///   appearing where none was, a hard link added — is refused
+///   with the tmp removed and both targets untouched, instead
+///   of clobbering the old target/replacement while reporting
+///   success for a path that no longer names the landed bytes
+///   (saving again overwrites the current destination);
 /// - an existing file's permissions carry over to the replacement
 ///   (a new file gets the usual `0666 & umask`);
 /// - a read-only existing file errors `PermissionDenied` instead of
@@ -5957,6 +5964,66 @@ fn write_file_atomic_with_rename(
     )
 }
 
+/// Refuse to commit a save whose destination changed after it
+/// was resolved/stat-ed at save start: the final link retargeted
+/// (the rename would clobber the OLD target while success is
+/// reported for a link now pointing at an untouched file), a
+/// parent-directory link retargeted (the spelled tmp/rename
+/// paths now resolve into a different directory), the existing
+/// file replaced or deleted, a file appearing where none was
+/// (the rename would clobber content nobody agreed to
+/// overwrite), or — when the commit is a rename — a hard link
+/// added meanwhile (the rename would strand the new name on the
+/// old bytes; a retry writes in place). The caller removes the
+/// tmp and surfaces the error; saving again overwrites the
+/// current destination deliberately. Identity is unix
+/// dev/ino; off unix the spelling/landing/presence checks
+/// still apply.
+fn ensure_destination_unchanged(
+    path: &Path,
+    effective: &Path,
+    landing: &Option<PathBuf>,
+    existing: &Option<fs::Metadata>,
+    rename_commits: bool,
+) -> io::Result<()> {
+    let changed = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} changed while saving — save again to overwrite the current file",
+                path.display()
+            ),
+        )
+    };
+    match resolve_symlink_target(path) {
+        Ok(now) if now == effective => {}
+        _ => return Err(changed()),
+    }
+    if &resolved_landing_path(path) != landing {
+        return Err(changed());
+    }
+    let current = fs::metadata(effective).ok();
+    match (existing, &current) {
+        (None, None) => Ok(()),
+        (Some(before), Some(now)) if now.is_file() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if before.dev() != now.dev() || before.ino() != now.ino() {
+                    return Err(changed());
+                }
+                if rename_commits && before.nlink() == 1 && now.nlink() > 1 {
+                    return Err(changed());
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = (before, rename_commits);
+            Ok(())
+        }
+        _ => Err(changed()),
+    }
+}
+
 /// [`write_file_atomic`] / [`copy_file_atomic`] shared core:
 /// `write_content` streams the new content into the tmp sibling
 /// (any error — full disk, quota, a source that dies mid-copy —
@@ -6005,6 +6072,10 @@ fn write_file_atomic_core(
     ensure_not_mangled_windows_write_path(path)?;
     let effective = resolve_symlink_target(path)?;
     ensure_not_mangled_windows_write_path(&effective)?;
+    // Landing path with parent links resolved, pinned alongside
+    // `effective` so a parent link retargeted mid-save is caught
+    // before the commit (see [`ensure_destination_unchanged`]).
+    let landing = resolved_landing_path(path);
     // Clean up a previous crash's orphan tmp for THIS destination
     // in the user's directory (the config-dir startup sweep never
     // sees it), once per destination per process.
@@ -6043,6 +6114,7 @@ fn write_file_atomic_core(
                 if stopped() {
                     return Err(abort_err());
                 }
+                ensure_destination_unchanged(path, &effective, &landing, &existing, false)?;
                 return write_in_place(&effective);
             }
         }
@@ -6083,10 +6155,23 @@ fn write_file_atomic_core(
                 if stopped() {
                     return Err(abort_err());
                 }
+                ensure_destination_unchanged(path, &effective, &landing, &existing, false)?;
                 return write_in_place(&effective);
             }
             Err(e) => return Err(e),
         };
+    // The tmp's real location, pinned now: if a parent link is
+    // retargeted mid-save the spelled tmp path resolves into a
+    // different directory, so cleanup through the spelling would
+    // orphan the staged tmp (and could remove a same-named file
+    // elsewhere). Removal goes through the pinned directory.
+    let tmp_pinned = tmp
+        .parent()
+        .and_then(|dir| fs::canonicalize(dir).ok())
+        .and_then(|dir| tmp.file_name().map(|name| dir.join(name)));
+    let remove_tmp = || {
+        let _ = fs::remove_file(tmp_pinned.as_deref().unwrap_or(&tmp));
+    };
     if let Some(md) = &existing {
         // Restore any permission bits umask stripped at creation
         // BEFORE any content lands in the tmp (creation already used
@@ -6109,7 +6194,7 @@ fn write_file_atomic_core(
     let write_result = write_content(&mut file).and_then(|()| file.sync_all());
     drop(file);
     if write_result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        remove_tmp();
         write_result?;
     }
     if let Some(md) = &existing {
@@ -6126,8 +6211,17 @@ fn write_file_atomic_core(
     // the closing sync_all/permission restore still aborts with
     // the old destination intact and no tmp litter.
     if stopped() {
-        let _ = fs::remove_file(&tmp);
+        remove_tmp();
         return Err(abort_err());
+    }
+    // Destination changed while the tmp was written (link or
+    // parent link retargeted, file replaced/deleted/appeared,
+    // hard link added): refuse instead of clobbering the old
+    // target or the replacement and reporting success for a
+    // path that no longer names the landed bytes.
+    if let Err(e) = ensure_destination_unchanged(path, &effective, &landing, &existing, true) {
+        remove_tmp();
+        return Err(e);
     }
     match rename_tmp(&tmp, &effective) {
         Ok(()) => {
@@ -6155,19 +6249,29 @@ fn write_file_atomic_core(
             // A stop that landed during the failed rename attempt
             // aborts here instead of starting the in-place rewrite.
             if stopped() {
-                let _ = fs::remove_file(&tmp);
+                remove_tmp();
                 return Err(abort_err());
+            }
+            // Same changed-destination refusal as the rename
+            // commit: the in-place fallback must not write the
+            // old target after a retarget during the rename
+            // attempt.
+            if let Err(e) =
+                ensure_destination_unchanged(path, &effective, &landing, &existing, false)
+            {
+                remove_tmp();
+                return Err(e);
             }
             let old_len = existing.as_ref().map(|md| md.len()).unwrap_or(0);
             if let Err(e) = ensure_space_for_in_place(&effective, old_len, new_len) {
-                let _ = fs::remove_file(&tmp);
+                remove_tmp();
                 return Err(e);
             }
-            let _ = fs::remove_file(&tmp);
+            remove_tmp();
             write_in_place(&effective)
         }
         Err(e) => {
-            let _ = fs::remove_file(&tmp);
+            remove_tmp();
             Err(e)
         }
     }
@@ -14563,6 +14667,145 @@ mod tests {
         fs::hard_link(&a, &b).unwrap();
         write_file_atomic(&a, b"two").unwrap();
         assert_eq!(fs::read_to_string(&b).unwrap(), "two");
+    }
+
+    /// A destination retargeted/replaced while the tmp is being
+    /// written must not report success for bytes that landed
+    /// somewhere the spelled path no longer names (or clobber the
+    /// replacement): the save refuses, both the old and new
+    /// targets keep their bytes, and no tmp is orphaned. The
+    /// injected tmp opener performs the swap mid-save, after the
+    /// destination was resolved and stat-ed.
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_refuses_destination_changed_mid_save() {
+        let dir = temp_file("atomic-mid-save-change")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let litter = |d: &Path| -> Vec<String> {
+            fs::read_dir(d)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains(".tmp."))
+                .collect()
+        };
+        // Run `save` with `swap` executed once, inside tmp creation.
+        let save_with_swap = |path: &Path, swap: &dyn Fn()| {
+            let swapped = std::cell::Cell::new(false);
+            let opener = &mut |tmp: &Path, mode: u32| {
+                if !swapped.replace(true) {
+                    swap();
+                }
+                create_tmp_exclusive(tmp, mode)
+            };
+            write_file_atomic_with(path, b"new", opener)
+        };
+
+        // Symlink retargeted to another existing file mid-save.
+        let a = dir.join("a.mcr");
+        let b = dir.join("b.mcr");
+        fs::write(&a, "old-a").unwrap();
+        fs::write(&b, "keep-b").unwrap();
+        let link = dir.join("link.mcr");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let err = save_with_swap(&link, &|| {
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&b, &link).unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed while saving"), "{err}");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "old-a");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "keep-b");
+        assert_eq!(fs::read_link(&link).unwrap(), b);
+
+        // Regular destination replaced by a symlink mid-save: the
+        // link and its target survive, no success is reported for
+        // a regular file silently substituted for the link.
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep-victim").unwrap();
+        let dest = dir.join("dest.mcr");
+        fs::write(&dest, "old-dest").unwrap();
+        let err = save_with_swap(&dest, &|| {
+            fs::remove_file(&dest).unwrap();
+            std::os::unix::fs::symlink(&victim, &dest).unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed while saving"), "{err}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-victim");
+        assert!(fs::symlink_metadata(&dest)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // Regular destination replaced by a new regular file
+        // mid-save: the replacement is not clobbered.
+        let dest2 = dir.join("dest2.mcr");
+        fs::write(&dest2, "old").unwrap();
+        let err = save_with_swap(&dest2, &|| {
+            fs::remove_file(&dest2).unwrap();
+            fs::write(&dest2, "replacement").unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed while saving"), "{err}");
+        assert_eq!(fs::read_to_string(&dest2).unwrap(), "replacement");
+
+        // A hard link added mid-save: renaming would strand the
+        // new name on the old bytes, so refuse (a retry writes in
+        // place and both names agree).
+        let dest3 = dir.join("dest3.mcr");
+        let alias = dir.join("alias3.mcr");
+        fs::write(&dest3, "old").unwrap();
+        let err = save_with_swap(&dest3, &|| {
+            fs::hard_link(&dest3, &alias).unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed while saving"), "{err}");
+        assert_eq!(fs::read_to_string(&dest3).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "old");
+
+        // Parent-directory link retargeted mid-save: nothing is
+        // created in the new directory, the old file is untouched,
+        // and the tmp staged in the old directory is removed (not
+        // orphaned where the spelled cleanup path no longer
+        // reaches).
+        let real1 = dir.join("real1");
+        let real2 = dir.join("real2");
+        fs::create_dir_all(&real1).unwrap();
+        fs::create_dir_all(&real2).unwrap();
+        fs::write(real1.join("macro.mcr"), "old").unwrap();
+        let linkdir = dir.join("linkdir");
+        std::os::unix::fs::symlink(&real1, &linkdir).unwrap();
+        let err = save_with_swap(&linkdir.join("macro.mcr"), &|| {
+            fs::remove_file(&linkdir).unwrap();
+            std::os::unix::fs::symlink(&real2, &linkdir).unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed while saving"), "{err}");
+        assert_eq!(fs::read_to_string(real1.join("macro.mcr")).unwrap(), "old");
+        assert!(!real2.join("macro.mcr").exists());
+        assert!(litter(&real1).is_empty(), "tmp orphaned: {:?}", litter(&real1));
+        assert!(litter(&real2).is_empty(), "tmp litter: {:?}", litter(&real2));
+
+        // A file appearing at a previously missing destination
+        // mid-save is not clobbered either.
+        let appeared = dir.join("appeared.mcr");
+        let err = save_with_swap(&appeared, &|| {
+            fs::write(&appeared, "someone else").unwrap();
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("changed while saving"), "{err}");
+        assert_eq!(fs::read_to_string(&appeared).unwrap(), "someone else");
+
+        // A symlink to a directory is refused outright (never
+        // renamed over, never written through), directory intact.
+        let dir_link = dir.join("dirlink.mcr");
+        std::os::unix::fs::symlink(&real1, &dir_link).unwrap();
+        let err = write_file_atomic(&dir_link, b"new").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(real1.is_dir());
+        assert!(litter(&dir).is_empty(), "tmp litter: {:?}", litter(&dir));
     }
 
     /// Read-only DIRECTORY, writable existing file: the tmp sibling
