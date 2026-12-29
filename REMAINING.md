@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  2c1acb58, targeted green `-j1` flock on merged head:
+  engine mcr_roundtrip_losses 12/0, ui dialogs_edit
+  253/0 under Xvfb; both slices fail-first): UI edit
+  dialogs still rejected separator spellings the engine
+  reloads exact (" : : " captions, trailing-" :" captions
+  at any tail, OPEN FILE arguments containing " : ");
+  validators now simulate the writer/loader round-trip
+  per command family and accept exactly the engine-exact
+  forms (flag-mimics and filename separator still
+  refused). REPEAT prompt ending " :" with random tail
+  lost its colon and flipped random off on reload (with
+  an interior separator it aborted the whole load);
+  parser now anchors the random flag. Residuals: UI
+  still rejects fresh trailing-" :" REPEAT prompt and
+  SET/IF CLIPBOARD "a : : b"/"foo :" spellings the
+  engine stores exact, culture-sensitive trailing strip
+  not simulated, DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   4165d5cd, targeted green `-j1` flock on merged head:
   engine mcr_roundtrip_losses 11/0, app compile-bin
   41/0; both slices fail-first): OPEN FILE arguments
