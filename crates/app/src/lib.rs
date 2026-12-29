@@ -1572,7 +1572,9 @@ fn compile_commands_inner(
         // ACL the group bits are the ACL mask, so the added group
         // execute bit would widen every named entry's effective
         // permissions — `compile_output_mode` caps the group bits
-        // at the previous mask instead.
+        // at the previous mask instead. It also drops other-write
+        // unconditionally, so a world-writable previous file never
+        // yields a world-writable executable.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1648,7 +1650,11 @@ fn compile_commands_inner(
 /// Final unix mode for a compiled output. A fresh output gets
 /// 0755; a previous output keeps its permission classes with
 /// execute added where read was granted, plus owner read+execute
-/// (the runner reads its own image).
+/// (the runner reads its own image) — except other-write, which
+/// is always dropped: a previous file left world-writable (0666
+/// from a shared folder or permissive umask) must not become a
+/// world-writable executable anyone can patch before the owner
+/// runs it.
 ///
 /// `acl_mask` is the previous output's POSIX ACL mask, when it has
 /// one. There the group permission bits ARE the mask: the chmod
@@ -1669,7 +1675,7 @@ fn compile_output_mode(previous: Option<u32>, acl_mask: Option<u32>) -> u32 {
             if let Some(mask) = acl_mask {
                 mode = (mode & !0o070) | ((prev >> 3) & 0o7 & mask) << 3;
             }
-            mode
+            mode & !0o002
         }
     }
 }
@@ -6070,6 +6076,39 @@ mod tests {
             let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, after, "mode {before:o} widened to {mode:o}");
         }
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// A previous output that was world-writable (0666/0777, e.g.
+    /// left by a shared folder or a permissive umask) must not
+    /// become a world-writable executable: anyone could then patch
+    /// the compiled macro the owner later runs. Other-write is
+    /// dropped; every other class is preserved as usual.
+    #[cfg(unix)]
+    #[test]
+    fn compile_output_never_world_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(compile_output_mode(Some(0o666), None), 0o775);
+        assert_eq!(compile_output_mode(Some(0o777), None), 0o775);
+        assert_eq!(compile_output_mode(Some(0o602), None), 0o700);
+        let tmp = std::env::temp_dir().join(format!("or_compile_ww_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        let out = tmp.join("out.exe");
+        std::fs::write(&out, "stale").unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        compile_commands(
+            &commands,
+            &out,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap();
+        let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o002, 0, "compiled exe is world-writable: {mode:o}");
+        assert_eq!(mode, 0o775);
         std::fs::remove_dir_all(&tmp).ok();
     }
 
