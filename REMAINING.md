@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  18f10391, targeted green `-j1` flock on merged head:
+  app lib compile_ 48/0, engine lib settings_store::
+  178/0; both slices fail-first): the JSON store writer
+  (settings/recent/license) had the same mid-save
+  retarget window as macro save, plus `.bak`-slot
+  replacement and a symlinked over-cap store whose
+  rename-aside backup was then overwritten through the
+  old target; destination, `.bak` slot and preserve
+  steps are now identity-pinned and re-verified at every
+  commit point, refusing with a save-again error.
+  Compile landing fallback: Windows pinned no parent
+  identity, spelling tmp cleanup could delete a
+  same-named file in a replacement parent directory,
+  and a write+execute-only Linux parent dropped to
+  spelling behaviour; Windows now reads parent
+  (volume, file index) identity, spelling cleanup is
+  identity-gated, and Linux falls back to an O_PATH
+  parent fd. Residuals: final-instant TOCTOU, same-inode
+  content rewrite during preserve, off-unix identity
+  limits, spelling-platform final-window swap now errors
+  instead of succeeding, macOS write+execute-only parent
+  spelling-based, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   c93bc319, targeted green `-j1` flock on merged head:
   app lib compile_ 46/0, engine lib settings_store::
   175/0; both slices fail-first): a compile output whose
