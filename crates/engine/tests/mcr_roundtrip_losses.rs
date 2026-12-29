@@ -740,3 +740,57 @@ fn long_middle_field_trailing_overlapping_separator_survives_save() {
         )
     );
 }
+
+/// A long caption/text carrying BOTH an interior `" : :: "`
+/// (separator beside a literal block, which only the blocked
+/// spelling preserves) and a trailing overlapping separator
+/// `" : :"` (which only the literal spelling preserves) loads
+/// exact from the mixed encoding, but past the 512-unit search
+/// bound the writer only tried the literal spelling (the loader
+/// unescapes its interior block, changing the value) and the
+/// right-greedy escape (which blocks the trailing separator,
+/// merging its last colon into the tail field) — so a plain
+/// load/save cycle corrupted it. Short values already survive
+/// via the encoding search; long ones must too.
+#[test]
+fn long_middle_field_mixed_separator_encoding_survives_save() {
+    let long = "x".repeat(600);
+    for line in [
+        format!("CLOSE WINDOW : {long} :: :: b a : : : 1"),
+        format!(
+            "SET CLIPBOARD : {long} :: :: b a : : : 0 : Please enter the text to store in clipboard:"
+        ),
+        format!("IF CLIPBOARD EQUALS : {long} :: :: b a : : : 0 : 0"),
+    ] {
+        let cmd = parse_one(&line);
+        let reloaded = roundtrip(&line);
+        assert_eq!(
+            format!("{:?}", reloaded.lock().unwrap().edit_dialog_fields()),
+            format!("{:?}", cmd.lock().unwrap().edit_dialog_fields()),
+            "{line:?} written as {:?}",
+            cmd.lock().unwrap().to_line()
+        );
+        assert_eq!(
+            reloaded.lock().unwrap().to_line(),
+            cmd.lock().unwrap().to_line(),
+            "{line:?}"
+        );
+    }
+    // The loaded values really carry both separator shapes.
+    assert_eq!(
+        window_fields(&parse_one(&format!(
+            "CLOSE WINDOW : {long} :: :: b a : : : 1"
+        ))),
+        (format!("{long} : :: b a : :"), true)
+    );
+    assert_eq!(
+        set_clipboard_fields(&parse_one(&format!(
+            "SET CLIPBOARD : {long} :: :: b a : : : 0 : Please enter the text to store in clipboard:"
+        ))),
+        (
+            format!("{long} : :: b a : :"),
+            false,
+            "Please enter the text to store in clipboard:".to_string()
+        )
+    );
+}
