@@ -10791,7 +10791,8 @@ fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
 // conservative shape as the Windows/Linux probes: only a PROVEN
 // difference in a field this app owns (`Label`,
 // `ProgramArguments`, `StartCalendarInterval`/`StartInterval`, and
-// the absence of a competing `Program`) is drift; a disabled agent
+// the absence of a competing `Program` or extra launch trigger
+// such as `WatchPaths`) is drift; a disabled agent
 // is user intent; anything unparseable (garbage, a binary plist,
 // an oversized file) is unknown and trusts the recorded marker.
 
@@ -10803,12 +10804,21 @@ const LAUNCHD_PLIST_PROBE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Top-level keys this app owns in the LaunchAgent plist. A rewrite
 /// replaces these (plus `Disabled`, whose removal is what
 /// re-enabling means) and preserves every other top-level key.
-const LAUNCHD_OWNED_KEYS: [&str; 6] = [
+const LAUNCHD_OWNED_KEYS: [&str; 9] = [
     "Label",
     "Program",
     "ProgramArguments",
     "StartCalendarInterval",
     "StartInterval",
+    // Extra launch triggers: beside the canonical calendar /
+    // interval trigger these fire the macro at unscheduled
+    // times (a watched path changes, a queue directory becomes
+    // non-empty, a filesystem mounts), so they are part of the
+    // schedule this app owns — drift to heal and drop on
+    // rewrite, not user keys to preserve.
+    "WatchPaths",
+    "QueueDirectories",
+    "StartOnMount",
     "Disabled",
 ];
 
@@ -10924,8 +10934,16 @@ fn plist_owned_matches(entries: &[PlistEntry], canonical: &[PlistEntry]) -> bool
     }
     // A competing `Program` is drift even beside matching
     // `ProgramArguments`: which one launchd runs is its choice,
-    // not a serialisation variant.
-    if plist_last_value(entries, "Program").is_some() {
+    // not a serialisation variant. An extra launch trigger is
+    // drift the same way: the canonical registration fires only
+    // on its calendar/interval trigger, so a `WatchPaths` /
+    // `QueueDirectories` / `StartOnMount` key fires the macro
+    // at times nothing in the schedule asks for.
+    if plist_last_value(entries, "Program").is_some()
+        || ["WatchPaths", "QueueDirectories", "StartOnMount"]
+            .iter()
+            .any(|key| plist_last_value(entries, key).is_some())
+    {
         return false;
     }
     if plist_last_value(entries, "Label") != plist_last_value(canonical, "Label") {
@@ -23192,6 +23210,33 @@ mod tests {
                     "<key>StartInterval</key><integer>60</integer></dict></plist>",
                 ),
             ),
+            // Extra launch triggers beside the canonical calendar
+            // trigger fire the macro at unscheduled times, exactly
+            // like an added StartInterval: drift, not a user key
+            // to preserve.
+            (
+                "extra WatchPaths",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>WatchPaths</key><array><string>/tmp</string></array>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "extra QueueDirectories",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>QueueDirectories</key><array><string>/tmp</string></array>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "extra StartOnMount",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>StartOnMount</key><true/></dict></plist>",
+                ),
+            ),
             (
                 "competing Program",
                 canonical.replace(
@@ -23323,13 +23368,16 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&plist_path).unwrap(), variant);
 
-        // Drifted hour + Disabled + user keys, explicit write:
-        // heals the hour, re-enables, preserves the user keys.
+        // Drifted hour + Disabled + an extra launch trigger +
+        // user keys, explicit write: heals the hour, re-enables,
+        // drops the trigger, preserves the user keys.
         let drifted = variant
             .replace("<integer>14</integer>", "<integer>9</integer>")
             .replace(
                 "</dict></plist>",
-                "<key>Disabled</key><true/></dict></plist>",
+                "<key>Disabled</key><true/>\
+                 <key>WatchPaths</key><array><string>/tmp</string></array>\
+                 </dict></plist>",
             );
         fs::write(&plist_path, &drifted).unwrap();
         store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
@@ -23344,6 +23392,7 @@ mod tests {
         );
         assert!(healed.contains("<key>RunAtLoad</key><true/>"), "{healed}");
         assert!(!healed.contains("Disabled"), "{healed}");
+        assert!(!healed.contains("WatchPaths"), "{healed}");
         assert_eq!(
             launchd_plist_drift(healed.as_bytes(), &m, &env.exe, None),
             LaunchdPlistDrift::Match
