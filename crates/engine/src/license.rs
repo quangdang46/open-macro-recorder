@@ -846,6 +846,107 @@ fn sync_dir_chain(dir: &Path, ceiling: Option<&Path>, sync_dir: &mut dyn FnMut(&
     }
 }
 
+/// Strip group/other write from the app-created trial
+/// ancestors (`Microsoft.Windows` and its `Installer` child)
+/// on unix, best-effort.
+///
+/// Fresh ancestors are created capped at `0755`, but a chain
+/// an older build created under a loose umask can still be
+/// `0777`: write access to `Installer` lets another local
+/// user rename or delete the owner-only leaf inside it --
+/// marker and all -- and restart the trial, and write access
+/// to `Microsoft.Windows` does the same one level up. Only
+/// the exact reference chain above the GUID leaf is touched,
+/// only real directories owned by the effective user, and
+/// only the group/other write bits are removed (read/execute
+/// and any special bits are preserved, so a deliberately
+/// traversable chain stays traversable). A symlinked
+/// `Microsoft.Windows` skips the whole chain (its target may
+/// be unrelated); a symlinked `Installer` skips only itself.
+/// The chmod goes through an opened fd whose identity is
+/// re-checked against the named entry, like the leaf
+/// tightening; an ancestor with no owner read bit cannot be
+/// opened, so that case chmods the named entry under the
+/// same guards, re-checked immediately before.
+fn strip_trial_ancestor_group_other_write(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if dir.file_name() != Some(std::ffi::OsStr::new(TRIAL_APP_GUID)) {
+            return;
+        }
+        let Some(installer) = dir.parent() else {
+            return;
+        };
+        if installer.file_name() != Some(std::ffi::OsStr::new("Installer")) {
+            return;
+        }
+        let Some(chain) = installer.parent() else {
+            return;
+        };
+        if chain.file_name() != Some(std::ffi::OsStr::new("Microsoft.Windows")) {
+            return;
+        }
+        // A symlinked (or non-directory) chain root means the
+        // directories below it may be unrelated: touch nothing.
+        match fs::symlink_metadata(chain) {
+            Ok(md) if md.file_type().is_dir() => {}
+            _ => return,
+        }
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        for ancestor in [installer, chain] {
+            let Ok(named) = fs::symlink_metadata(ancestor) else {
+                continue;
+            };
+            if !named.file_type().is_dir() || named.uid() != euid {
+                continue;
+            }
+            let mode = named.permissions().mode() & 0o7777;
+            if mode & 0o022 == 0 {
+                continue;
+            }
+            match fs::File::open(ancestor) {
+                Ok(opened) => {
+                    if let Ok(current) = opened.metadata() {
+                        if current.dev() == named.dev()
+                            && current.ino() == named.ino()
+                            && current.uid() == named.uid()
+                        {
+                            let current_mode = current.permissions().mode() & 0o7777;
+                            if current_mode & 0o022 != 0 {
+                                let _ = opened.set_permissions(fs::Permissions::from_mode(
+                                    current_mode & !0o022,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    if let Ok(rechecked) = fs::symlink_metadata(ancestor) {
+                        let rechecked_mode = rechecked.permissions().mode() & 0o7777;
+                        if rechecked.file_type().is_dir()
+                            && rechecked.uid() == euid
+                            && rechecked.dev() == named.dev()
+                            && rechecked.ino() == named.ino()
+                            && rechecked_mode & 0o022 != 0
+                        {
+                            let _ = fs::set_permissions(
+                                ancestor,
+                                fs::Permissions::from_mode(rechecked_mode & !0o022),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
 /// Open an already-existing marker for the best-effort sync,
 /// stripping its group/other permission bits on unix first.
 ///
@@ -1241,6 +1342,12 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
             .find(|a| a.exists())
             .map(Path::to_path_buf)
     };
+    // A legacy app-created ancestor chain left group/world-
+    // writable would let another local user rename/delete the
+    // leaf below it; strip those write bits first (best-effort,
+    // exact chain only -- see
+    // [`strip_trial_ancestor_group_other_write`]).
+    strip_trial_ancestor_group_other_write(dir);
     // Owner-only leaf on unix (fresh `0700`; a wide-open
     // GUID/`.trial` leaf an older build left at `0755` is
     // tightened best-effort when it is a real directory owned
@@ -2482,6 +2589,80 @@ mod tests {
         let left = trial_days_left_in(&unrelated, 40, Local::now().naive_local());
         assert!((39..=40).contains(&left), "left={left}");
         assert_eq!(mode(&unrelated), 0o755, "unrelated dir was chmod-ed");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_trial_ancestors_lose_group_other_write() {
+        // Fresh trial ancestors are capped `0755`, but a chain an
+        // older build created under a loose umask can still be
+        // group/world-writable. Write access to `Installer` lets
+        // another local user rename or delete the owner-only leaf
+        // inside it and restart the trial, so the app-created
+        // `Microsoft.Windows`/`Installer` ancestors must lose
+        // their group/other write bits (other bits preserved) --
+        // never through a symlinked ancestor, and never for an
+        // unrelated ancestor chain.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+        let base = trial_test_dir("legacy-ancestors");
+
+        let chain = base.join("Microsoft.Windows");
+        let installer = chain.join("Installer");
+        let leaf = installer.join(TRIAL_APP_GUID);
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(leaf.join(TRIAL_MARKER_NAME), "existing marker").unwrap();
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&installer, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::set_permissions(&chain, fs::Permissions::from_mode(0o777)).unwrap();
+        let left = trial_days_left_in(&leaf, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "left={left}");
+        assert_eq!(mode(&installer), 0o755, "Installer still group-writable");
+        assert_eq!(
+            mode(&chain),
+            0o755,
+            "Microsoft.Windows still world-writable"
+        );
+
+        // A symlinked ancestor is followed, but neither it nor
+        // the chain inside its target is chmod-ed.
+        let target = base.join("linked-target");
+        let target_installer = target.join("Installer");
+        let target_leaf = target_installer.join(TRIAL_APP_GUID);
+        fs::create_dir_all(&target_leaf).unwrap();
+        fs::write(target_leaf.join(TRIAL_MARKER_NAME), "existing marker").unwrap();
+        fs::set_permissions(&target_installer, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o777)).unwrap();
+        let link_parent = base.join("linked");
+        fs::create_dir_all(&link_parent).unwrap();
+        let link = link_parent.join("Microsoft.Windows");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let linked_leaf = link.join("Installer").join(TRIAL_APP_GUID);
+        let left = trial_days_left_in(&linked_leaf, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "left={left}");
+        assert_eq!(mode(&target), 0o777, "symlink target was chmod-ed");
+        assert_eq!(
+            mode(&target_installer),
+            0o777,
+            "chain inside symlink target was chmod-ed"
+        );
+
+        // An `Installer` under some other parent is not the
+        // app-created chain and is never chmod-ed.
+        let unrelated_installer = base.join("other").join("Installer");
+        let unrelated_leaf = unrelated_installer.join(TRIAL_APP_GUID);
+        fs::create_dir_all(&unrelated_leaf).unwrap();
+        fs::write(unrelated_leaf.join(TRIAL_MARKER_NAME), "existing marker").unwrap();
+        fs::set_permissions(&unrelated_installer, fs::Permissions::from_mode(0o777)).unwrap();
+        let left = trial_days_left_in(&unrelated_leaf, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "left={left}");
+        assert_eq!(
+            mode(&unrelated_installer),
+            0o777,
+            "unrelated Installer was chmod-ed"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
