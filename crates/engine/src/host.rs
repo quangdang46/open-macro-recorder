@@ -1274,7 +1274,7 @@ impl WarningGate {
 /// case-sensitive). Two independent FNV-1/FNV-1a passes keep a
 /// collision from silently suppressing a distinct warning, and
 /// hashing keeps subject text out of the retained set.
-fn warning_identity(key: &str, msg: &str) -> (u64, u64) {
+pub(crate) fn warning_identity(key: &str, msg: &str) -> (u64, u64) {
     fn feed(state: &mut (u64, u64), byte: u8) {
         state.0 = (state.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
         state.1 = state.1.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(byte);

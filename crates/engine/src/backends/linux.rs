@@ -68,8 +68,8 @@ use super::linux_wayland_hotkeys::PortalHotkeyClient;
 use super::linux_wayland_input_capture::{PortalCaptureStatus, PortalInputCapture};
 use super::screen_iface::capture_rect_within_limits;
 use crate::host::{
-    bounded_warning_line, monotonic_tick_ms, warning_line, ClipboardTextRead, InputWatch,
-    PlatformHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim, WarningGate,
+    bounded_warning_line, monotonic_tick_ms, warning_identity, warning_line, ClipboardTextRead,
+    InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24, WarningClaim, WarningGate,
     MAX_WARNING_DIALOGS_PER_KIND,
 };
 use crate::primitives::{
@@ -3556,6 +3556,48 @@ const MAX_PENDING_WARNING_CHARS: usize = 1024;
 /// dropping a re-arm past the cap leaves that kind latched
 /// rather than growing the stash.
 const MAX_PENDING_WARNING_FORGETS: usize = 64;
+/// Most chars of a pending warning's key retained verbatim.
+/// Every current caller passes a short static kind and puts
+/// the dynamic subject in the message, but the gate's key
+/// contract allows a `kind:subject` key (e.g. a pattern), and
+/// retaining such a key whole would pin unbounded text per
+/// stashed entry and per pending re-arm despite the count
+/// caps. An overlong key folds to its kind plus the gate's
+/// hash pair of the whole key (see
+/// [`bounded_pending_warning_key`]) instead of truncating:
+/// two subjects sharing a long prefix must not falsely dedup
+/// when their messages also match.
+const MAX_PENDING_WARNING_KEY_CHARS: usize = 256;
+/// Most chars of a folded key's kind retained verbatim; a
+/// longer kind (a key with no `:` is its own kind) folds to
+/// its hash pair as well, so same-kind grouping for the
+/// per-kind cap and the host gate is preserved either way.
+const MAX_PENDING_WARNING_KIND_CHARS: usize = 128;
+
+/// The retained form of a pending-warning key: verbatim at or
+/// under [`MAX_PENDING_WARNING_KEY_CHARS`] (every current
+/// caller, so drained claims and re-arms keep the exact gate
+/// identity a direct queue would claim), otherwise
+/// `kind:pending-key-hash-<hash pair of the whole key>`, with
+/// an overlong kind itself replaced by its hash pair. The
+/// fold is deterministic, so a re-arm naming the raw key
+/// matches the stashed copy and the drained gate claim, and
+/// distinct overlong keys stay distinct up to the same hash
+/// collision the gate's own identity already accepts.
+fn bounded_pending_warning_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if key.chars().count() <= MAX_PENDING_WARNING_KEY_CHARS {
+        return std::borrow::Cow::Borrowed(key);
+    }
+    let kind = pending_warning_kind(key);
+    let kind = if kind.chars().count() <= MAX_PENDING_WARNING_KIND_CHARS {
+        kind.to_string()
+    } else {
+        let (a, b) = warning_identity(kind, "");
+        format!("{a:016x}{b:016x}")
+    };
+    let (a, b) = warning_identity(key, "");
+    std::borrow::Cow::Owned(format!("{kind}:pending-key-hash-{a:016x}{b:016x}"))
+}
 
 /// Pending re-arms for warnings raised where no host is
 /// reachable: the degradation recovered, so the host gate must
@@ -3577,13 +3619,16 @@ fn forget_pending_warning_key_into(
     forgets: &Mutex<Vec<String>>,
     key: &str,
 ) {
+    // Retain/compare the bounded form the stash stored, so a
+    // re-arm naming an overlong raw key still matches it.
+    let key = bounded_pending_warning_key(key);
     pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|(k, _)| k != key);
+        .retain(|(k, _)| k != key.as_ref());
     let mut forgets = forgets.lock().unwrap_or_else(|e| e.into_inner());
-    if forgets.len() < MAX_PENDING_WARNING_FORGETS && !forgets.iter().any(|k| k == key) {
-        forgets.push(key.to_string());
+    if forgets.len() < MAX_PENDING_WARNING_FORGETS && !forgets.iter().any(|k| k == key.as_ref()) {
+        forgets.push(key.into_owned());
     }
 }
 
@@ -3601,7 +3646,8 @@ fn pending_warning_kind(key: &str) -> &str {
 /// Stash one pending warning, bounded by
 /// [`MAX_PENDING_BACKEND_WARNINGS`] /
 /// [`MAX_PENDING_BACKEND_WARNINGS_PER_KIND`] /
-/// [`MAX_PENDING_WARNING_CHARS`]. Returns whether the caller
+/// [`MAX_PENDING_WARNING_CHARS`] /
+/// [`MAX_PENDING_WARNING_KEY_CHARS`]. Returns whether the caller
 /// should log the raise-time stderr line: `true` for a new
 /// kind+subject, whether it was stashed or dropped past a cap
 /// (log-only, like the host gate's tracking cap — a repeat of
@@ -3616,13 +3662,18 @@ fn stash_pending_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str)
     } else {
         msg.to_string()
     };
+    // Retain only the bounded key form (see
+    // [`MAX_PENDING_WARNING_KEY_CHARS`]); dedup and the
+    // per-kind count judge that form, whose kind the fold
+    // preserves.
+    let key = bounded_pending_warning_key(key);
     let mut pending = slot.lock().unwrap_or_else(|e| e.into_inner());
     // Dedup by kind+subject like the host gate: the same kind
     // naming a different subject is a different warning.
-    if pending.iter().any(|(k, m)| k == key && m == &msg) {
+    if pending.iter().any(|(k, m)| k == key.as_ref() && m == &msg) {
         return false;
     }
-    let kind = pending_warning_kind(key);
+    let kind = pending_warning_kind(&key);
     let same_kind = pending
         .iter()
         .filter(|(k, _)| pending_warning_kind(k) == kind)
@@ -3630,7 +3681,7 @@ fn stash_pending_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str)
     if pending.len() < MAX_PENDING_BACKEND_WARNINGS
         && same_kind < MAX_PENDING_BACKEND_WARNINGS_PER_KIND
     {
-        pending.push((key.to_string(), msg));
+        pending.push((key.into_owned(), msg));
     }
     true
 }
@@ -5965,7 +6016,21 @@ const BLOCK_INPUT_GRAB_LOST_WARNING: &str = "openrecorder: warning: Linux block_
 /// the generic block-input-unavailable GUI warning for them, and
 /// `note_block_input_failure` covers the re-grab-after-success
 /// case where that generic warning was already spent.
-static WARNED_BLOCK_WARNINGS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+/// Latched block-input warning identities, as the gate's
+/// `(kind, kind+message)` hash pairs — retaining
+/// `kind\0msg` verbatim kept unbounded text per identity
+/// with no count cap, the shape the pending stash caps
+/// exist to prevent. Past [`MAX_TRACKED_BLOCK_WARNINGS`] a
+/// new warning still claims (logs) but is not retained, so
+/// its repeat logs again: the gate's tracking-cap rule.
+static WARNED_BLOCK_WARNINGS: Mutex<Option<BlockWarningLatch>> = Mutex::new(None);
+
+type BlockWarningLatch = std::collections::HashSet<((u64, u64), (u64, u64))>;
+
+/// Most block-input warning identities latched; mirrors the
+/// host gate's tracking cap. The current kinds are five
+/// static strings, so this only bounds a future dynamic one.
+const MAX_TRACKED_BLOCK_WARNINGS: usize = 512;
 
 fn warn_block_once(kind: &str, msg: &str) {
     warn_block_once_into(&WARNED_BLOCK_WARNINGS, &PENDING_BACKEND_WARNINGS, kind, msg);
@@ -5980,13 +6045,10 @@ fn forget_block_warning(kind: &str) {
     forget_pending_warning_key(kind);
 }
 
-fn forget_block_warning_into(
-    warned: &Mutex<Option<std::collections::HashSet<String>>>,
-    kind: &str,
-) {
+fn forget_block_warning_into(warned: &Mutex<Option<BlockWarningLatch>>, kind: &str) {
     if let Some(set) = warned.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        let prefix = format!("{kind}\0");
-        set.retain(|entry| !entry.starts_with(&prefix));
+        let kind = warning_identity(kind, "");
+        set.retain(|(latched_kind, _)| *latched_kind != kind);
     }
 }
 
@@ -5994,16 +6056,24 @@ fn forget_block_warning_into(
 /// pending-stash behaviour is testable without the process-wide
 /// statics. Returns whether this call claimed `kind`.
 fn warn_block_once_into(
-    warned: &Mutex<Option<std::collections::HashSet<String>>>,
+    warned: &Mutex<Option<BlockWarningLatch>>,
     pending: &Mutex<Vec<(String, String)>>,
     kind: &str,
     msg: &str,
 ) -> bool {
-    let claimed = warned
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(Default::default)
-        .insert(format!("{kind}\0{msg}"));
+    let claimed = {
+        let mut warned = warned.lock().unwrap_or_else(|e| e.into_inner());
+        let set = warned.get_or_insert_with(Default::default);
+        let identity = (warning_identity(kind, ""), warning_identity(kind, msg));
+        if set.contains(&identity) {
+            false
+        } else {
+            if set.len() < MAX_TRACKED_BLOCK_WARNINGS {
+                set.insert(identity);
+            }
+            true
+        }
+    };
     if claimed {
         crate::err_line!("{}", bounded_warning_line(msg));
         if matches!(
@@ -8303,7 +8373,7 @@ mod tests {
         // repeats claim nothing, and an initial-grab kind stays
         // stderr-only because playback already queues the generic
         // block-input-unavailable warning for it.
-        let warned: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+        let warned: Mutex<Option<BlockWarningLatch>> = Mutex::new(None);
         let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
         assert!(warn_block_once_into(
             &warned,
@@ -8434,7 +8504,7 @@ mod tests {
         // The hotplug-watch failure is a different cause from a
         // refused re-grab, so it stashes under its own key and
         // neither swallows the other.
-        let warned: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+        let warned: Mutex<Option<BlockWarningLatch>> = Mutex::new(None);
         let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
         assert!(warn_block_once_into(
             &warned,
@@ -8626,6 +8696,126 @@ mod tests {
     }
 
     #[test]
+    fn pending_warning_stash_bounds_stored_key() {
+        // The message bound does not bound the key: a key
+        // carrying a dynamic subject (the gate's documented
+        // `kind:subject` form, e.g. a pattern) was retained
+        // verbatim per stashed entry, so 64 entries could pin
+        // unbounded text. Folding an overlong key must keep
+        // distinct subjects distinct — truncating it would
+        // falsely dedup two subjects sharing a prefix when
+        // their messages also match — while an exact repeat
+        // still dedups and the kind still groups for the
+        // per-kind cap.
+        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let subject = "x".repeat(100_000);
+        let key_a = format!("unmatchable-pattern:{subject}tail-a");
+        let key_b = format!("unmatchable-pattern:{subject}tail-b");
+        assert!(stash_pending_into(&slot, &key_a, "boom"));
+        assert!(!stash_pending_into(&slot, &key_a, "boom"));
+        assert!(stash_pending_into(&slot, &key_b, "boom"));
+        // A key with no `:` is its own kind; an overlong one
+        // folds too, and distinct ones stay distinct.
+        assert!(stash_pending_into(
+            &slot,
+            &format!("{subject}kind-a"),
+            "boom"
+        ));
+        assert!(stash_pending_into(
+            &slot,
+            &format!("{subject}kind-b"),
+            "boom"
+        ));
+        let pending = slot.lock().unwrap();
+        assert_eq!(
+            pending.len(),
+            4,
+            "pending keys: {:?}",
+            pending.iter().map(|(k, _)| k.len()).collect::<Vec<_>>()
+        );
+        assert!(
+            pending.iter().all(|(k, _)| k.chars().count() <= 256),
+            "stored key lengths: {:?}",
+            pending
+                .iter()
+                .map(|(k, _)| k.chars().count())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            pending
+                .iter()
+                .filter(|(k, _)| pending_warning_kind(k) == "unmatchable-pattern")
+                .count(),
+            2,
+            "kind preserved for the per-kind cap: {pending:?}"
+        );
+    }
+
+    #[test]
+    fn pending_warning_forget_matches_bounded_key() {
+        // A re-arm names the raw key; it must still drop the
+        // stashed copy and retain only the bounded form, so
+        // the drain's gate re-arm matches the drained claim.
+        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let forgets: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let key = format!("unmatchable-pattern:{}", "x".repeat(100_000));
+        assert!(stash_pending_into(&slot, &key, "boom"));
+        forget_pending_warning_key_into(&slot, &forgets, &key);
+        assert!(slot.lock().unwrap().is_empty());
+        let forgets = forgets.lock().unwrap();
+        assert_eq!(forgets.len(), 1);
+        assert!(
+            forgets[0].chars().count() <= 256,
+            "stored {} chars",
+            forgets[0].chars().count()
+        );
+        drop(forgets);
+        assert!(stash_pending_into(&slot, &key, "boom"));
+    }
+
+    #[test]
+    fn block_warning_latch_bounds_retained_identity() {
+        // The block-input latch retained `kind\0msg` verbatim
+        // with no count cap: the same unbounded-retention
+        // shape as the pending stash, for both length and
+        // distinct subjects. Past the tracking cap a new
+        // warning still claims (logs) but is not retained, so
+        // its repeat logs again — the gate's tracking rule.
+        let warned: Mutex<Option<BlockWarningLatch>> = Mutex::new(None);
+        let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let long_msg = "x".repeat(100_000);
+        assert!(warn_block_once_into(
+            &warned,
+            &pending,
+            "block-input-regrab",
+            &long_msg
+        ));
+        assert!(!warn_block_once_into(
+            &warned,
+            &pending,
+            "block-input-regrab",
+            &long_msg
+        ));
+        for i in 0..600 {
+            assert!(warn_block_once_into(
+                &warned,
+                &pending,
+                &format!("kind-{i}"),
+                "boom"
+            ));
+        }
+        {
+            let set = warned.lock().unwrap();
+            let set = set.as_ref().unwrap();
+            assert_eq!(set.len(), 512, "latched identities are hash pairs, capped");
+        }
+        // A retained identity stays latched; one past the cap
+        // was not retained, so its repeat claims again.
+        assert!(!warn_block_once_into(&warned, &pending, "kind-0", "boom"));
+        assert!(warn_block_once_into(&warned, &pending, "kind-599", "boom"));
+    }
+
+    #[test]
     fn block_grab_death_warns_only_when_unexpected() {
         // Deliberate release (pause/stop/finish/drop) and a closed
         // request channel (spawn abandonment / release timeout)
@@ -8636,7 +8826,7 @@ mod tests {
         assert!(!block_exit_warns_grab_lost(BlockLoopExit::HostGone));
         assert!(block_exit_warns_grab_lost(BlockLoopExit::ConnectionLost));
 
-        let warned: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+        let warned: Mutex<Option<BlockWarningLatch>> = Mutex::new(None);
         let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
         assert!(warn_block_once_into(
             &warned,
@@ -10778,7 +10968,7 @@ mod tests {
         ));
 
         // Block-input latch: forget clears only its own kind.
-        let warned: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+        let warned: Mutex<Option<BlockWarningLatch>> = Mutex::new(None);
         let pending: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
         assert!(warn_block_once_into(
             &warned,
