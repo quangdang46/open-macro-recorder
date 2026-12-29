@@ -10794,7 +10794,8 @@ fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
 // difference in a field this app owns (`Label`,
 // `ProgramArguments`, `StartCalendarInterval`/`StartInterval`, and
 // the absence of a competing `Program`, an extra launch or
-// demand-activation trigger such as `WatchPaths`/`Sockets`, or a
+// demand-activation trigger such as `WatchPaths`/`Sockets`/
+// `LaunchEvents`, or a
 // load restriction that can keep the agent from loading) is
 // drift; a disabled agent is user intent; anything unparseable
 // (garbage, a binary plist, an oversized file) is unknown and
@@ -10813,7 +10814,7 @@ const LAUNCHD_PLIST_PROBE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// [`plist_activation_or_restriction_is_inert`]) is preserved
 /// like a user key, while an activating/restricting spelling is
 /// drift and is dropped.
-const LAUNCHD_OWNED_KEYS: [&str; 16] = [
+const LAUNCHD_OWNED_KEYS: [&str; 17] = [
     "Label",
     "Program",
     "ProgramArguments",
@@ -10829,10 +10830,13 @@ const LAUNCHD_OWNED_KEYS: [&str; 16] = [
     "QueueDirectories",
     "StartOnMount",
     // Demand activation: launchd runs the job when a listed
-    // socket connects or a listed Mach service is looked up —
+    // socket connects, a listed Mach service is looked up, or
+    // a listed `LaunchEvents` event-stream entry matches
+    // (a notification, an IOKit device, an XPC activity) —
     // unscheduled firings the same way.
     "Sockets",
     "MachServices",
+    "LaunchEvents",
     // Load restrictions: these can keep the agent from loading
     // in the GUI session, on this host, or on this hardware at
     // all, so the schedule reads current while it silently
@@ -10954,7 +10958,9 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
 /// that family. Only the spellings launchd documents as
 /// advertising/restricting nothing count: an empty `Sockets`
 /// dict, a `MachServices` dict whose entries are all `false`
-/// (an entry must be true or a dict to be advertised),
+/// (an entry must be true or a dict to be advertised), a
+/// `LaunchEvents` dict whose event streams are all empty
+/// dicts (no event entry is registered),
 /// `LimitLoadToSessionType` naming only `Aqua` (the GUI session
 /// a LaunchAgent loads in; naming another session beside it
 /// would also load the agent there), and empty
@@ -10972,6 +10978,14 @@ fn plist_activation_or_restriction_is_inert(key: &str, value: &PlistValue) -> Op
             value,
             PlistValue::Dict(dict)
                 if dict.iter().all(|(_, v)| matches!(v, PlistValue::Bool(false)))
+        ),
+        "LaunchEvents" => matches!(
+            value,
+            PlistValue::Dict(streams)
+                if streams.iter().all(|(_, v)| matches!(
+                    v,
+                    PlistValue::Dict(events) if events.is_empty()
+                ))
         ),
         "LimitLoadToSessionType" => match value {
             PlistValue::Str(session) => session == "Aqua",
@@ -11030,7 +11044,8 @@ fn plist_owned_matches(entries: &[PlistEntry], canonical: &[PlistEntry]) -> bool
     // Demand activation and load restrictions are drift the
     // same way, unless the spelling is proven inert: a
     // `Sockets`/`MachServices` entry fires the macro on a
-    // connection/lookup, and a restricting `LimitLoad*` value
+    // connection/lookup, a `LaunchEvents` entry on a matching
+    // event, and a restricting `LimitLoad*` value
     // can keep the agent from ever loading while the calendar
     // trigger beside it reads current.
     if entries.iter().any(|entry| {
@@ -23290,7 +23305,9 @@ mod tests {
         // load-restricting keys are not drift: an empty
         // `Sockets`/`MachServices` advertises nothing (a
         // `MachServices` entry must be true or a dict to be
-        // advertised), `LimitLoadToSessionType` naming only the
+        // advertised), a `LaunchEvents` dict with only empty
+        // event streams registers no event,
+        // `LimitLoadToSessionType` naming only the
         // GUI (`Aqua`) session an agent loads in anyway restricts
         // nothing away, and empty `LimitLoadFrom*` lists exclude
         // nothing.
@@ -23301,6 +23318,13 @@ mod tests {
                 "MachServices all false",
                 "<key>MachServices</key><dict>\
                  <key>com.example.x</key><false/></dict>",
+            ),
+            ("empty LaunchEvents", "<key>LaunchEvents</key><dict/>"),
+            (
+                "LaunchEvents empty streams",
+                "<key>LaunchEvents</key><dict>\
+                 <key>com.apple.notifyd.matching</key><dict/>\
+                 <key>com.apple.iokit.matching</key><dict/></dict>",
             ),
             (
                 "session Aqua",
@@ -23412,6 +23436,62 @@ mod tests {
                     "</dict></plist>",
                     "<key>MachServices</key><dict><key>com.example.x</key>\
                      <dict/></dict></dict></plist>",
+                ),
+            ),
+            // `LaunchEvents` subscribes the job to event streams
+            // (notifications, IOKit matching, XPC activity, ...):
+            // launchd runs it when a listed event matches, the
+            // same unscheduled firing as a socket connection.
+            // Only an empty dict / empty streams (above) register
+            // nothing; any entry, and any malformed shape, is
+            // drift.
+            (
+                "extra LaunchEvents notifyd",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LaunchEvents</key><dict>\
+                     <key>com.apple.notifyd.matching</key><dict>\
+                     <key>com.example.ping</key><dict>\
+                     <key>Name</key><string>com.example.ping</string>\
+                     </dict></dict></dict></dict></plist>",
+                ),
+            ),
+            (
+                "extra LaunchEvents iokit",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LaunchEvents</key><dict>\
+                     <key>com.apple.iokit.matching</key><dict>\
+                     <key>com.example.device</key><dict>\
+                     <key>IOProviderClass</key><string>IOUSBDevice</string>\
+                     </dict></dict></dict></dict></plist>",
+                ),
+            ),
+            (
+                "extra LaunchEvents xpc activity",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LaunchEvents</key><dict>\
+                     <key>com.apple.xpc.activity</key><dict>\
+                     <key>com.example.activity</key><dict>\
+                     <key>Interval</key><integer>60</integer>\
+                     </dict></dict></dict></dict></plist>",
+                ),
+            ),
+            (
+                "LaunchEvents malformed stream",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LaunchEvents</key><dict>\
+                     <key>com.apple.notifyd.matching</key><true/>\
+                     </dict></dict></plist>",
+                ),
+            ),
+            (
+                "LaunchEvents not a dict",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LaunchEvents</key><array/></dict></plist>",
                 ),
             ),
             // Load-restricting keys can keep the agent from ever
@@ -23611,6 +23691,8 @@ mod tests {
                 "<key>WorkingDirectory</key><string>/tmp</string>\
                  <key>RunAtLoad</key><true/>\
                  <key>LimitLoadToSessionType</key><string>Aqua</string>\
+                 <key>LaunchEvents</key><dict>\
+                 <key>com.apple.notifyd.matching</key><dict/></dict>\
                  </dict></plist>",
             );
         fs::write(&plist_path, &variant).unwrap();
@@ -23625,8 +23707,9 @@ mod tests {
         // Drifted hour + Disabled + extra launch/demand triggers
         // + a load restriction + user keys, explicit write:
         // heals the hour, re-enables, drops the triggers and the
-        // restriction, preserves the user keys and the inert
-        // `Aqua` session restriction.
+        // restriction, preserves the user keys, the inert
+        // `Aqua` session restriction and the inert empty-stream
+        // `LaunchEvents`.
         let drifted = variant
             .replace("<integer>14</integer>", "<integer>9</integer>")
             .replace(
@@ -23661,6 +23744,13 @@ mod tests {
             ),
             "{healed}"
         );
+        assert!(
+            healed.contains(
+                "<key>LaunchEvents</key><dict>\
+                 <key>com.apple.notifyd.matching</key><dict/></dict>"
+            ),
+            "{healed}"
+        );
         assert!(!healed.contains("Disabled"), "{healed}");
         assert!(!healed.contains("WatchPaths"), "{healed}");
         assert!(!healed.contains("Sockets"), "{healed}");
@@ -23668,6 +23758,33 @@ mod tests {
         assert!(!healed.contains("LimitLoadToHardware"), "{healed}");
         assert_eq!(
             launchd_plist_drift(healed.as_bytes(), &m, &env.exe, None),
+            LaunchdPlistDrift::Match
+        );
+
+        // An activating `LaunchEvents` entry alone is proven
+        // drift: the next write heals it away instead of
+        // preserving it as a user key, while the genuine user
+        // keys beside it survive.
+        let eventful = healed.replace(
+            "<key>LaunchEvents</key><dict>\
+             <key>com.apple.notifyd.matching</key><dict/></dict>",
+            "<key>LaunchEvents</key><dict>\
+             <key>com.apple.notifyd.matching</key><dict>\
+             <key>com.example.ping</key><dict>\
+             <key>Name</key><string>com.example.ping</string>\
+             </dict></dict></dict>",
+        );
+        assert_ne!(eventful, healed);
+        fs::write(&plist_path, &eventful).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
+        let rehealed = fs::read_to_string(&plist_path).unwrap();
+        assert!(!rehealed.contains("LaunchEvents"), "{rehealed}");
+        assert!(
+            rehealed.contains("<key>WorkingDirectory</key><string>/tmp</string>"),
+            "{rehealed}"
+        );
+        assert_eq!(
+            launchd_plist_drift(rehealed.as_bytes(), &m, &env.exe, None),
             LaunchdPlistDrift::Match
         );
         let _ = fs::remove_dir_all(&dir);
