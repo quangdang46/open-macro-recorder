@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  4165d5cd, targeted green `-j1` flock on merged head:
+  engine mcr_roundtrip_losses 11/0, app compile-bin
+  41/0; both slices fail-first): OPEN FILE arguments
+  containing " : " truncated on reload and flipped the
+  run-as-administrator flag; parser now anchors the flag
+  to the last field and re-joins the arguments. Compile
+  CLI stray-boolean guard judged the raw token, so a
+  quoted space-form value (`--hideplaybox "false"`)
+  bypassed it and became the input with the flag set;
+  guard now judges the quote-stripped spelling.
+  Residuals: UI edit dialogs still reject " : " in OPEN
+  FILE filename/arguments and " : : " captions, filename
+  separator ambiguity stays positional, GUI positional
+  quoted path keeps C# parity, quoted non-path values not
+  stripped, DOC-20, maintainer decisions, glyph/halftone
+  oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   95dc3be7, targeted green `-j1` flock on merged head:
   engine mcr_roundtrip_losses 10/0, app compile-bin
   40/0; both slices fail-first): a window caption/process
