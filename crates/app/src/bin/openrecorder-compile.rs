@@ -24,7 +24,11 @@
 //! Abort and pause on the same chord (alias
 //! spellings included) are likewise rejected: the runner arms
 //! abort first, so pause would silently never fire.
-//! Long options also accept the `--name=value` form.
+//! Long options also accept the `--name=value` form. Path
+//! arguments (input, `-o`/`--output`, `--runner`) strip one
+//! surrounding quote pair, like `--play` and the runner
+//! positional, so a quoted spelling copied from a script or
+//! task definition names the same file on every surface.
 //! Defaults come from `CompiledExeSettings::default()` (Q+Ctrl abort,
 //! P+Ctrl pause).
 //!
@@ -444,10 +448,14 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
         }};
     }
     // Path-valued options (`-o`, `--runner`): the next arg is taken
-    // verbatim as an OS string (non-UTF-8 paths survive); the
-    // `--name=value` forms are handled before the UTF-8 match below.
-    // `$inline` is the long spelling for the dash-leading hint
-    // (`-o` itself has no `=` form).
+    // as an OS string (non-UTF-8 paths survive), minus one
+    // surrounding quote pair — the spelling `--play` and the
+    // runner positional accept, so a quoted path copied from a
+    // script or task definition names the same file here instead
+    // of a file literally named `"out.exe"`; the `--name=value`
+    // forms are handled before the UTF-8 match below. `$inline`
+    // is the long spelling for the dash-leading hint (`-o` itself
+    // has no `=` form).
     macro_rules! opt_path_value {
         ($flag:expr, $inline:expr) => {{
             i += 1;
@@ -466,6 +474,12 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                 ),
                 Some(v) => v.clone(),
             };
+            let v = app::cli::strip_surrounding_quote_pair(&v);
+            if v.is_empty() {
+                // The quoted-empty spelling `""` is the same
+                // expanded-away variable as a bare empty value.
+                bail!("{} requires a non-empty value\n{USAGE}", $flag);
+            }
             PathBuf::from(v)
         }};
     }
@@ -476,7 +490,11 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
         // `-o -- -x.exe` reports the dash-leading value problem
         // instead of a plain missing value.
         if argv[i] == "--" {
-            positional.extend(argv[i + 1..].iter().cloned());
+            positional.extend(
+                argv[i + 1..]
+                    .iter()
+                    .map(|v| app::cli::strip_surrounding_quote_pair(v).to_os_string()),
+            );
             break;
         }
         // `--output=<path>` / `--runner=<path>` first, byte-wise, so
@@ -487,6 +505,7 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
             ("--runner=", &mut args.runner),
         ] {
             if let Some(v) = strip_ascii_prefix_os(&argv[i], prefix) {
+                let v = app::cli::strip_surrounding_quote_pair(&v);
                 if v.is_empty() {
                     bail!(
                         "{} requires a non-empty value\n{USAGE}",
@@ -524,7 +543,7 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                     app::bounded_display_line(&lossy)
                 );
             }
-            positional.push(argv[i].clone());
+            positional.push(app::cli::strip_surrounding_quote_pair(&argv[i]).to_os_string());
             i += 1;
             continue;
         };
@@ -668,7 +687,8 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                     app::bounded_display_line(arg)
                 )
             }
-            _ => positional.push(OsString::from(arg)),
+            _ => positional
+                .push(app::cli::strip_surrounding_quote_pair(OsStr::new(arg)).to_os_string()),
         }
         i += 1;
     }
@@ -1080,6 +1100,49 @@ mod tests {
         assert_eq!(a.input, PathBuf::from("in.mcr"));
         assert_eq!(a.output, Some(PathBuf::from("out.exe")));
         assert_eq!(a.settings.abort_play_key, -1);
+    }
+
+    #[test]
+    fn quoted_path_arguments_strip_one_quote_pair_like_play_and_runner() {
+        // `--play '"x.mcr"'` and the runner positional strip one
+        // surrounding quote pair (a quoted spelling copied from a
+        // script or task definition), but compile took every path
+        // verbatim: a quoted input failed to read a file literally
+        // named `"in.mcr"`, and a quoted `-o` silently wrote the
+        // exe to a file literally named `"out.exe"` while
+        // reporting success for it. Every path argument (input,
+        // `-o`/`--output`, `--runner`, space and `=value` forms)
+        // must agree.
+        let a = args_of(
+            parse(&[
+                "\"my macro.mcr\"",
+                "-o",
+                "\"my macro.exe\"",
+                "--runner",
+                "\"runner bin\"",
+            ])
+            .unwrap(),
+        );
+        assert_eq!(a.input, PathBuf::from("my macro.mcr"));
+        assert_eq!(a.output, Some(PathBuf::from("my macro.exe")));
+        assert_eq!(a.runner, Some(PathBuf::from("runner bin")));
+        let a = args_of(parse(&["in.mcr", "--output=\"out.exe\"", "--runner=\"runner\""]).unwrap());
+        assert_eq!(a.output, Some(PathBuf::from("out.exe")));
+        assert_eq!(a.runner, Some(PathBuf::from("runner")));
+        // After `--` too, and only ONE pair goes (a file really
+        // named `"in.mcr"` stays reachable double-quoted).
+        let a = args_of(parse(&["-o", "out.exe", "--", "\"\"in.mcr\"\""]).unwrap());
+        assert_eq!(a.input, PathBuf::from("\"in.mcr\""));
+        // A quoted-empty spelling is the empty-argument error in
+        // every position, not a path named `""`.
+        for parts in [
+            vec!["\"\"", "-o", "out.exe"],
+            vec!["in.mcr", "-o", "\"\""],
+            vec!["in.mcr", "--output=\"\""],
+            vec!["in.mcr", "-o", "out.exe", "--runner", "\"\""],
+        ] {
+            assert!(parse(&parts).is_err(), "{parts:?} must be rejected");
+        }
     }
 
     #[test]
