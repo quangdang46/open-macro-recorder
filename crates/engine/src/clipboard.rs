@@ -57,10 +57,20 @@ pub(crate) const MAX_CLIPBOARD_NUMERIC_BYTES: usize = 64 * 1024;
 /// the text (source-url, editor-data, …) are not content the
 /// restore would visibly lose, so they do not count — warning
 /// on every rich-editor copy's metadata would drown the real
-/// image/file loss this exists to surface.
+/// image/file loss this exists to surface. MIME parameters do
+/// not change what a type carries (`text/html;charset=utf-8`
+/// is still the rich text, `text/uri-list;charset=utf-8` still
+/// the file list — the same parameterized spellings the
+/// text/plain reader accepts), so classification is on the
+/// essence before any `;`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn clipboard_format_is_non_text_content(format: &str) -> bool {
-    let format = format.to_ascii_lowercase();
+    let format = format
+        .split(';')
+        .next()
+        .unwrap_or(format)
+        .trim()
+        .to_ascii_lowercase();
     format.starts_with("image/")
         || format.starts_with("audio/")
         || format.starts_with("video/")
@@ -4564,6 +4574,14 @@ mod tests {
             "image/png",
             "IMAGE/JPEG",
             "text/html",
+            // Parameterized spellings are ordinary MIME types
+            // (the text/plain reader parses them as such): an
+            // owner advertising only these still holds rich /
+            // file content a text-only snapshot cannot retain.
+            "text/html;charset=utf-8",
+            "text/html; charset=UTF-8",
+            "text/uri-list;charset=utf-8",
+            "application/rtf;charset=utf-8",
             "text/uri-list",
             "x-special/gnome-copied-files",
             "PIXMAP",
@@ -4577,6 +4595,9 @@ mod tests {
             "STRING",
             "TARGETS",
             "chromium/x-source-url",
+            // Essence matching stays exact: a look-alike type
+            // is not the rich-text type.
+            "text/htmlx;charset=utf-8",
             "application/x-qt-selection",
         ] {
             assert!(!clipboard_format_is_non_text_content(format), "{format}");
