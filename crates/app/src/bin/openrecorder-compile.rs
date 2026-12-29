@@ -24,7 +24,10 @@
 //! Abort and pause on the same chord (alias
 //! spellings included) are likewise rejected: the runner arms
 //! abort first, so pause would silently never fire.
-//! Long options also accept the `--name=value` form. Path
+//! Long options also accept the `--name=value` form; a detached
+//! `=value` token after a value option (`--output =out.exe`, a
+//! space inside that spelling) is rejected instead of naming a
+//! file literally called `=out.exe`. Path
 //! arguments (input, `-o`/`--output`, `--runner`) strip one
 //! surrounding quote pair, like `--play` and the runner
 //! positional, so a quoted spelling copied from a script or
@@ -203,6 +206,17 @@ fn unquote_value(value: &str) -> &str {
     app::cli::strip_surrounding_quote_pair(OsStr::new(value.trim()))
         .to_str()
         .unwrap_or(value)
+}
+
+/// The value after a detached `=` tail (`--abortkey =81`,
+/// `--abortkey ="81"`, `--abortkey "=81"` — a space inside the
+/// documented `--name=value` spelling), unquoted and trimmed, or
+/// `None` when `value` is not such a tail. Only the space form
+/// is judged: an inline `--abortkey==81` value reaches the
+/// parsers as typed.
+fn detached_equals_rest(value: &str) -> Option<String> {
+    let rest = value.trim().strip_prefix('=')?;
+    Some(unquote_value(rest).trim().to_string())
 }
 
 fn parse_bool_flag(value: &str, flag: &str) -> Result<bool> {
@@ -443,6 +457,7 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
     // that accepts it (`-o -x.exe` is not a missing value).
     macro_rules! opt_value {
         ($inline:expr, $flag:expr, numeric) => {{
+            let space_form = $inline.is_none();
             let v = match $inline {
                 Some(v) => v.to_string(),
                 None => {
@@ -475,6 +490,30 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
             let v = unquote_value(&v).to_string();
             if v.trim().is_empty() {
                 bail!("{} requires a non-empty value\n{USAGE}", $flag);
+            }
+            // A detached `=value` tail (`--abortkey =81`) is a
+            // space inside the `--name=value` spelling, not a key
+            // named `=81`: name the spellings that work instead
+            // of reporting an unrecognised key/bitmask.
+            if space_form {
+                if let Some(rest) = detached_equals_rest(&v) {
+                    let token = app::bounded_display_line(v.trim());
+                    if rest.is_empty() {
+                        bail!(
+                            "`{0}` value `{token}` looks like a detached \
+                             `=value` with nothing after the `=`; use \
+                             `{0}=<value>` or `{0} <value>`\n{USAGE}",
+                            $flag
+                        );
+                    }
+                    let rest = app::bounded_display_line(&rest);
+                    bail!(
+                        "`{0}` value `{token}` looks like a detached \
+                         `=value` (a space inside the `{0}=...` \
+                         spelling); use `{0}={rest}` or `{0} {rest}`\n{USAGE}",
+                        $flag
+                    );
+                }
             }
             v
         }};
@@ -511,6 +550,41 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                 // The quoted-empty spelling `""` is the same
                 // expanded-away variable as a bare empty value.
                 bail!("{} requires a non-empty value\n{USAGE}", $flag);
+            }
+            // A detached `=value` tail (`--output =out.exe`,
+            // `="out.exe"`, `"=out.exe"`) is a space inside the
+            // `--name=value` spelling: taken literally it compiled
+            // "successfully" to a file named `=out.exe`. Reject it
+            // naming the spellings that work; a path genuinely
+            // starting with `=` still parses inline
+            // (`--output==out.exe`) or with a directory prefix.
+            if let Some(rest) = strip_ascii_prefix_os(v, "=") {
+                let token = app::bounded_display_line(&v.to_string_lossy());
+                let rest_lossy = rest.to_string_lossy();
+                let rest = unquote_value(&rest_lossy).trim().to_string();
+                if rest.is_empty() {
+                    bail!(
+                        "`{}` value `{token}` looks like a detached \
+                         `=value` with nothing after the `=`; use \
+                         `{}=<path>` or `{} <path>`\n{USAGE}",
+                        $flag,
+                        $inline,
+                        $flag
+                    );
+                }
+                let rest = app::bounded_display_line(&rest);
+                bail!(
+                    "`{}` value `{token}` looks like a detached \
+                     `=value` (a space inside the `{}=...` spelling); \
+                     use `{}={rest}` or `{} {rest}` — or \
+                     `{}={token}` for a path literally named \
+                     `{token}`\n{USAGE}",
+                    $flag,
+                    $inline,
+                    $inline,
+                    $flag,
+                    $inline
+                );
             }
             PathBuf::from(v)
         }};
@@ -2599,6 +2673,58 @@ mod tests {
                 a.input
             );
         }
+    }
+
+    #[test]
+    fn detached_equals_value_for_value_option_is_rejected() {
+        // A space inside the documented `--name=value` spelling
+        // (`--output =out.exe`) used to be taken literally: the
+        // compile "succeeded" writing a file named `=out.exe`
+        // (likewise `="out.exe"` / `"=out.exe"`), and `--runner
+        // =runner` looked up a template named `=runner`. The
+        // numeric options failed, but as an unrecognised key /
+        // bitmask rather than naming the spacing mistake. The
+        // boolean options already reject their detached tail;
+        // value options must too, naming the spellings that work.
+        for (parts, hint) in [
+            (vec!["in.mcr", "--output", "=out.exe"], "--output=out.exe"),
+            (vec!["in.mcr", "-o", "=out.exe"], "--output=out.exe"),
+            (vec!["in.mcr", "-o", "=\"out.exe\""], "--output=out.exe"),
+            (vec!["in.mcr", "-o", "\"=out.exe\""], "--output=out.exe"),
+            (
+                vec!["in.mcr", "-o", "out.exe", "--runner", "=runner"],
+                "--runner=runner",
+            ),
+            (
+                vec!["in.mcr", "-o", "out.exe", "--abortkey", "=81"],
+                "--abortkey=81",
+            ),
+            (
+                vec!["in.mcr", "-o", "out.exe", "--abortkeymod", "=\"2\""],
+                "--abortkeymod=2",
+            ),
+            (
+                vec!["in.mcr", "-o", "out.exe", "--pausekey", "\"=81\""],
+                "--pausekey=81",
+            ),
+        ] {
+            let err = parse(&parts).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("detached"), "{parts:?}: {msg}");
+            assert!(msg.contains(hint), "{parts:?}: {msg}");
+        }
+        // A bare detached `=` has no value after it at all.
+        let err = parse(&["in.mcr", "-o", "="]).unwrap_err();
+        assert!(format!("{err:#}").contains("detached"), "{err:#}");
+        // A path genuinely starting with `=` still parses via the
+        // inline spelling (the value after the first `=`) or a
+        // directory prefix, and `=` later in a name is untouched.
+        let a = args_of(parse(&["in.mcr", "--output==out.exe"]).unwrap());
+        assert_eq!(a.output, Some(PathBuf::from("=out.exe")));
+        let a = args_of(parse(&["in.mcr", "-o", "./=out.exe"]).unwrap());
+        assert_eq!(a.output, Some(PathBuf::from("./=out.exe")));
+        let a = args_of(parse(&["in.mcr", "-o", "out=1.exe"]).unwrap());
+        assert_eq!(a.output, Some(PathBuf::from("out=1.exe")));
     }
 
     #[test]
