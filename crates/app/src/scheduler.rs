@@ -126,9 +126,12 @@
 //!   and user lines inside the block (comments, environment
 //!   assignments) are not drift — except a cron-consumed
 //!   directive (`CRON_TZ`/`RANDOM_DELAY`/`SHELL`/`PATH`/
-//!   `MAILTO`, see [`CronBlockLine::Directive`]) standing
-//!   before the job line, which moves the firing, interpreter,
-//!   tool lookup or output routing away from the stored
+//!   `HOME`/`MAILTO`/`MAILFROM`/`CONTENT_TYPE`/
+//!   `CONTENT_TRANSFER_ENCODING`/`MLS_LEVEL`/
+//!   `XDG_SESSION_CLASS`, see [`CronBlockLine::Directive`])
+//!   standing before the job line, which moves the firing,
+//!   interpreter, working directory, security/session
+//!   context or output routing away from the stored
 //!   schedule — a commented-out job line with
 //!   nothing active left is user intent (the `Disabled`
 //!   analogue) and is never healed back on by `apply_all`
@@ -8760,15 +8763,27 @@ enum CronBlockLine {
     /// An assignment cron itself consumes rather than merely
     /// passing to the job: `CRON_TZ`/`RANDOM_DELAY` move the
     /// firing, `SHELL` picks the interpreter, `PATH` steers
-    /// the job command's tool lookup, and `MAILTO` routes its
-    /// output. Before the last job line it is app-owned
+    /// the job command's tool lookup, `HOME` is the directory
+    /// cron changes into before exec (and the home the job
+    /// then reads its configuration under), `MAILTO` routes
+    /// its output, `MAILFROM`/`CONTENT_TYPE`/
+    /// `CONTENT_TRANSFER_ENCODING` shape that mail,
+    /// `MLS_LEVEL` picks the SELinux execution context, and
+    /// `XDG_SESSION_CLASS` is forwarded to PAM for the job's
+    /// session class. Before the last job line it is app-owned
     /// execution drift (see [`cron_block_mismatch`]); after
     /// it, it only reaches the user's own jobs below the
     /// block and is preserved like [`CronBlockLine::Extra`].
     /// Only the proven inert spellings `SHELL=/bin/sh` (the
     /// documented default) and `RANDOM_DELAY=0` classify as
-    /// `Extra` instead; no `CRON_TZ`/`PATH`/`MAILTO` value is
-    /// provably the one cron would use without the line.
+    /// `Extra` instead; no other directive value is provably
+    /// the one cron would use without the line (an empty
+    /// `MAILFROM=` can still override the daemon's inherited
+    /// sender, an empty `HOME=` its passwd home). `LOGNAME`
+    /// and `USER` stay `Extra`: cron sets both from the
+    /// owner's passwd line, `LOGNAME` cannot be overridden by
+    /// a crontab assignment, and neither is consumed to
+    /// schedule or execute the job beyond that.
     Directive,
     /// A commented-out job line: a disable only when no active
     /// job line remains (see [`cron_block_disabled`]), the
@@ -8826,7 +8841,10 @@ fn cron_block_line(line: &str, onetime: bool) -> CronBlockLine {
             _ => value,
         };
         return match &trimmed[..name_end] {
-            "CRON_TZ" | "PATH" | "MAILTO" => CronBlockLine::Directive,
+            "CRON_TZ" | "PATH" | "HOME" | "MAILTO" | "MAILFROM" | "CONTENT_TYPE"
+            | "CONTENT_TRANSFER_ENCODING" | "MLS_LEVEL" | "XDG_SESSION_CLASS" => {
+                CronBlockLine::Directive
+            }
             "SHELL" if value != "/bin/sh" => CronBlockLine::Directive,
             "RANDOM_DELAY" if value != "0" => CronBlockLine::Directive,
             _ => CronBlockLine::Extra,
@@ -11769,7 +11787,7 @@ fn cron_block_filter(m: &ScheduledMacro, preserve: bool) -> String {
          if (t == z) return 0; if (t ~ /^#/) return 1; \
          if (t ~ /^[A-Za-z_][A-Za-z0-9_]*[ \\t]*=/) return 0; return 1 }} \
          function directive(s, t) {{ t = s; sub(/^[ \\t]+/, z, t); \
-         if (t ~ /^(CRON_TZ|PATH|MAILTO)[ \\t]*=/) return 1; \
+         if (t ~ /^(CRON_TZ|PATH|HOME|MAILTO|MAILFROM|CONTENT_TYPE|CONTENT_TRANSFER_ENCODING|MLS_LEVEL|XDG_SESSION_CLASS)[ \\t]*=/) return 1; \
          if (t ~ /^SHELL[ \\t]*=/) \
          return t !~ /^SHELL[ \\t]*=[ \\t]*\\/bin\\/sh[ \\t\\r]*$/; \
          if (t ~ /^RANDOM_DELAY[ \\t]*=/) \
@@ -27152,7 +27170,12 @@ mod tests {
     /// Assignments cron itself consumes — `CRON_TZ` and
     /// `RANDOM_DELAY` move the firing, `SHELL` picks the
     /// interpreter, `PATH` steers the job command's tool
-    /// lookup, `MAILTO` routes its output — are app-owned
+    /// lookup, `HOME` is its working directory, `MAILTO`
+    /// routes its output and `MAILFROM`/`CONTENT_TYPE`/
+    /// `CONTENT_TRANSFER_ENCODING` shape that mail,
+    /// `MLS_LEVEL` picks its SELinux context and
+    /// `XDG_SESSION_CLASS` its PAM session class — are
+    /// app-owned
     /// execution settings when they stand before the job line
     /// inside the managed block, not user environment extras:
     /// read as current and preserved across a heal, they fire
@@ -27161,7 +27184,9 @@ mod tests {
     /// picked schedule. The same assignment after the last job
     /// line only reaches the user's own jobs below the block,
     /// so it is preserved like any other user line, as are
-    /// genuine environment extras (`DISPLAY`, `HOME`, `TZ`,
+    /// genuine environment extras (`DISPLAY`, `TZ`, and
+    /// `LOGNAME`/`USER`, which cron sets from the passwd line
+    /// and does not let a crontab assignment move, plus
     /// lowercase names cron does not consume) and the proven
     /// inert spellings `SHELL=/bin/sh` (the documented
     /// default) and `RANDOM_DELAY=0`. A directive beside a
@@ -27180,6 +27205,12 @@ mod tests {
             "SHELL=/bin/false",
             "PATH=/tmp/evil",
             "MAILTO=other@example.com",
+            "MAILFROM=other@example.com",
+            "CONTENT_TYPE=text/html",
+            "CONTENT_TRANSFER_ENCODING=base64",
+            "MLS_LEVEL=SystemHigh",
+            "XDG_SESSION_CLASS=background-light",
+            "HOME=/tmp/evil-home",
             "PATH = /tmp/evil",
             "  MAILTO=",
         ] {
@@ -27196,7 +27227,8 @@ mod tests {
             "SHELL=/bin/sh",
             "RANDOM_DELAY=0",
             "DISPLAY=:0",
-            "HOME=/home/user",
+            "LOGNAME=other",
+            "USER=other",
             "TZ=Asia/Tokyo",
             "FOO=bar",
             "path=/tmp/evil",
@@ -27266,6 +27298,7 @@ mod tests {
                 format!(
                     "PATH=/usr/bin:/bin\n\
                      MAILTO=user@example.com\n\
+                     MAILFROM=user-from@example.com\n\
                      0 0 * * * /usr/bin/user-backup\n\
                      # openrecorder-begin: {marker}\n\
                      CRON_TZ=Asia/Tokyo\n\
@@ -27273,9 +27306,16 @@ mod tests {
                      SHELL=/bin/false\n\
                      PATH=/tmp/evil\n\
                      MAILTO=other@example.com\n\
+                     MAILFROM=other@example.com\n\
+                     CONTENT_TYPE=text/html\n\
+                     CONTENT_TRANSFER_ENCODING=base64\n\
+                     MLS_LEVEL=SystemHigh\n\
+                     XDG_SESSION_CLASS=background-light\n\
+                     HOME=/tmp/evil-home\n\
                      DISPLAY=:0\n\
                      30 14 * * * '/bin/old'\n\
                      MAILTO=after@example.com\n\
+                     CONTENT_TYPE=after\n\
                      FOO=bar\n\
                      # openrecorder-end: {marker}\n\
                      15 3 * * * /usr/bin/user-job2\n"
@@ -27290,6 +27330,12 @@ mod tests {
                 "SHELL=/bin/false",
                 "PATH=/tmp/evil",
                 "MAILTO=other@example.com",
+                "MAILFROM=other@example.com",
+                "CONTENT_TYPE=text/html",
+                "CONTENT_TRANSFER_ENCODING=base64",
+                "MLS_LEVEL=SystemHigh",
+                "XDG_SESSION_CLASS=background-light",
+                "HOME=/tmp/evil-home",
                 "'/bin/old'",
             ] {
                 assert!(!text.contains(gone), "{gone} kept: {text}");
@@ -27297,10 +27343,12 @@ mod tests {
             for kept in [
                 "PATH=/usr/bin:/bin\n",
                 "MAILTO=user@example.com\n",
+                "MAILFROM=user-from@example.com\n",
                 "0 0 * * * /usr/bin/user-backup\n",
                 "15 3 * * * /usr/bin/user-job2\n",
                 "DISPLAY=:0\n",
                 "MAILTO=after@example.com\n",
+                "CONTENT_TYPE=after\n",
                 "FOO=bar\n",
             ] {
                 assert!(text.contains(kept), "{kept} lost: {text}");
