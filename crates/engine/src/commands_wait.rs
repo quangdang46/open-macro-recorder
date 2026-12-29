@@ -9,8 +9,9 @@ use std::sync::Arc;
 use rand::Rng;
 
 use crate::command::{
-    caption_nul_can_never_match, middle_field_needs_sacrificial_tail, pause_execution,
-    window_caption_is_blank, CommandContext, CommandKind, ItemColor, MacroCommand, RepeatState,
+    caption_nul_can_never_match, escape_title_middle_field, middle_field_needs_sacrificial_tail,
+    pause_execution, window_caption_is_blank, CommandContext, CommandKind, ItemColor, MacroCommand,
+    RepeatState,
 };
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::keys_representation;
@@ -966,16 +967,39 @@ impl MacroCommand for WaitForWindowCommand {
             && self.pause_in_milliseconds == 0
             && !self.treat_as_regex
             && middle_field_needs_sacrificial_tail(&caption)
+            && crate::mcr::unescape_title(&caption) == self.window_caption
         {
             return format!("WAIT FOR : {caption} :");
         }
-        format!(
-            "WAIT FOR : {} : {} : {} : {}",
-            caption,
-            if self.exists { "appear" } else { "disappear" },
-            self.pause_in_milliseconds,
-            self.treat_as_regex as i32
-        )
+        let line = |caption: &str| {
+            format!(
+                "WAIT FOR : {} : {} : {} : {}",
+                caption,
+                if self.exists { "appear" } else { "disappear" },
+                self.pause_in_milliseconds,
+                self.treat_as_regex as i32
+            )
+        };
+        let expected = crate::command::WaitForWindowDialogFields {
+            window_caption: self.window_caption.clone(),
+            exists: self.exists,
+            // The loader abs-es the timeout field.
+            pause_in_milliseconds: self.pause_in_milliseconds.saturating_abs(),
+            treat_as_regex: self.treat_as_regex,
+        };
+        let caption = escape_title_middle_field(&self.window_caption, |candidate| {
+            crate::mcr::parse_commands(&line(candidate)).is_ok_and(|cmds| {
+                cmds.len() == 1
+                    && matches!(
+                        cmds[0]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .edit_dialog_fields(),
+                        Some(crate::command::EditDialogFields::WaitForWindow(f)) if f == expected
+                    )
+            })
+        });
+        line(&caption)
     }
 
     // ---- EditWaitForWindowForm dialog accessors (batch 1) ----
@@ -1139,16 +1163,39 @@ impl MacroCommand for WaitForProcessCommand {
             && self.pause_in_milliseconds == 0
             && !self.treat_as_regex
             && middle_field_needs_sacrificial_tail(&name)
+            && crate::mcr::unescape_title(&name) == self.process_name
         {
             return format!("WAIT FOR PROCESS : {name} :");
         }
-        format!(
-            "WAIT FOR PROCESS : {} : {} : {} : {}",
-            name,
-            if self.exists { "appear" } else { "disappear" },
-            self.pause_in_milliseconds,
-            self.treat_as_regex as i32
-        )
+        let line = |caption: &str| {
+            format!(
+                "WAIT FOR PROCESS : {} : {} : {} : {}",
+                caption,
+                if self.exists { "appear" } else { "disappear" },
+                self.pause_in_milliseconds,
+                self.treat_as_regex as i32
+            )
+        };
+        let expected = crate::command::WaitForProcessDialogFields {
+            process_name: self.process_name.clone(),
+            exists: self.exists,
+            // The loader abs-es the timeout field.
+            pause_in_milliseconds: self.pause_in_milliseconds.saturating_abs(),
+            treat_as_regex: self.treat_as_regex,
+        };
+        let caption = escape_title_middle_field(&self.process_name, |candidate| {
+            crate::mcr::parse_commands(&line(candidate)).is_ok_and(|cmds| {
+                cmds.len() == 1
+                    && matches!(
+                        cmds[0]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .edit_dialog_fields(),
+                        Some(crate::command::EditDialogFields::WaitForProcess(f)) if f == expected
+                    )
+            })
+        });
+        line(&caption)
     }
 
     // ---- EditWaitProcessForm dialog accessors (batch 1) ----

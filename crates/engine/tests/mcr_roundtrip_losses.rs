@@ -624,3 +624,67 @@ fn repeat_prompt_trailing_colon_with_non_default_tail_survives_save() {
         "REPEAT : 3 : 0 : 0 : prompt : 0 : 0"
     );
 }
+
+/// A caption/process name ending in the overlapping separator
+/// `" : :"` (`a : :`) with a non-default tail: the literal line
+/// loads exactly through the tail anchoring, but the writer's
+/// plain escape (`a :: :`) merges its last colon into the flag/
+/// mode field, so reload returned `a :: :` — a different window/
+/// process than the macro named (CLOSE WINDOW would close it).
+/// Like SET/IF CLIPBOARD, the writer must pick an encoding of
+/// the same caption that parses back exact; standard encodings
+/// stay byte-identical.
+#[test]
+fn caption_trailing_overlapping_separator_survives_save() {
+    for line in [
+        "CLOSE WINDOW : a : : : 1",
+        "SWITCH TO WINDOW : a : : : 1",
+        "IF WINDOW EXISTS : a : : : 1",
+        "IF WINDOW IN FOCUS : a : : : 1",
+        "IF PROCESS EXISTS : a : : : 1",
+        "WAIT FOR : a : : : appear : 5000 : 1",
+        "WAIT FOR PROCESS : a : : : disappear : 5000 : 0",
+        "MOVE WINDOW : a : : : 1 : 0 : 10 : 20 : 300 : 200",
+        // Interior overlapping separator plus a literal ` :: `:
+        // the plain escape leaves the literal block for the
+        // loader to unescape, changing the caption on reload.
+        "CLOSE WINDOW : a : :: :: b : 1",
+        // The sacrificial default-tail form has the same hazard
+        // mirrored: a caption/text ending in ` :: :` reloads
+        // through it as ` : :`, and a raw middle field ending
+        // in ` : :` (OPEN FILE arguments, REPEAT prompt) splits
+        // at its own overlapping separator. The canonical tail
+        // reloads all of these exact through the anchoring.
+        "CLOSE WINDOW : a :: : : 0",
+        "WAIT FOR : a :: : : appear : 0 : 0",
+        "SET CLIPBOARD : a :: : : 0 : Please enter the text to store in clipboard:",
+        "IF CLIPBOARD EQUALS : a :: : : 0 : 0",
+        "OPEN FILE : tool.exe : a : : : 0",
+        "REPEAT : 2 : 0 : 0 : a : : : 0 : 0",
+    ] {
+        let cmd = parse_one(line);
+        let reloaded = roundtrip(line);
+        assert_eq!(
+            format!("{:?}", reloaded.lock().unwrap().edit_dialog_fields()),
+            format!("{:?}", cmd.lock().unwrap().edit_dialog_fields()),
+            "{line:?} written as {:?}",
+            cmd.lock().unwrap().to_line()
+        );
+        // Re-saving the reloaded command is a fixed point.
+        assert_eq!(
+            reloaded.lock().unwrap().to_line(),
+            cmd.lock().unwrap().to_line(),
+            "{line:?}"
+        );
+    }
+    // The loaded values really carry the trailing overlapping
+    // separator and the un-shifted tail.
+    assert_eq!(
+        window_fields(&parse_one("CLOSE WINDOW : a : : : 1")),
+        ("a : :".to_string(), true)
+    );
+    assert_eq!(
+        process_fields(&parse_one("IF PROCESS EXISTS : a : : : 1")),
+        ("a : :".to_string(), true)
+    );
+}
