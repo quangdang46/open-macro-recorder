@@ -6,6 +6,21 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Audit slice merged 2026-12-29 (merged head 435f8f78,
+  targeted green `-j1` flock on merged head: app lib
+  launchd 12/0; slice fail-first): externally added
+  launchd ThrottleInterval above the 10s default,
+  non-Standard ProcessType and soft/hard resource
+  limits read as current and survived heals, delaying,
+  throttling or killing the scheduled macro; proven
+  drift now heals, inert spellings preserved.
+  Companion runtime REPEAT-prompt audit clean: the
+  `-5` clamp residual was already fixed (31993f79),
+  all prompt hosts reject negative/fraction counts.
+  Residuals: launchd Nice/stdio/Umask/user keys
+  unjudged, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
 - Audit slice merged 2026-12-29 (merged head e4e5921c,
   targeted green `-j1` flock on merged head: app lib
   launchd 12/0; slice fail-first): externally added
