@@ -824,16 +824,21 @@ impl LinuxHost {
     }
 
     fn claim_warning(&self, key: &str, msg: &str) -> WarningClaim {
-        // Claim under the bounded form the pending stash
-        // retains: the same overlong key arriving directly
-        // and via a pending drain must be one gate identity,
-        // not two dialogs. The fold is idempotent (a drained
-        // key is already bounded), and short keys — every
-        // current caller — pass through verbatim.
+        // Claim under the bounded forms the pending stash
+        // retains: the same overlong key or message arriving
+        // directly and via a pending drain must be one gate
+        // identity, not two dialogs. The folds are idempotent
+        // (a drained key/message is already bounded), and
+        // short keys/messages pass through verbatim. Only the
+        // claimed identity is bounded; callers still render
+        // the original message.
         self.warning_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .claim(&bounded_pending_warning_key(key), msg)
+            .claim(
+                &bounded_pending_warning_key(key),
+                &bounded_pending_warning_message(msg),
+            )
     }
 
     fn push_backend_warning(&self, msg: String) {
@@ -3553,9 +3558,11 @@ const MAX_PENDING_BACKEND_WARNINGS_PER_KIND: usize = MAX_WARNING_DIALOGS_PER_KIN
 /// Most chars of a pending warning's message retained. The
 /// rendered log/dialog line elides to a few hundred chars, so
 /// keeping a macro-supplied path or OS error string whole
-/// would retain unbounded text per entry; subjects differing
-/// only past the bound coalesce, as their rendered lines are
-/// identical anyway.
+/// would retain unbounded text per entry. An overlong message
+/// folds to a prefix plus the gate's hash pair of the whole
+/// message (see [`bounded_pending_warning_message`]) instead
+/// of truncating: subjects differing only past the bound stay
+/// distinct, as they do on the direct queue path.
 const MAX_PENDING_WARNING_CHARS: usize = 1024;
 /// Most pending re-arms retained (see
 /// [`PENDING_WARNING_FORGETS`]). Every current caller passes a
@@ -3604,6 +3611,64 @@ fn bounded_pending_warning_key(key: &str) -> std::borrow::Cow<'_, str> {
     };
     let (a, b) = warning_identity(key, "");
     std::borrow::Cow::Owned(format!("{kind}:pending-key-hash-{a:016x}{b:016x}"))
+}
+
+/// The retained form of a pending-warning message: verbatim at
+/// or under [`MAX_PENDING_WARNING_CHARS`], otherwise the
+/// message with whitespace runs collapsed and the ends trimmed
+/// — the gate identity's own normalization, so a whitespace-
+/// only rewording folds to the same form the gate would judge
+/// it — cut to a prefix plus `…[warning-hash-<hash pair of
+/// the whole message>]` when even the collapsed form is
+/// overlong. Truncating instead split one warning into two
+/// gate identities (the stash retained the first
+/// [`MAX_PENDING_WARNING_CHARS`] chars, a direct queue claimed
+/// the full message), so the same failure dialoged twice and
+/// an exact re-arm naming the full message never cleared the
+/// drained claim; the fold keeps distinct subjects distinct
+/// up to the same hash collision the gate's own identity
+/// already accepts. Deterministic and idempotent (the result
+/// is at most the bound, so a drained message re-folds to
+/// itself), and only a bounded prefix is ever materialized,
+/// however long the input.
+fn bounded_pending_warning_message(msg: &str) -> std::borrow::Cow<'_, str> {
+    if msg.chars().take(MAX_PENDING_WARNING_CHARS + 1).count() <= MAX_PENDING_WARNING_CHARS {
+        return std::borrow::Cow::Borrowed(msg);
+    }
+    // Collapse whitespace exactly as `warning_identity` does,
+    // retaining only the first bound's worth of chars while
+    // still counting the collapsed length.
+    let mut collapsed = String::new();
+    let mut collapsed_chars = 0_usize;
+    let mut pending_space = false;
+    let mut wrote_any = false;
+    let push = |collapsed: &mut String, collapsed_chars: &mut usize, ch: char| {
+        *collapsed_chars = collapsed_chars.saturating_add(1);
+        if *collapsed_chars <= MAX_PENDING_WARNING_CHARS {
+            collapsed.push(ch);
+        }
+    };
+    for ch in msg.chars() {
+        if ch.is_whitespace() {
+            pending_space = wrote_any;
+            continue;
+        }
+        if pending_space {
+            push(&mut collapsed, &mut collapsed_chars, ' ');
+            pending_space = false;
+        }
+        push(&mut collapsed, &mut collapsed_chars, ch);
+        wrote_any = true;
+    }
+    if collapsed_chars <= MAX_PENDING_WARNING_CHARS {
+        return std::borrow::Cow::Owned(collapsed);
+    }
+    let (a, b) = warning_identity("", msg);
+    let marker = format!("\u{2026}[warning-hash-{a:016x}{b:016x}]");
+    let prefix_chars = MAX_PENDING_WARNING_CHARS - marker.chars().count();
+    let mut folded: String = collapsed.chars().take(prefix_chars).collect();
+    folded.push_str(&marker);
+    std::borrow::Cow::Owned(folded)
 }
 
 /// Pending re-arms for warnings raised where no host is
@@ -3664,11 +3729,11 @@ fn stash_pending_into(slot: &Mutex<Vec<(String, String)>>, key: &str, msg: &str)
     // Queued dialogs carry the bare message; the raise-time
     // stderr line keeps its prefix.
     let msg = msg.strip_prefix("openrecorder: warning: ").unwrap_or(msg);
-    let msg: String = if msg.len() > MAX_PENDING_WARNING_CHARS {
-        msg.chars().take(MAX_PENDING_WARNING_CHARS).collect()
-    } else {
-        msg.to_string()
-    };
+    // Retain only the bounded message form (see
+    // [`MAX_PENDING_WARNING_CHARS`]); dedup judges that form,
+    // so the drain claims the same gate identity a direct
+    // queue of the full message would.
+    let msg: String = bounded_pending_warning_message(msg).into_owned();
     // Retain only the bounded key form (see
     // [`MAX_PENDING_WARNING_KEY_CHARS`]); dedup and the
     // per-kind count judge that form, whose kind the fold
@@ -6584,13 +6649,16 @@ impl PlatformHost for LinuxHost {
         self.warn_backend(key, msg);
     }
     fn forget_backend_warning(&self, key: &str, msg: &str) {
-        // Bounded form, matching `claim_warning`: a re-arm
-        // naming the raw overlong key clears the folded
-        // claim a pending drain made.
+        // Bounded forms, matching `claim_warning`: a re-arm
+        // naming the raw overlong key/message clears the
+        // folded claim a pending drain made.
         self.warning_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .forget(&bounded_pending_warning_key(key), msg);
+            .forget(
+                &bounded_pending_warning_key(key),
+                &bounded_pending_warning_message(msg),
+            );
     }
     fn forget_backend_warning_key(&self, key: &str) {
         self.forget_warning_keys(&[key]);
@@ -8661,8 +8729,10 @@ mod tests {
         // path, an OS error string); the rendered line elides
         // to a few hundred chars, so retaining the raw message
         // whole would keep unbounded text per stashed entry.
-        // Subjects differing only past the stored bound
-        // coalesce — their rendered lines are identical.
+        // Folding must keep subjects differing only past the
+        // stored bound distinct — the direct queue path
+        // judges them distinct — while an exact repeat still
+        // dedups.
         let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
         let long = format!("{}tail-a", "x".repeat(100_000));
         assert!(stash_pending_into(
@@ -8670,18 +8740,26 @@ mod tests {
             "open-file-xdg-open-fallback",
             &long
         ));
-        let other = format!("{}tail-b", "x".repeat(100_000));
         assert!(!stash_pending_into(
+            &slot,
+            "open-file-xdg-open-fallback",
+            &long
+        ));
+        let other = format!("{}tail-b", "x".repeat(100_000));
+        assert!(stash_pending_into(
             &slot,
             "open-file-xdg-open-fallback",
             &other
         ));
         let pending = slot.lock().unwrap();
-        assert_eq!(pending.len(), 1, "pending: {pending:?}");
+        assert_eq!(pending.len(), 2, "pending: {pending:?}");
         assert!(
-            pending[0].1.chars().count() <= 1024,
-            "stored {} chars",
-            pending[0].1.chars().count()
+            pending.iter().all(|(_, m)| m.chars().count() <= 1024),
+            "stored lengths: {:?}",
+            pending
+                .iter()
+                .map(|(_, m)| m.chars().count())
+                .collect::<Vec<_>>()
         );
     }
 
@@ -8835,6 +8913,61 @@ mod tests {
             drain_warnings(&host),
             vec!["boom (occurrence 5 in this session)"]
         );
+    }
+
+    #[test]
+    fn pending_and_direct_warning_messages_match_when_overlong() {
+        // The pending stash bounds a stored message, while a
+        // direct queue claims the full message in the host
+        // gate: the same overlong warning arriving on both
+        // surfaces must be one gate identity, or it dialogs
+        // twice and an exact re-arm naming the full message
+        // never clears the drained claim. Subjects differing
+        // only past the bound stay distinct (the gate keys on
+        // the raw message, not the rendered line), and a
+        // whitespace-only rewording stays the same warning,
+        // as the gate's identity collapses whitespace.
+        let host = LinuxHost::new();
+        let key = "open-file-failed";
+        let long_a = format!("could not open /tmp/{} tail-a", "x".repeat(2000));
+        let long_b = format!("could not open /tmp/{} tail-b", "x".repeat(2000));
+        let slot: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let drain_stash = |host: &LinuxHost| {
+            let pending = std::mem::take(&mut *slot.lock().unwrap());
+            host.queue_pending_backend_warnings(pending);
+        };
+        // Direct first, pending drain second: one dialog.
+        host.warn_backend(key, long_a.clone());
+        assert!(stash_pending_into(&slot, key, &long_a));
+        drain_stash(&host);
+        assert_eq!(drain_warnings(&host).len(), 1);
+        // A whitespace-only rewording is the same warning on
+        // either surface.
+        let long_a_spaced = format!("  could not open /tmp/{}  tail-a  ", "x".repeat(2000));
+        host.warn_backend(key, long_a_spaced.clone());
+        assert!(stash_pending_into(&slot, key, &long_a_spaced));
+        drain_stash(&host);
+        assert!(drain_warnings(&host).is_empty());
+        // An exact re-arm naming the full message clears the
+        // claim, so a recurrence via the pending stash
+        // dialogs again as occurrence 2.
+        host.forget_backend_warning(key, &long_a);
+        assert!(stash_pending_into(&slot, key, &long_a));
+        drain_stash(&host);
+        let warnings = drain_warnings(&host);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].contains("occurrence 2 in this session"),
+            "warnings: {warnings:?}"
+        );
+        // A subject differing only past the bound is a
+        // distinct warning via the stash, and its direct
+        // repeat then dedups against the drained claim.
+        assert!(stash_pending_into(&slot, key, &long_b));
+        drain_stash(&host);
+        assert_eq!(drain_warnings(&host).len(), 1);
+        host.warn_backend(key, long_b);
+        assert!(drain_warnings(&host).is_empty());
     }
 
     #[test]
