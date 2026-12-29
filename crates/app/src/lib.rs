@@ -806,14 +806,19 @@ pub fn parse_commands_tolerant(text: &str) -> TolerantParseOutcome {
 /// application-binary and hard-link guards run regardless.
 ///
 /// [`CompileOutputExpectation::any_for`] is the `--force` form:
-/// the caller pre-authorized replacing whatever file is there,
-/// so no identity check applies (the application-binary /
-/// hard-link guards still do) — but the symlink-resolved target
-/// is still pinned, because the rename lands on the target
-/// resolved when the compile starts: a link retargeted during
-/// the tmp write would otherwise report success for the output
-/// path while the exe landed on the old target and the link
-/// pointed at an untouched different file.
+/// the caller pre-authorized replacing whatever file is there
+/// when the rename lands — appearing or changing after the
+/// force decision is still replaced, by design — so no
+/// identity check applies (the application-binary / hard-link
+/// guards still do). The landing path is still pinned,
+/// though: the rename goes to the path resolved when the
+/// compile starts, final link and parent-directory links
+/// alike, so a link retargeted during the tmp write would
+/// otherwise report success for the output path while the exe
+/// landed on the old target (or, for a parent link, silently
+/// created the exe in the new directory, orphaning the tmp
+/// written through the old spelling) and the link pointed at
+/// an untouched different file.
 ///
 /// Residual race, stated plainly: when the snapshot found no
 /// file, the final rename is a no-replace rename
@@ -837,11 +842,12 @@ pub struct CompileOutputExpectation {
 #[derive(Debug, Clone)]
 enum CompileOutputState {
     /// `--force`: replace whatever file occupies the output.
-    /// `effective` pins the symlink-resolved target the rename
-    /// must land on when it could be resolved at capture time,
-    /// so a retargeted link is refused instead of the exe
-    /// landing on the old target under a success message for
-    /// the link path; `None` (the path-less
+    /// `effective` pins the landing path (final link and
+    /// parent-directory links resolved) the rename must land
+    /// on when it could be resolved at capture time, so a
+    /// retargeted link is refused instead of the exe landing
+    /// on the old target under a success message for the link
+    /// path; `None` (the path-less
     /// [`CompileOutputExpectation::any`]) pins nothing.
     Any {
         effective: Option<std::path::PathBuf>,
@@ -855,7 +861,7 @@ enum CompileOutputState {
     Unknown {
         effective: Option<std::path::PathBuf>,
     },
-    /// No file at the (symlink-resolved) output when captured.
+    /// No file at the landing path when captured.
     Missing { effective: std::path::PathBuf },
     /// A file existed when captured; only that exact file —
     /// same identity, length and modification time — may be
@@ -868,13 +874,45 @@ enum CompileOutputState {
     },
 }
 
+/// The path a compile rename actually lands on: the final
+/// link resolved, then parent-directory links resolved
+/// through the deepest existing ancestor. Resolving only the
+/// final component kept spellings like `linkdir/out.exe`, so
+/// a parent link retargeted after the overwrite decision
+/// compared equal against itself — the compile created the
+/// exe in the new directory unasked, and retargeted
+/// mid-write it orphaned the tmp in the old directory (the
+/// guard's removal path resolved into the new one) while
+/// reporting a generic write error. Pinning and writing
+/// beside the landing path makes every retarget a clean
+/// refusal with the tmp removable where it was created.
+fn resolve_compile_landing(output: &Path) -> std::io::Result<std::path::PathBuf> {
+    let target = eng::resolve_symlink_target(output)?;
+    let landing = normalized_symlink_aware(&target);
+    // Windows `canonicalize` (inside the ancestor resolution)
+    // returns the verbatim `\\?\` form; strip it back to the
+    // ordinary spelling so the tmp/rename paths stay the ones
+    // the rest of the writer already handles.
+    #[cfg(windows)]
+    {
+        let spelled = landing.to_string_lossy();
+        if let Some(rest) = spelled.strip_prefix(r"\\?\UNC\") {
+            return Ok(std::path::PathBuf::from(format!(r"\\{rest}")));
+        }
+        if let Some(rest) = spelled.strip_prefix(r"\\?\") {
+            return Ok(std::path::PathBuf::from(rest));
+        }
+    }
+    Ok(landing)
+}
+
 impl CompileOutputExpectation {
     /// Snapshot `output` as it is right now. Call this when the
     /// overwrite decision is made — before showing the prompt, so
     /// a swap while the user reads it is also caught — and pass
     /// the snapshot to [`compile_commands_with_expectation`].
     pub fn capture(output: &Path) -> Self {
-        let state = match eng::resolve_symlink_target(output) {
+        let state = match resolve_compile_landing(output) {
             Ok(effective) => match std::fs::metadata(&effective) {
                 Ok(md) => CompileOutputState::Existing {
                     identity: file_identity(&effective, &md),
@@ -907,20 +945,21 @@ impl CompileOutputExpectation {
     }
 
     /// The CLI `--force` form for a known `output`: replace
-    /// whatever file occupies it, but pin the symlink-resolved
-    /// target as it is right now — a link retargeted after this
-    /// snapshot fails the compile instead of the rename landing
-    /// on the old target while success is reported for the link.
+    /// whatever file occupies it, but pin the landing path as
+    /// it is right now — a final or parent-directory link
+    /// retargeted after this snapshot fails the compile
+    /// instead of the rename landing on the old target while
+    /// success is reported for the link.
     pub fn any_for(output: &Path) -> Self {
         Self {
             state: CompileOutputState::Any {
-                effective: eng::resolve_symlink_target(output).ok(),
+                effective: resolve_compile_landing(output).ok(),
             },
         }
     }
 
     /// Re-check the snapshot against the output as it is now.
-    /// Returns the symlink-resolved path the rename must land on
+    /// Returns the landing path the rename must land on
     /// and whether that rename must be no-replace (the snapshot
     /// was checked and no file is there now, so a file appearing
     /// before the rename must fail it, not be clobbered).
@@ -932,7 +971,7 @@ impl CompileOutputExpectation {
     /// with a regular file and leave the target stale. Errors
     /// name the user-facing output path.
     fn verify(&self, output: &Path) -> Result<(std::path::PathBuf, bool)> {
-        let effective = eng::resolve_symlink_target(output)
+        let effective = resolve_compile_landing(output)
             .with_context(|| format!("cannot write {}", bounded_path_line(output)))?;
         let (captured_effective, captured) = match &self.state {
             CompileOutputState::Any { effective: pinned }
@@ -1552,20 +1591,6 @@ fn compile_commands_inner(
     // output is compiled again. A hard kill still orphans it —
     // only the sweep can reclaim that, on its stated terms.
     tmp_guard.arm(tmp.clone());
-    // Permissions of a previous output, captured before the rename
-    // replaces it: recompiling must not widen them (see the mode
-    // computation in the write closure below).
-    #[cfg(unix)]
-    let previous_mode = {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(&effective_output)
-            .ok()
-            .map(|md| md.permissions().mode() & 0o777)
-    };
-    // POSIX ACL mask of a previous output, captured with its mode:
-    // the chmod below must not widen it (see `compile_output_mode`).
-    #[cfg(unix)]
-    let previous_acl_mask = eng::posix_acl_access_mask(&effective_output);
     let write_result = (|| -> std::io::Result<()> {
         use std::io::Write;
         tmp_file.write_all(&exe)?;
@@ -1573,6 +1598,26 @@ fn compile_commands_inner(
         // without it a power loss right after a reported-successful
         // compile could leave a zero-length or stale exe.
         tmp_file.sync_all()?;
+        // Permissions of the output being replaced, captured
+        // only now — after the (potentially long) tmp write,
+        // immediately before they are carried over — not at
+        // compile start: a chmod during the write (which the
+        // expectation snapshot cannot see, since it changes
+        // neither identity, length nor mtime), or a private
+        // file appearing under `--force`, must not be widened
+        // by a mode read from the file that was there when
+        // the write began. The POSIX ACL mask is captured
+        // with the mode for the same reason (see
+        // `compile_output_mode`).
+        #[cfg(unix)]
+        let previous_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&effective_output)
+                .ok()
+                .map(|md| md.permissions().mode() & 0o777)
+        };
+        #[cfg(unix)]
+        let previous_acl_mask = eng::posix_acl_access_mask(&effective_output);
         // Carry xattrs/ACL/ownership of a previous output onto the
         // tmp before the rename replaces its inode (best-effort;
         // before the mode setting below so the mode stays final).
@@ -1703,8 +1748,8 @@ fn compile_output_mode(previous: Option<u32>, acl_mask: Option<u32>) -> u32 {
     }
 }
 
-/// The rename must land on the symlink-resolved target resolved
-/// when the compile started (`effective_output`, where the tmp
+/// The rename must land on the landing path resolved when
+/// the compile started (`effective_output`, where the tmp
 /// was written and whose mode/attributes were carried over).
 /// The expectation snapshot pins that target for the captured /
 /// `--force` forms, but the path-less
@@ -6759,6 +6804,207 @@ mod tests {
                 .contains("changed since the overwrite check"),
             "unexpected error: {err:#}"
         );
+    }
+
+    /// Parent-directory link retarget: `-o linkdir/out.exe`
+    /// where `linkdir` pointed at one directory when the
+    /// overwrite decision was made and at another by the time
+    /// the compile ran (or during the tmp write). The final
+    /// component is not a link, so resolving only it kept the
+    /// `linkdir/out.exe` spelling: the snapshot compared equal
+    /// against itself, a missing file in the new directory
+    /// read as "deleted since confirmation", and the compile
+    /// silently created/replaced the output in the NEW
+    /// directory — or, retargeted mid-write, the tmp created
+    /// through the old spelling was orphaned in the old
+    /// directory because the guard's removal path now resolved
+    /// into the new one. The pinned target must be where the
+    /// rename actually lands, parent links included, so every
+    /// expectation form refuses the retarget and the tmp
+    /// beside the landing path is always removable. An
+    /// unchanged parent link still compiles onto its target.
+    #[cfg(unix)]
+    #[test]
+    fn compile_parent_link_retarget_refused_no_orphan() {
+        let tmp =
+            std::env::temp_dir().join(format!("or_compile_parent_link_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let settings = eng::CompiledExeSettings::default();
+        let dir_a = tmp.join("dir-a");
+        let dir_b = tmp.join("dir-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let linkdir = tmp.join("linkdir");
+        std::os::unix::fs::symlink(&dir_a, &linkdir).unwrap();
+        let out = linkdir.join("out.exe");
+        let retarget = |target: &Path| {
+            std::fs::remove_file(&linkdir).unwrap();
+            std::os::unix::fs::symlink(target, &linkdir).unwrap();
+        };
+        let assert_no_litter = |dir: &Path| {
+            let litter: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+                .collect();
+            assert!(litter.is_empty(), "tmp litter in {dir:?}: {litter:?}");
+        };
+        let compile = |expectation: &CompileOutputExpectation| {
+            compile_commands_with_expectation(
+                &commands,
+                &out,
+                &runner,
+                &settings,
+                true,
+                expectation,
+            )
+        };
+
+        // Captured existing file in dir-a; dir-b has no output,
+        // so the retarget must not read as "deleted since
+        // confirmation" and create the exe in dir-b.
+        std::fs::write(dir_a.join("out.exe"), b"CONFIRMED-A").unwrap();
+        let expectation = CompileOutputExpectation::capture(&out);
+        retarget(&dir_b);
+        let err = compile(&expectation).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read(dir_a.join("out.exe")).unwrap(),
+            b"CONFIRMED-A"
+        );
+        assert!(!dir_b.join("out.exe").exists());
+        assert_no_litter(&dir_a);
+        assert_no_litter(&dir_b);
+
+        // Captured missing output: the retarget must not create
+        // the exe in the new directory either.
+        std::fs::remove_file(dir_a.join("out.exe")).unwrap();
+        retarget(&dir_a);
+        let expectation = CompileOutputExpectation::capture(&out);
+        retarget(&dir_b);
+        let err = compile(&expectation).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!dir_a.join("out.exe").exists());
+        assert!(!dir_b.join("out.exe").exists());
+        assert_no_litter(&dir_a);
+        assert_no_litter(&dir_b);
+
+        // `--force` pre-authorizes replacing the file, not
+        // landing in a different directory than the one the
+        // force decision named.
+        std::fs::write(dir_a.join("out.exe"), b"FORCE-A").unwrap();
+        retarget(&dir_a);
+        let expectation = CompileOutputExpectation::any_for(&out);
+        retarget(&dir_b);
+        let err = compile(&expectation).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("changed"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read(dir_a.join("out.exe")).unwrap(), b"FORCE-A");
+        assert!(!dir_b.join("out.exe").exists());
+        assert_no_litter(&dir_a);
+        assert_no_litter(&dir_b);
+
+        // Unchanged parent link: compiles onto dir-a's file,
+        // the link itself stays a link.
+        retarget(&dir_a);
+        compile_commands(&commands, &out, &runner, &settings, true).unwrap();
+        assert_ne!(std::fs::read(dir_a.join("out.exe")).unwrap(), b"FORCE-A");
+        assert!(std::fs::symlink_metadata(&linkdir)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_no_litter(&dir_a);
+
+        // The verified landing path names the real directory,
+        // so a tmp created beside it stays removable after a
+        // retarget instead of orphaning in the old directory.
+        let expectation = CompileOutputExpectation::capture(&out);
+        let (effective, _) = expectation.verify(&out).unwrap();
+        assert_eq!(
+            effective,
+            std::fs::canonicalize(&dir_a).unwrap().join("out.exe")
+        );
+        let (tmp_path, tmp_file) = create_compile_tmp(&effective).unwrap();
+        drop(tmp_file);
+        retarget(&dir_b);
+        drop(CompileTmpGuard::new(tmp_path));
+        assert_no_litter(&dir_a);
+        assert_no_litter(&dir_b);
+
+        // Path-less `any()` pins nothing itself, but the
+        // compile-start landing path it verifies to must
+        // differ after a retarget so the pre-rename comparison
+        // refuses instead of renaming onto the old directory
+        // under a success message for the new one.
+        retarget(&dir_a);
+        let any = CompileOutputExpectation::any();
+        let (start, _) = any.verify(&out).unwrap();
+        retarget(&dir_b);
+        let (later, _) = any.verify(&out).unwrap();
+        assert!(ensure_compile_effective_unchanged(&out, &start, &later).is_err());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// `--force` semantics pin: the force snapshot is taken
+    /// when the compile is decided, and it pre-authorizes
+    /// replacing whatever file occupies the output by rename
+    /// time — a file that appeared after the decision, one
+    /// changed/swapped in place, and a since-deleted output
+    /// all compile without a fresh prompt. Only landing
+    /// somewhere else (a retargeted final or parent link) is
+    /// refused, as pinned above; the identity guards
+    /// (application binary, hard link, non-regular) still
+    /// apply under force.
+    #[test]
+    fn compile_force_replaces_appeared_or_changed_output() {
+        let tmp =
+            std::env::temp_dir().join(format!("or_compile_force_replace_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let runner = fake_runner_template(&tmp);
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+        let settings = eng::CompiledExeSettings::default();
+        let out = tmp.join("out.exe");
+        let compile = |expectation: &CompileOutputExpectation| {
+            compile_commands_with_expectation(
+                &commands,
+                &out,
+                &runner,
+                &settings,
+                true,
+                expectation,
+            )
+        };
+
+        // Absent at the force decision, appeared since: replaced.
+        let expectation = CompileOutputExpectation::any_for(&out);
+        std::fs::write(&out, b"APPEARED-UNDER-FORCE").unwrap();
+        compile(&expectation).unwrap();
+        assert_ne!(std::fs::read(&out).unwrap(), b"APPEARED-UNDER-FORCE");
+
+        // Present at the force decision, changed since: replaced.
+        let expectation = CompileOutputExpectation::any_for(&out);
+        std::fs::write(&out, b"CHANGED-UNDER-FORCE").unwrap();
+        compile(&expectation).unwrap();
+        assert_ne!(std::fs::read(&out).unwrap(), b"CHANGED-UNDER-FORCE");
+
+        // Deleted since the force decision: recreated.
+        let expectation = CompileOutputExpectation::any_for(&out);
+        std::fs::remove_file(&out).unwrap();
+        compile(&expectation).unwrap();
+        assert!(out.exists());
+        std::fs::remove_dir_all(&tmp).ok();
     }
 
     /// Symlinked `-o` semantics at the writer level, beyond the

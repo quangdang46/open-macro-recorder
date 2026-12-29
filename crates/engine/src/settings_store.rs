@@ -560,19 +560,6 @@ fn bak_slot_aliases_store(path: &Path, bak: &Path) -> bool {
     }
 }
 
-/// Whether backup slot `bak` is the path the store's own symlink
-/// chain lands on — the store symlinked onto its own `.bak`
-/// slot. That slot cannot hold the preserved copy at all: it is
-/// where the save itself lands, so a copy written there is
-/// overwritten by the save, and renaming the store link onto it
-/// would replace the target with the link and unlink the
-/// original. The preserve must use a later slot. Compared by
-/// [`snapshot_key`] so `./` and symlinked-parent spellings of
-/// the same landing path still match.
-fn bak_slot_is_store_target(path: &Path, bak: &Path) -> bool {
-    resolve_symlink_target(path).is_ok_and(|target| snapshot_key(&target) == snapshot_key(bak))
-}
-
 /// Whether `bak` is another name for the store's own directory
 /// ENTRY (a hard link to the store file, or to the store link
 /// itself): `rename(path, bak)` is then a no-op success that
@@ -595,6 +582,81 @@ fn bak_entry_is_store_entry(path: &Path, bak: &Path) -> bool {
     {
         let _ = (path, bak);
         false
+    }
+}
+
+/// Landing-path keys of every live store that shares `path`'s
+/// directory: `path` itself plus the known sibling stores
+/// (settings/recent/license/launcher/scheduler) beside it. A
+/// backup or lock slot that IS one of those landing paths does
+/// not hold a backup or a lock at all — it holds that store
+/// (a sibling symlinked onto this store's `.bak` slot, this
+/// store symlinked onto its own `.lock` slot) — so replacing,
+/// renaming over or stale-removing the slot would destroy the
+/// store that lands there. Compared by [`snapshot_key`] so
+/// `./` and symlinked-parent spellings still match. A sibling
+/// that is a plain regular file contributes only its own name,
+/// which no `.bak`/`.lock` slot of another store can equal.
+fn live_store_landing_keys(path: &Path) -> Vec<PathBuf> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let mut keys = Vec::new();
+    if let Ok(target) = resolve_symlink_target(path) {
+        keys.push(snapshot_key(&target));
+    }
+    for name in [
+        SETTINGS_FILE,
+        RECENT_FILE,
+        LICENSE_FILE,
+        LAUNCHER_SETTINGS_FILE,
+        LAUNCHER_FILE,
+        SCHEDULED_FILE,
+    ] {
+        let sibling = dir.join(name);
+        if snapshot_key(&sibling) == snapshot_key(path) {
+            continue;
+        }
+        if let Ok(target) = resolve_symlink_target(&sibling) {
+            keys.push(snapshot_key(&target));
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Whether backup slot `bak` is a copy this slot owns outright:
+/// a regular-file ENTRY (not a symlink to somewhere else) with,
+/// on unix, a single link. Only such a slot can count as
+/// already preserved when its bytes happen to match: a symlink
+/// or hard link to another live file — the store itself, its
+/// `.lock` slot (stale-removed by the very save being
+/// preserved for), a sibling store or its backup — matches
+/// only until that file is rewritten or removed, taking the
+/// "preserved" copy with it. An alias slot instead falls
+/// through to the copy below, whose rename replaces the alias
+/// entry with a real copy while the aliased file stays put.
+/// Off unix the link count is not available here, so a
+/// hard-linked alias to a file other than the store can still
+/// count as preserved there; the store-alias check in the
+/// caller still covers the store itself.
+fn bak_slot_is_own_copy(bak: &Path) -> bool {
+    let Ok(md) = fs::symlink_metadata(bak) else {
+        return false;
+    };
+    if !md.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        md.nlink() == 1
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 
@@ -838,18 +900,21 @@ fn preserve_store_aside(path: &Path, reason: &'static str, log: bool) -> bool {
         }
         AsideDecision::RenameAside => {}
     }
+    let live_targets = live_store_landing_keys(path);
     let mut last_err: Option<io::Error> = None;
     for slot in 0..MAX_BAK_SLOTS {
         let bak = bak_candidate(path, slot);
         if !bak_slot_is_usable(&bak)
-            || bak_slot_is_store_target(path, &bak)
+            || live_targets.contains(&snapshot_key(&bak))
             || bak_entry_is_store_entry(path, &bak)
         {
-            // A slot that is the store's own landing path, or
-            // another name for its entry, cannot receive the
-            // rename-aside (see the helpers): the first would
-            // unlink the original, the second is a no-op rename
-            // that preserves nothing. A later slot still can.
+            // A slot that is a live store's landing path (this
+            // store's own, or a sibling store symlinked onto
+            // the slot), or another name for this store's
+            // entry, cannot receive the rename-aside (see the
+            // helpers): the first would unlink/replace that
+            // store, the second is a no-op rename that
+            // preserves nothing. A later slot still can.
             continue;
         }
         match fs::rename(path, &bak) {
@@ -874,7 +939,7 @@ fn preserve_store_aside(path: &Path, reason: &'static str, log: bool) -> bool {
     }
     let detail = match &last_err {
         Some(e) => e.to_string(),
-        None => "every backup slot is owned by another user, not a regular file, or aliases the store itself".to_string(),
+        None => "every backup slot is owned by another user, not a regular file, or aliases a live store".to_string(),
     };
     if log {
         crate::err_line!(
@@ -913,13 +978,15 @@ fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &'static str, 
     // their backup and land credential bytes under whatever
     // sharing its mode grants); the copy goes to the first
     // usable slot of our own instead (see [`bak_slot_usable`]).
+    let live_targets = live_store_landing_keys(path);
     let mut last_err: Option<io::Error> = None;
     for slot in 0..MAX_BAK_SLOTS {
         let bak = bak_candidate(path, slot);
-        if !bak_slot_is_usable(&bak) || bak_slot_is_store_target(path, &bak) {
-            // The store's own landing path cannot hold the copy:
-            // the save lands there and would overwrite it (see
-            // `bak_slot_is_store_target`). A later slot still can.
+        if !bak_slot_is_usable(&bak) || live_targets.contains(&snapshot_key(&bak)) {
+            // A live store's landing path cannot hold the copy:
+            // that store's save lands there and would overwrite
+            // it (see `live_store_landing_keys`). A later slot
+            // still can.
             continue;
         }
         // Identical backup left alone — but only compare through
@@ -928,13 +995,16 @@ fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &'static str, 
         // different-length backup cannot be identical anyway.
         // Only a usable (our own) slot is compared: an identical
         // other-owned `.bak` is still bypassed, so the preserved
-        // bytes also exist in a copy we own. A slot aliasing the
-        // store itself is not identical-by-preservation either —
-        // it is the original, and the save is about to replace
-        // or rewrite it — so it falls through to the copy below,
-        // whose rename replaces the alias entry with a real copy
-        // while the store stays put.
+        // bytes also exist in a copy we own. A slot aliasing
+        // another live file is not identical-by-preservation
+        // either — the store itself, its `.lock` slot, a
+        // sibling store — because that file's next rewrite or
+        // removal takes the match with it (see
+        // `bak_slot_is_own_copy`); it falls through to the copy
+        // below, whose rename replaces the alias entry with a
+        // real copy while the aliased file stays put.
         if fs::metadata(&bak).is_ok_and(|md| md.is_file() && md.len() == bytes.len() as u64)
+            && bak_slot_is_own_copy(&bak)
             && !bak_slot_aliases_store(path, &bak)
             && read_store_bytes(&bak).is_ok_and(|existing| existing == bytes)
         {
@@ -965,7 +1035,7 @@ fn preserve_store_backup_bytes(path: &Path, bytes: &[u8], reason: &'static str, 
         Some(e) => (e.kind(), e.to_string()),
         None => (
             io::ErrorKind::PermissionDenied,
-            "every backup slot is owned by another user, not a regular file, or aliases the store itself".to_string(),
+            "every backup slot is owned by another user, not a regular file, or aliases a live store".to_string(),
         ),
     };
     if log {
@@ -3445,6 +3515,18 @@ fn sweep_orphan_tmp_files_filtered(
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
+    let entries: Vec<_> = entries.flatten().collect();
+    // A tmp-shaped file a symlink in this directory names as
+    // its target is live content under that link (a store
+    // symlinked onto a tmp-shaped name), not a crash orphan:
+    // deleting it would destroy the only copy out from under
+    // the link. Keeping it costs only litter.
+    let symlink_targets: Vec<PathBuf> = entries
+        .iter()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_symlink()))
+        .filter_map(|entry| resolve_symlink_target(&entry.path()).ok())
+        .map(|target| snapshot_key(&target))
+        .collect();
     let own_pid = std::process::id();
     // The short staging base this destination's orphans carry
     // when its name left no room for the long sibling shape,
@@ -3461,7 +3543,7 @@ fn sweep_orphan_tmp_files_filtered(
     let only_short_units = only_short.as_deref().map(ascii_units);
     let dot = u32::from(b'.');
     let mut removed = 0;
-    for entry in entries.flatten() {
+    for entry in &entries {
         let name = entry.file_name();
         let Some(name) = name_units(&name) else {
             continue;
@@ -3542,6 +3624,9 @@ fn sweep_orphan_tmp_files_filtered(
         if !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
+        if symlink_targets.contains(&snapshot_key(&entry.path())) {
+            continue;
+        }
         // A writer still streaming into its tmp keeps the mtime
         // fresh however old the name stamp is; an unreadable or
         // future mtime is not proof of orphanhood either.
@@ -3603,7 +3688,10 @@ fn sweep_config_dir_orphans_once() {
 
 /// Whether a rename-denied [`atomic_replace`] may rewrite `path`
 /// in place: it must be an existing regular file (never a symlink,
-/// whose target an in-place write would clobber) and writable.
+/// whose target an in-place write would clobber, and on unix
+/// never a hard link, whose other names an in-place write would
+/// rewrite where the rename would have swapped only this name)
+/// and writable.
 /// The caller tightens its mode to the replacement's before writing
 /// (unix), so credential bytes never land in a group/world-readable
 /// store the rename would have replaced owner-only.
@@ -3611,7 +3699,18 @@ fn rename_denied_in_place_ok(path: &Path) -> bool {
     let Ok(md) = fs::symlink_metadata(path) else {
         return false;
     };
-    md.file_type().is_file() && !md.permissions().readonly()
+    if !md.file_type().is_file() || md.permissions().readonly() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        md.nlink() == 1
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Free bytes available to this process on the filesystem holding
@@ -6410,6 +6509,20 @@ fn acquire_settings_save_lock(path: &Path) -> SettingsSaveLock {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     );
+    // A lock path that is a live store's landing path — this
+    // store symlinked onto its own `.lock` slot, or a sibling
+    // store landing there — holds that store, not a lock:
+    // creating the lock would mint the store's file with a
+    // token in it, and stale-removing it would delete the
+    // store's only copy before the merge ever reads it.
+    // Proceed unlocked, like every other lock failure.
+    if live_store_landing_keys(path).contains(&snapshot_key(&lock_path)) {
+        return SettingsSaveLock {
+            path: lock_path,
+            token,
+            held: false,
+        };
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match fs::OpenOptions::new()
@@ -13502,6 +13615,206 @@ mod tests {
         save_license_to(&store, &LicenseRecord::default()).unwrap();
         assert_eq!(fs::metadata(&bak).unwrap().len(), MAX_STORE_BYTES + 1);
         assert_eq!(load_license_from(&store), LicenseRecord::default());
+    }
+
+    /// Alias slots beyond the store itself must not destroy live
+    /// content: an identical `.bak` that is only a symlink/hard
+    /// link to another live file (here the save-lock slot, which
+    /// the save itself stale-removes, and a plain other file) is
+    /// not a preserved copy we own; a `.bak` slot that is a
+    /// sibling store's landing path holds that store, not a
+    /// backup; and a store symlinked onto its own `.lock` slot
+    /// must not have its only file stale-removed as a crashed
+    /// lock. Each case must land/keep a real copy instead.
+    #[cfg(unix)]
+    #[test]
+    fn alias_slots_do_not_destroy_live_content() {
+        let original = b"{\"Email\": \"a@b.c\", \"Code\": \"XYZ\"";
+        let age = |path: &Path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+                .unwrap();
+        };
+
+        // `.bak` symlink -> the store's own `.lock` slot, holding
+        // identical bytes: counting it as preserved lets the
+        // lock acquisition stale-remove the only copy.
+        let dir = temp_file("bak-alias-lock")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let store = dir.join("license.json");
+        fs::write(&store, original).unwrap();
+        let lock = dir.join("license.json.lock");
+        fs::write(&lock, original).unwrap();
+        age(&lock);
+        let bak = dir.join("license.json.bak");
+        std::os::unix::fs::symlink(&lock, &bak).unwrap();
+        save_license_to(&store, &LicenseRecord::default()).unwrap();
+        assert_eq!(fs::read(&bak).unwrap(), original);
+        assert!(!fs::symlink_metadata(&bak).unwrap().file_type().is_symlink());
+
+        // `.bak` hard link -> another live file with identical
+        // bytes: an in-place rewrite of that file must not
+        // rewrite the preserved copy with it.
+        let dir = temp_file("bak-alias-hardlink-other")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let store = dir.join("license.json");
+        fs::write(&store, original).unwrap();
+        let other = dir.join("other.json");
+        fs::write(&other, original).unwrap();
+        let bak = dir.join("license.json.bak");
+        fs::hard_link(&other, &bak).unwrap();
+        save_license_to(&store, &LicenseRecord::default()).unwrap();
+        fs::write(&other, "changed").unwrap();
+        assert_eq!(fs::read(&bak).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bak_slot_that_is_sibling_store_target_is_skipped() {
+        // A sibling store landing on this store's `.bak` slot:
+        // the slot holds the sibling, so both the copy preserve
+        // (corrupt store) and the rename-aside preserve
+        // (over-cap store) must use the next slot.
+        for over_cap in [false, true] {
+            let dir = temp_file(if over_cap {
+                "bak-is-sibling-store-overcap"
+            } else {
+                "bak-is-sibling-store"
+            })
+            .parent()
+            .unwrap()
+            .to_path_buf();
+            let store = dir.join("settings.json");
+            if over_cap {
+                fs::File::create(&store)
+                    .unwrap()
+                    .set_len(MAX_STORE_BYTES + 1)
+                    .unwrap();
+            } else {
+                fs::write(&store, b"{\"PlaybackSpeed\": 9").unwrap();
+            }
+            let bak = dir.join("settings.json.bak");
+            let license_doc = b"{\"Email\":\"a@b.c\",\"Code\":\"XYZ\"}";
+            fs::write(&bak, license_doc).unwrap();
+            std::os::unix::fs::symlink(&bak, dir.join("license.json")).unwrap();
+            save_settings_to(&store, &Settings::default()).unwrap();
+            assert_eq!(
+                fs::read(&bak).unwrap(),
+                license_doc,
+                "sibling store destroyed (over_cap={over_cap})"
+            );
+            let preserved = dir.join("settings.json.bak.1");
+            if over_cap {
+                assert_eq!(
+                    fs::metadata(&preserved).unwrap().len(),
+                    MAX_STORE_BYTES + 1
+                );
+            } else {
+                assert_eq!(fs::read(&preserved).unwrap(), b"{\"PlaybackSpeed\": 9");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_symlinked_onto_own_lock_slot_is_not_stale_removed() {
+        let age = |path: &Path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+                .unwrap();
+        };
+        // Store symlinked onto its own `.lock` slot: the slot
+        // file is the store, not a crashed holder's lock, so it
+        // must not be stale-removed before the merge reads it
+        // (the foreign key proves the original was read).
+        let dir = temp_file("store-links-to-lock")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let store = dir.join("license.json");
+        let lock = dir.join("license.json.lock");
+        fs::write(&lock, b"{\"Email\":\"a@b.c\",\"Code\":\"XYZ\",\"Foreign\":1}").unwrap();
+        age(&lock);
+        std::os::unix::fs::symlink(&lock, &store).unwrap();
+        save_license_to(&store, &LicenseRecord::default()).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
+        assert_eq!(doc["Foreign"], serde_json::json!(1), "{doc}");
+    }
+
+    /// A tmp-shaped file that a symlink in the same directory
+    /// names as its target is live content (a store symlinked
+    /// onto a tmp-shaped name), not a crash orphan: the sweep
+    /// must not delete the only copy out from under the link.
+    #[cfg(unix)]
+    #[test]
+    fn sweep_keeps_tmp_shaped_symlink_target() {
+        let dir = temp_file("orphan-sweep-symlink-target")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let now_nanos: u128 = 1_800_000_000_000_000_000;
+        let hour: u128 = 3_600_000_000_000;
+        let target = dir.join(format!(
+            "settings.json.tmp.4242.1a.{}",
+            now_nanos - 2 * hour
+        ));
+        fs::write(&target, "{\"PlaybackSpeed\":9}").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH
+                    + std::time::Duration::from_nanos((now_nanos - 2 * hour) as u64),
+            )
+            .unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("settings.json")).unwrap();
+        let removed = sweep_orphan_tmp_files_filtered(&dir, None, now_nanos, &|_| false);
+        assert_eq!(removed, 0);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "{\"PlaybackSpeed\":9}"
+        );
+    }
+
+    /// The rename-denied in-place fallback of `atomic_replace`
+    /// must not rewrite a hard-linked destination: that rewrites
+    /// every other link too (a `.bak` hard-linked to a live file
+    /// or to the store itself), where the rename it replaces
+    /// would have swapped only this name. Refusing lets the
+    /// preserve try the next slot instead.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_replace_rename_denied_refuses_hard_link() {
+        let dir = temp_file("atomic-rename-denied-hardlink")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep me").unwrap();
+        let bak = dir.join("license.json.bak");
+        fs::hard_link(&victim, &bak).unwrap();
+        let denied = &mut |_: &Path, _: &Path| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "rename denied",
+            ))
+        };
+        let err = atomic_replace_with_rename(&bak, b"clobber", 0o600, false, denied).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "keep me");
     }
 
     #[test]
