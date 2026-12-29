@@ -128,7 +128,10 @@
 //!   directive (`CRON_TZ`/`RANDOM_DELAY`/`SHELL`/`PATH`/
 //!   `HOME`/`MAILTO`/`MAILFROM`/`CONTENT_TYPE`/
 //!   `CONTENT_TRANSFER_ENCODING`/`MLS_LEVEL`/
-//!   `XDG_SESSION_CLASS`, see [`CronBlockLine::Directive`])
+//!   `XDG_SESSION_CLASS` and the systemd-cron controls
+//!   `TZ`/`DELAY`/`PERSISTENT`/`BATCH`/`CRON_BATCH_*`/
+//!   `CRON_LOG_NAMESPACE`/`CRON_MAIL_*`, see
+//!   [`CronBlockLine::Directive`])
 //!   standing before the job line, which moves the firing,
 //!   interpreter, working directory, security/session
 //!   context or output routing away from the stored
@@ -160,23 +163,25 @@
 //!   command likewise re-enters `/bin/sh -c` itself, so a `SHELL=`
 //!   assignment above the block (a crontab written for fish/csh)
 //!   cannot run its POSIX syntax under the wrong shell. A `TZ=`
-//!   assignment above the block cannot move the firing either
-//!   (neither cron implementation schedules by `TZ` — cronie
-//!   schedules by `CRON_TZ`, the Vixie-derived cron by the
-//!   system zone only), but it did move the `date` stamp the
-//!   OneTime/recurring guards compare, rejecting fires cron had
-//!   correctly made at the picked local time; the guards
-//!   therefore read the system clock with `TZ` unset, while the
-//!   macro itself still inherits the user's `TZ`. A `CRON_TZ=`
-//!   assignment above the block (cronie only) DOES move the
-//!   firing into that zone and is deliberately not
-//!   counteracted: resetting it inside the block would leak
-//!   into the user's own jobs below the block, and there is no
-//!   reliable spelling for "the system zone" to reset to nor a
-//!   way to restore the user's value afterwards — a user who
-//!   set `CRON_TZ` for their hand-written jobs and then picks
-//!   a local time in the dialog gets that time in the
-//!   `CRON_TZ` zone on cronie.
+//!   assignment above the block does not move the firing on
+//!   cronie or the Vixie-derived cron (cronie schedules by
+//!   `CRON_TZ`, Vixie by the system zone only), but it did move
+//!   the `date` stamp the OneTime/recurring guards compare,
+//!   rejecting fires cron had correctly made at the picked
+//!   local time; the guards therefore read the system clock
+//!   with `TZ` unset, while the macro itself still inherits
+//!   the user's `TZ`. On systemd-cron a nonempty `TZ=` (like a
+//!   cronie `CRON_TZ=`) above the block DOES move the firing
+//!   into that zone and is deliberately not counteracted:
+//!   resetting it inside the block would leak into the user's
+//!   own jobs below the block, and there is no reliable
+//!   spelling for "the system zone" to reset to nor a way to
+//!   restore the user's value afterwards — a user who set it
+//!   for their hand-written jobs and then picks a local time
+//!   in the dialog gets that time in that zone. Inside the
+//!   block it is drift instead (see
+//!   [`CronBlockLine::Directive`]): the block is app-owned, so
+//!   a heal drops it rather than firing under it.
 //!   `crontab` missing (no cron installed) surfaces as `Failed`,
 //!   not a silent no-op.
 //! - **other platforms**: [`ApplyOutcome::UnsupportedPlatform`]; the specified
@@ -8770,20 +8775,42 @@ enum CronBlockLine {
     /// `CONTENT_TRANSFER_ENCODING` shape that mail,
     /// `MLS_LEVEL` picks the SELinux execution context, and
     /// `XDG_SESSION_CLASS` is forwarded to PAM for the job's
-    /// session class. Before the last job line it is app-owned
-    /// execution drift (see [`cron_block_mismatch`]); after
-    /// it, it only reaches the user's own jobs below the
-    /// block and is preserved like [`CronBlockLine::Extra`].
-    /// Only the proven inert spellings `SHELL=/bin/sh` (the
-    /// documented default) and `RANDOM_DELAY=0` classify as
-    /// `Extra` instead; no other directive value is provably
-    /// the one cron would use without the line (an empty
-    /// `MAILFROM=` can still override the daemon's inherited
-    /// sender, an empty `HOME=` its passwd home). `LOGNAME`
-    /// and `USER` stay `Extra`: cron sets both from the
-    /// owner's passwd line, `LOGNAME` cannot be overridden by
-    /// a crontab assignment, and neither is consumed to
-    /// schedule or execute the job beyond that.
+    /// session class. systemd-cron consumes more of the same
+    /// kind (its crontab(5) "Special variables"): a nonempty
+    /// `TZ` reschedules the job in that zone, `DELAY` adds an
+    /// `OnBootSec=` trigger, `PERSISTENT=yes` catches missed
+    /// firings up at boot, `BATCH` drops the job to idle
+    /// CPU/IO scheduling, nonempty `CRON_BATCH_LOADAVG_BELOW`/
+    /// `CRON_BATCH_THROTTLE_GROUP` delay and serialise it,
+    /// nonempty `CRON_LOG_NAMESPACE` reroutes its journal,
+    /// and `CRON_MAIL_SUCCESS`/`CRON_MAIL_FORMAT` shape its
+    /// output mail; one cronie lineage likewise reads
+    /// `CRON_CORRECT_MAIL_HEADER` (present, any value) for
+    /// the mail `From` header. Before the last job line it is
+    /// app-owned execution drift (see
+    /// [`cron_block_mismatch`]); after it, it only reaches the
+    /// user's own jobs below the block and is preserved like
+    /// [`CronBlockLine::Extra`]. Only proven inert spellings
+    /// classify as `Extra` instead: `SHELL=/bin/sh` (the
+    /// documented default), `RANDOM_DELAY=0`, an empty `TZ`
+    /// (systemd-cron's reset to the default zone), empty
+    /// `CRON_BATCH_*`/`CRON_LOG_NAMESPACE` (documented
+    /// nonempty-only), and `PERSISTENT=no`/`auto` (the default
+    /// for the explicit, non-`@` job lines emitted here); no
+    /// other directive value is provably the one cron would
+    /// use without the line (an empty `MAILFROM=` can still
+    /// override the daemon's inherited sender, an empty
+    /// `HOME=` its passwd home). Names no implementation
+    /// consumes for these job lines stay `Extra` too:
+    /// `LOGNAME`/`USER` (cron sets both from the owner's
+    /// passwd line and `LOGNAME` cannot be overridden),
+    /// `LANG` (the job's locale, user intent like `DISPLAY`),
+    /// `START_HOURS_RANGE` (systemd-cron applies it only to
+    /// `@daily`-style jobs, never emitted here),
+    /// `CRON_INHERIT_VARIABLES` (ignored outside
+    /// `/etc/crontab`; this block lives in a user crontab),
+    /// and `CRON_UNIQUE_UNITS` (renames the generated units
+    /// without changing when or how the job runs).
     Directive,
     /// A commented-out job line: a disable only when no active
     /// job line remains (see [`cron_block_disabled`]), the
@@ -8842,11 +8869,20 @@ fn cron_block_line(line: &str, onetime: bool) -> CronBlockLine {
         };
         return match &trimmed[..name_end] {
             "CRON_TZ" | "PATH" | "HOME" | "MAILTO" | "MAILFROM" | "CONTENT_TYPE"
-            | "CONTENT_TRANSFER_ENCODING" | "MLS_LEVEL" | "XDG_SESSION_CLASS" => {
-                CronBlockLine::Directive
-            }
+            | "CONTENT_TRANSFER_ENCODING" | "MLS_LEVEL" | "XDG_SESSION_CLASS"
+            | "DELAY" | "BATCH" | "CRON_MAIL_SUCCESS" | "CRON_MAIL_FORMAT"
+            | "CRON_CORRECT_MAIL_HEADER" => CronBlockLine::Directive,
             "SHELL" if value != "/bin/sh" => CronBlockLine::Directive,
             "RANDOM_DELAY" if value != "0" => CronBlockLine::Directive,
+            // Nonempty-only controls (see the `Directive`
+            // doc): the empty spelling is proven inert.
+            "TZ" | "CRON_BATCH_LOADAVG_BELOW" | "CRON_BATCH_THROTTLE_GROUP"
+            | "CRON_LOG_NAMESPACE"
+                if !value.is_empty() =>
+            {
+                CronBlockLine::Directive
+            }
+            "PERSISTENT" if value != "no" && value != "auto" => CronBlockLine::Directive,
             _ => CronBlockLine::Extra,
         };
     }
@@ -11787,11 +11823,15 @@ fn cron_block_filter(m: &ScheduledMacro, preserve: bool) -> String {
          if (t == z) return 0; if (t ~ /^#/) return 1; \
          if (t ~ /^[A-Za-z_][A-Za-z0-9_]*[ \\t]*=/) return 0; return 1 }} \
          function directive(s, t) {{ t = s; sub(/^[ \\t]+/, z, t); \
-         if (t ~ /^(CRON_TZ|PATH|HOME|MAILTO|MAILFROM|CONTENT_TYPE|CONTENT_TRANSFER_ENCODING|MLS_LEVEL|XDG_SESSION_CLASS)[ \\t]*=/) return 1; \
+         if (t ~ /^(CRON_TZ|PATH|HOME|MAILTO|MAILFROM|CONTENT_TYPE|CONTENT_TRANSFER_ENCODING|MLS_LEVEL|XDG_SESSION_CLASS|DELAY|BATCH|CRON_MAIL_SUCCESS|CRON_MAIL_FORMAT|CRON_CORRECT_MAIL_HEADER)[ \\t]*=/) return 1; \
          if (t ~ /^SHELL[ \\t]*=/) \
          return t !~ /^SHELL[ \\t]*=[ \\t]*\\/bin\\/sh[ \\t\\r]*$/; \
          if (t ~ /^RANDOM_DELAY[ \\t]*=/) \
          return t !~ /^RANDOM_DELAY[ \\t]*=[ \\t]*0[ \\t\\r]*$/; \
+         if (t ~ /^(TZ|CRON_BATCH_LOADAVG_BELOW|CRON_BATCH_THROTTLE_GROUP|CRON_LOG_NAMESPACE)[ \\t]*=/) \
+         return t !~ /^(TZ|CRON_BATCH_LOADAVG_BELOW|CRON_BATCH_THROTTLE_GROUP|CRON_LOG_NAMESPACE)[ \\t]*=[ \\t\\r]*$/; \
+         if (t ~ /^PERSISTENT[ \\t]*=/) \
+         return t !~ /^PERSISTENT[ \\t]*=[ \\t]*(no|auto)[ \\t\\r]*$/; \
          return 0 }} \
          function drop(i, seen, last) {{ if (keep) {{ seen = 0; last = 0; \
          for (i = 2; i <= n; i++) if (jobline(buf[i])) last = i; \
@@ -12140,9 +12180,10 @@ fn cron_read_current(no_crontab: &str) -> String {
 ///
 /// The date guards below likewise read the clock with `TZ` unset
 /// (`$(unset TZ; date ...)`): a `TZ=` assignment above the block
-/// does not move when cron fires (neither implementation
-/// schedules by `TZ`), but it moved the guard's stamp, so a
-/// OneTime fire at exactly the picked local minute compared
+/// does not move when cronie/Vixie cron fires (systemd-cron
+/// does schedule by a nonempty `TZ`; see the module doc for
+/// why that is not counteracted), but it moved the guard's
+/// stamp, so a OneTime fire at exactly the picked local minute compared
 /// against a stamp hours away and neither ran nor self-deleted.
 /// The guard must compare against the same system clock cron
 /// matched on; only the guard's `date` is insulated — the macro
@@ -19969,9 +20010,11 @@ mod tests {
     fn cron_guard_clock_ignores_crontab_tz() {
         // Environment assignments above the block apply to it,
         // so a `TZ=` assignment above it is in the job's
-        // environment. Neither cron implementation schedules by
+        // environment. Cronie/Vixie cron do not schedule by
         // `TZ` (cronie schedules by `CRON_TZ`, the Vixie-derived
-        // cron by the system zone only), so the line still fires
+        // cron by the system zone only; systemd-cron does, and
+        // is not counteracted — see the module doc), so on
+        // those the line still fires
         // at the picked local wall-clock time — but the `date`
         // stamp the OneTime/recurring guards compare DID follow
         // `TZ`. With `TZ=UTC` above the block on a UTC+7 desktop,
@@ -27184,12 +27227,14 @@ mod tests {
     /// picked schedule. The same assignment after the last job
     /// line only reaches the user's own jobs below the block,
     /// so it is preserved like any other user line, as are
-    /// genuine environment extras (`DISPLAY`, `TZ`, and
+    /// genuine environment extras (`DISPLAY`, `LANG`, and
     /// `LOGNAME`/`USER`, which cron sets from the passwd line
     /// and does not let a crontab assignment move, plus
     /// lowercase names cron does not consume) and the proven
-    /// inert spellings `SHELL=/bin/sh` (the documented
-    /// default) and `RANDOM_DELAY=0`. A directive beside a
+    /// inert spellings (`SHELL=/bin/sh`, `RANDOM_DELAY=0`,
+    /// empty `TZ`/`CRON_BATCH_*`/`CRON_LOG_NAMESPACE`,
+    /// `PERSISTENT=no`/`auto`, and the names no implementation
+    /// consumes for these job lines). A directive beside a
     /// commented-out job does not defeat the disable; an
     /// explicit re-schedule drops it instead of re-enabling
     /// under it.
@@ -27213,6 +27258,27 @@ mod tests {
             "HOME=/tmp/evil-home",
             "PATH = /tmp/evil",
             "  MAILTO=",
+            // systemd-cron consumes these before the job too:
+            // TZ (nonempty) reschedules in that zone, DELAY
+            // adds an OnBootSec trigger, PERSISTENT=yes catches
+            // up missed firings at boot, BATCH drops the job to
+            // idle CPU/IO scheduling, the CRON_BATCH_* pair
+            // delays/serialises it, CRON_LOG_NAMESPACE reroutes
+            // its journal, and CRON_MAIL_SUCCESS/CRON_MAIL_FORMAT
+            // shape its output mail.
+            "TZ=Asia/Tokyo",
+            "DELAY=5",
+            "PERSISTENT=yes",
+            "BATCH=1",
+            "CRON_BATCH_LOADAVG_BELOW=1.5",
+            "CRON_BATCH_THROTTLE_GROUP=first",
+            "CRON_LOG_NAMESPACE=other",
+            "CRON_MAIL_SUCCESS=always",
+            "CRON_MAIL_FORMAT=nometadata",
+            // Present regardless of value on the one cronie
+            // lineage that reads it, it reshapes the From
+            // header of the job's output mail.
+            "CRON_CORRECT_MAIL_HEADER=1",
         ] {
             let before = format!("{}\n{directive}\n{}\n{}\n", lines[0], lines[1], lines[2]);
             assert!(cron_block_mismatch(&before, &m, exe, None), "{directive}");
@@ -27229,8 +27295,28 @@ mod tests {
             "DISPLAY=:0",
             "LOGNAME=other",
             "USER=other",
-            "TZ=Asia/Tokyo",
+            "LANG=C.UTF-8",
             "FOO=bar",
+            // Proven inert for this block, so preserved as
+            // user extras rather than healed away: an empty
+            // TZ resets systemd-cron to the default zone, the
+            // CRON_BATCH_*/CRON_LOG_NAMESPACE controls only act
+            // when nonempty, PERSISTENT=no/auto restate the
+            // default for these explicit (non-@) job lines,
+            // START_HOURS_RANGE only moves @daily-style jobs
+            // (never emitted here), CRON_INHERIT_VARIABLES is
+            // ignored outside /etc/crontab, and
+            // CRON_UNIQUE_UNITS only renames the generated
+            // units without changing when or how the job runs.
+            "TZ=",
+            "CRON_BATCH_LOADAVG_BELOW=",
+            "CRON_BATCH_THROTTLE_GROUP=",
+            "CRON_LOG_NAMESPACE=",
+            "PERSISTENT=no",
+            "PERSISTENT=auto",
+            "START_HOURS_RANGE=6-9",
+            "CRON_INHERIT_VARIABLES=SHELL",
+            "CRON_UNIQUE_UNITS=yes",
             "path=/tmp/evil",
         ] {
             let text = format!("{}\n{extra}\n{}\n{}\n", lines[0], lines[1], lines[2]);
@@ -27312,7 +27398,19 @@ mod tests {
                      MLS_LEVEL=SystemHigh\n\
                      XDG_SESSION_CLASS=background-light\n\
                      HOME=/tmp/evil-home\n\
+                     TZ=Asia/Tokyo\n\
+                     DELAY=5\n\
+                     PERSISTENT=yes\n\
+                     BATCH=1\n\
+                     CRON_BATCH_LOADAVG_BELOW=1.5\n\
+                     CRON_BATCH_THROTTLE_GROUP=first\n\
+                     CRON_LOG_NAMESPACE=other\n\
+                     CRON_MAIL_SUCCESS=always\n\
+                     CRON_MAIL_FORMAT=nometadata\n\
+                     CRON_CORRECT_MAIL_HEADER=1\n\
                      DISPLAY=:0\n\
+                     PERSISTENT=no\n\
+                     START_HOURS_RANGE=6-9\n\
                      30 14 * * * '/bin/old'\n\
                      MAILTO=after@example.com\n\
                      CONTENT_TYPE=after\n\
@@ -27336,6 +27434,16 @@ mod tests {
                 "MLS_LEVEL=SystemHigh",
                 "XDG_SESSION_CLASS=background-light",
                 "HOME=/tmp/evil-home",
+                "TZ=Asia/Tokyo",
+                "DELAY=5",
+                "PERSISTENT=yes",
+                "BATCH=1",
+                "CRON_BATCH_LOADAVG_BELOW=1.5",
+                "CRON_BATCH_THROTTLE_GROUP=first",
+                "CRON_LOG_NAMESPACE=other",
+                "CRON_MAIL_SUCCESS=always",
+                "CRON_MAIL_FORMAT=nometadata",
+                "CRON_CORRECT_MAIL_HEADER=1",
                 "'/bin/old'",
             ] {
                 assert!(!text.contains(gone), "{gone} kept: {text}");
@@ -27347,6 +27455,8 @@ mod tests {
                 "0 0 * * * /usr/bin/user-backup\n",
                 "15 3 * * * /usr/bin/user-job2\n",
                 "DISPLAY=:0\n",
+                "PERSISTENT=no\n",
+                "START_HOURS_RANGE=6-9\n",
                 "MAILTO=after@example.com\n",
                 "CONTENT_TYPE=after\n",
                 "FOO=bar\n",
