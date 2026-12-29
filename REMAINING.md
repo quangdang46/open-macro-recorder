@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  aa691448, targeted green `-j1` flock on merged head:
+  app file_assoc 33/0, ui line_break 5/0 under Xvfb;
+  both slices fail-first): a readable desktop entry
+  over a preservation-merge cap (keys/comments/groups/
+  value length/carried bytes) fell back to canonical
+  text, wiping menu-editor customisation; it is now
+  left byte-for-byte with the error reported, rest of
+  registration still completing, like the unreadable/
+  oversize case. Path fields (OPEN/COPY/DELETE FILE,
+  IF FILE EXISTS, PLAY MACRO) silently mangled a
+  picked Unix path carrying CR/LF (LF to space, lone
+  CR stripped) — for DELETE FILE deleting the mangled
+  namesake; they now reject line breaks like captions,
+  stored paths verbatim on untouched OK. Residuals:
+  other single-line fields (OPEN parameters, clipboard
+  prompt, TYPE DATE format, labels, RAS name, REPEAT
+  prompt, URL) still drop lone CR, DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   3e75702a, targeted green `-j1` flock on merged head:
   app file_assoc 32/0, ui line_break 3/0 under Xvfb;
   both slices fail-first): Linux file-association
