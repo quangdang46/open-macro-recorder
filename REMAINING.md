@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  163d582b, targeted green `-j1` flock on merged head:
+  engine mcr_roundtrip_losses 9/0, app lib runner_prompt
+  16/0; both slices fail-first): a window caption/process
+  name ending in " :" only survived save/load at the
+  default tail; with regex on, a WAIT timeout/mode, or
+  MOVE WINDOW state/rect the reload corrupted the command
+  (regex flipped off, WAIT appear flipped to disappear);
+  parser now anchors the flag/mode field and returns the
+  colon to the caption for CLOSE/SWITCH/MOVE WINDOW, IF
+  WINDOW EXISTS/IN FOCUS, IF PROCESS EXISTS, WAIT FOR /
+  WAIT FOR PROCESS. A compiled-runner prompt dialog that
+  failed to create/show delivered the fallback answer
+  while playback was live (MESSAGE BOX swallowed, IF
+  MESSAGE forced No, REPEAT/SET CLIPBOARD defaulted) even
+  with a terminal available; it now drops the reply so
+  the worker falls back headless, fallback kept only for
+  teardown. Residuals: OPEN FILE/raw-last-field " :"
+  format losses (documented, dialogs reject), real
+  dialog show-failure DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   bc2a141f, targeted green `-j1` flock on merged head:
   engine lib config_dir_is_owner_only 1/0, app lib
   sched_probe_rotation 10/0; both slices fail-first):
