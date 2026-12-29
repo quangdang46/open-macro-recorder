@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  dfb2fd7b, targeted green `-j1` flock on merged head:
+  engine license:: 48/0, ui dialogs_edit2:: 71/0 under
+  Xvfb; both slices fail-first): trial ancestors
+  `Microsoft.Windows/Installer` were created 0755 and
+  legacy chains only lost group/other write, so another
+  local user could traverse and stat the trial leaf
+  (its timestamps are the trial state); the exact
+  app-owned chain is now created/tightened 0700,
+  symlinked/unrelated ancestors never chmod-ed. TYPE
+  ENVIRONMENT dialog rejected LF in a variable name
+  but silently stripped a lone CR, storing a different
+  probably-undefined name; it now rejects lone-CR like
+  the caption drafts (pasted-CRLF artefact still
+  collapses). Residuals: data-local parent timestamps
+  stat-able, POSIX ACLs not stripped, other single-line
+  fields still drop lone CR, DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   84a0ef9e, targeted green `-j1` flock on merged head:
   engine csharp_runner 64/0, ui fonts 9/0; both slices
   fail-first): RUN CSHARP on a machine with a newer SDK
