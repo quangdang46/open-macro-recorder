@@ -1909,10 +1909,15 @@ impl KeyboardDraft {
         {
             return Err(DialogReject::Message("Enter a valid key please"));
         }
-        if !matches!(
-            self.event_text.trim(),
-            "KeyUp" | "KeyDown" | "KeyPress" | "SystemKeyDown"
-        ) {
+        // Case-insensitive like the engine lookup below (and the
+        // key names above): `Keyboard : A : keydown` loads as
+        // KeyDown from disk, so typing that spelling here must
+        // not reject. Unknown names still reject instead of
+        // taking the lookup's KeyUp fallback.
+        if !["KeyUp", "KeyDown", "KeyPress", "SystemKeyDown"]
+            .iter()
+            .any(|name| self.event_text.trim().eq_ignore_ascii_case(name))
+        {
             return Err(DialogReject::Message("Enter a valid key event please"));
         }
         let fields = KeyboardDialogFields {
@@ -3645,6 +3650,46 @@ mod tests {
         draft.event_text = " KeyDown ".to_string();
         draft.apply(&mut cmd).unwrap();
         assert_eq!(cmd.key_code, 66);
+        assert_eq!(cmd.key_event_type, KeyboardEventType::KeyDown);
+    }
+
+    #[test]
+    fn keyboard_apply_accepts_event_name_case_variants_engine_loads() {
+        // The engine's event-name lookup is ASCII case-insensitive
+        // (a hand-authored `Keyboard : A : keydown` line loads as
+        // KeyDown and re-saves canonically), and key names in this
+        // same dialog already accept any case ("enter", "f5") — so
+        // typing the event in another case must not reject while
+        // the identical spelling loads from disk. Unknown names
+        // still reject instead of falling back to KeyUp.
+        for (spelling, expected) in [
+            ("keyup", KeyboardEventType::KeyUp),
+            ("KEYDOWN", KeyboardEventType::KeyDown),
+            ("Keypress", KeyboardEventType::KeyPress),
+            ("systemkeydown", KeyboardEventType::KeyDown),
+            (" SystemKeyDOWN ", KeyboardEventType::KeyDown),
+        ] {
+            let mut cmd = KeyboardCommand {
+                key_code: 65,
+                key_event_type: KeyboardEventType::KeyPress,
+            };
+            let mut draft = KeyboardDraft::load(&cmd).unwrap();
+            draft.event_text = spelling.to_string();
+            draft
+                .apply(&mut cmd)
+                .unwrap_or_else(|_| panic!("event {spelling:?} rejected"));
+            assert_eq!(cmd.key_event_type, expected, "{spelling:?}");
+        }
+        let mut cmd = KeyboardCommand {
+            key_code: 65,
+            key_event_type: KeyboardEventType::KeyDown,
+        };
+        let mut draft = KeyboardDraft::load(&cmd).unwrap();
+        draft.event_text = "keydowm".to_string();
+        assert_eq!(
+            draft.apply(&mut cmd),
+            Err(DialogReject::Message("Enter a valid key event please"))
+        );
         assert_eq!(cmd.key_event_type, KeyboardEventType::KeyDown);
     }
 

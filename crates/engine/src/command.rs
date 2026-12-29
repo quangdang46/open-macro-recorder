@@ -2407,6 +2407,62 @@ pub fn escape_text(s: &str) -> String {
         .replace(" : ", " :: ")
 }
 
+/// Deterministic encodings for a middle-field value past the
+/// 512-unit search bound in [`escape_text_middle_field`] /
+/// [`escape_title_middle_field`], where the full encoding search
+/// is skipped: the literal spelling (which the tail anchoring
+/// reloads exact for a trailing overlapping separator) and the
+/// right-greedy escape (each non-overlapping `" : "` taken from
+/// the right written as a `" :: "` block, which covers an
+/// overlapping separator beside a literal `" :: "`). Either is
+/// used only when it unescapes to `s` and the caller confirms
+/// the full line parses back exact; otherwise `None` and the
+/// caller keeps the standard encoding, exactly as before.
+fn long_middle_field_encoding(
+    s: &str,
+    standard: &str,
+    literal: String,
+    unescape: impl Fn(&str) -> String,
+    round_trips: &impl Fn(&str) -> bool,
+) -> Option<String> {
+    let right_greedy = escape_separators_right_greedy(&literal);
+    [literal, right_greedy].into_iter().find(|candidate| {
+        candidate != standard && unescape(candidate) == s && round_trips(candidate)
+    })
+}
+
+/// Write each non-overlapping `" : "` in `s` as a `" :: "` block,
+/// choosing occurrences greedily from the right (the standard
+/// escape chooses from the left, which is what leaves an
+/// overlapping separator's second half raw).
+fn escape_separators_right_greedy(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut limit = bytes.len();
+    while limit >= 3 {
+        match (0..=limit - 3).rev().find(|&i| &bytes[i..i + 3] == b" : ") {
+            Some(i) => {
+                chosen.push(i);
+                limit = i;
+            }
+            None => break,
+        }
+    }
+    if chosen.is_empty() {
+        return s.to_string();
+    }
+    chosen.reverse();
+    let mut out = String::with_capacity(s.len() + chosen.len());
+    let mut pos = 0;
+    for i in chosen {
+        out.push_str(&s[pos..i]);
+        out.push_str(" :: ");
+        pos = i + 3;
+    }
+    out.push_str(&s[pos..]);
+    out
+}
+
 /// [`escape_text`] for a text payload that is a MIDDLE field of
 /// its command line (SET CLIPBOARD, IF CLIPBOARD), where flag
 /// fields follow it.
@@ -2431,7 +2487,11 @@ pub fn escape_text(s: &str) -> String {
 /// command fields, tail included. Texts with no exact encoding
 /// (a literal `"{#crlf#}"` / `" :: "`, a lone CR/LF, or a
 /// search past the bounds below) keep the standard encoding,
-/// exactly as before.
+/// exactly as before. A text past the search bound still gets
+/// the two deterministic encodings in
+/// [`long_middle_field_encoding`] tried, so a long text ending
+/// in the overlapping separator reloads exact instead of
+/// corrupting on save.
 pub fn escape_text_middle_field(s: &str, round_trips: impl Fn(&str) -> bool) -> String {
     let standard = escape_text(s);
     if !standard.contains(" : ") && !standard.ends_with(" :") {
@@ -2462,7 +2522,9 @@ pub fn escape_text_middle_field(s: &str, round_trips: impl Fn(&str) -> bool) -> 
         }
     }
     if units.len() > 512 {
-        return standard;
+        let literal = s.replace("\r\n", "{#crlf#}");
+        return long_middle_field_encoding(s, &standard, literal, unescape_text, &round_trips)
+            .unwrap_or(standard);
     }
     // Depth-first over the encoding choices, literal-first (the
     // block-first greedy path is the standard encoding, already
@@ -2526,7 +2588,11 @@ pub fn escape_text_middle_field(s: &str, round_trips: impl Fn(&str) -> bool) -> 
 /// [`escape_text_middle_field`] does for clipboard text.
 /// Titles with no exact encoding (a bare literal `" :: "`, or a
 /// search past the bounds below) keep the standard encoding,
-/// exactly as before.
+/// exactly as before. A title past the search bound still gets
+/// the two deterministic encodings in
+/// [`long_middle_field_encoding`] tried, so a long title ending
+/// in the overlapping separator reloads exact instead of
+/// corrupting on save.
 pub fn escape_title_middle_field(s: &str, round_trips: impl Fn(&str) -> bool) -> String {
     let standard = s.replace(" : ", " :: ");
     if !standard.contains(" : ")
@@ -2540,7 +2606,14 @@ pub fn escape_title_middle_field(s: &str, round_trips: impl Fn(&str) -> bool) ->
     }
     let units: Vec<char> = s.chars().collect();
     if units.len() > 512 {
-        return standard;
+        return long_middle_field_encoding(
+            s,
+            &standard,
+            s.to_string(),
+            crate::mcr::unescape_title,
+            &round_trips,
+        )
+        .unwrap_or(standard);
     }
     // Depth-first over the encoding choices, literal-first (the
     // block-first greedy path is the standard encoding, already
