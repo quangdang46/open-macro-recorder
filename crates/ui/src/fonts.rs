@@ -177,17 +177,25 @@ fn is_real_ms_sans_serif_file(lower_name: &str) -> bool {
 /// Substitute priority for a lowercase file name, lower is better:
 /// Tahoma, then Liberation Sans, then Arimo (see
 /// [`register_ms_sans_serif`]). The `name[` forms are variable-font
-/// downloads (`Arimo[wght].ttf`, `LiberationSans[wght].ttf`).
+/// downloads (`Arimo[wght].ttf`, `LiberationSans[wght].ttf`), and
+/// the plain `name.` forms are a lone face installed under the
+/// bare family file name (`LiberationSans.ttf`, `Arimo.ttf`) with
+/// no weight suffix.
 fn substitute_priority(lower_name: &str) -> Option<usize> {
     if !has_font_extension(lower_name) {
         return None;
     }
     if lower_name.starts_with("tahoma") {
         Some(0)
-    } else if lower_name.starts_with("liberationsans-") || lower_name.starts_with("liberationsans[")
+    } else if lower_name.starts_with("liberationsans-")
+        || lower_name.starts_with("liberationsans[")
+        || lower_name.starts_with("liberationsans.")
     {
         Some(1)
-    } else if lower_name.starts_with("arimo-") || lower_name.starts_with("arimo[") {
+    } else if lower_name.starts_with("arimo-")
+        || lower_name.starts_with("arimo[")
+        || lower_name.starts_with("arimo.")
+    {
         Some(2)
     } else {
         None
@@ -281,16 +289,18 @@ pub fn register_segoe_ui() -> usize {
 ///    installed on Linux; much closer to MS Sans Serif widths than
 ///    the Noto/DejaVu default fallback.
 ///
-/// Skipped entirely when the REAL `Microsoft Sans Serif` face is
-/// present (macOS ships `Microsoft Sans Serif.ttf` under
+/// Skipped when the REAL `Microsoft Sans Serif` face is present
+/// and usable (macOS ships `Microsoft Sans Serif.ttf` under
 /// `/System/Library/Fonts/Supplemental`; Windows resolves the family
 /// from its own system collection): registering a substitute under
 /// the same family name would give fontique two claimants and could
-/// silently re-break the round-24 font fix. Presence is checked by
+/// silently re-break the round-24 font fix. Candidates are found by
 /// filename (fontique family queries can't run before registration
-/// completes). A substitute tier whose files all fail to register
-/// (corrupt/empty) falls through to the next tier instead of
-/// leaving the wide system fallback in place.
+/// completes) but must actually contribute a face: a corrupt/empty
+/// real-face file in a user font dir must not suppress the
+/// substitute, exactly like a broken substitute tier falls through
+/// to the next tier instead of leaving the wide system fallback in
+/// place.
 /// Returns the number of font files registered.
 pub fn register_ms_sans_serif() -> usize {
     // One walk of the font tree, partitioned by tier, instead of a
@@ -298,6 +308,19 @@ pub fn register_ms_sans_serif() -> usize {
     let files = font_files_matching(&candidate_dirs(), |name| {
         is_real_ms_sans_serif_file(name) || substitute_priority(name).is_some()
     });
+    let mut collection = slint::fontique_011::shared_collection();
+    register_ms_sans_serif_into(&mut collection, &files)
+}
+
+/// [`register_ms_sans_serif`] against an explicit collection and
+/// file list (split out so tests can use a private collection
+/// instead of initialising the platform backend via the shared
+/// one, like [`register_files_into`]).
+fn register_ms_sans_serif_into(
+    collection: &mut slint::fontique_011::fontique::Collection,
+    files: &[PathBuf],
+) -> usize {
+    let mut real: Vec<PathBuf> = Vec::new();
     let mut tiers: [Vec<PathBuf>; 3] = Default::default();
     for file in files {
         let Some(name) = file
@@ -308,14 +331,29 @@ pub fn register_ms_sans_serif() -> usize {
             continue;
         };
         if is_real_ms_sans_serif_file(&name) {
-            return 0;
+            real.push(file.clone());
+        } else if let Some(priority) = substitute_priority(&name) {
+            tiers[priority].push(file.clone());
         }
-        if let Some(priority) = substitute_priority(&name) {
-            tiers[priority].push(file);
+    }
+    if !real.is_empty() {
+        // Only a candidate that actually contributes a face counts
+        // as the real face being present. Validate in a throwaway
+        // collection so a usable real face keeps the old behaviour
+        // exactly (nothing registered here — the system collection
+        // already resolves it); broken candidates fall through to
+        // the substitute tiers below.
+        use slint::fontique_011::fontique::{Collection, CollectionOptions};
+        let mut probe = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        if register_files_into(&mut probe, &real, None) > 0 {
+            return 0;
         }
     }
     for tier in &tiers {
-        let registered = register_files(tier, Some("Microsoft Sans Serif"));
+        let registered = register_files_into(collection, tier, Some("Microsoft Sans Serif"));
         if registered > 0 {
             return registered;
         }
@@ -484,5 +522,53 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(files.len(), 1, "{files:?}");
+    }
+
+    #[test]
+    fn substitute_priority_covers_plain_stem_files() {
+        // A lone face installed under the plain family file name
+        // (no `-Regular` suffix, no variable-font bracket) is
+        // still that family: skipping it kept the wide system
+        // fallback that clips the fixed-layout dialogs.
+        assert_eq!(substitute_priority("liberationsans.ttf"), Some(1));
+        assert_eq!(substitute_priority("liberationsans.otf"), Some(1));
+        assert_eq!(substitute_priority("arimo.ttf"), Some(2));
+        assert_eq!(substitute_priority("arimo.ttc"), Some(2));
+        // Neighbouring families sharing the stem prefix stay out.
+        assert_eq!(substitute_priority("liberationsansnarrow.ttf"), None);
+        assert_eq!(substitute_priority("arimobold.ttf"), None);
+    }
+
+    #[test]
+    fn broken_real_face_file_does_not_block_substitute() {
+        // Presence of the real face is checked by filename, so a
+        // corrupt/empty `micross.ttf` in a user font dir used to
+        // suppress the substitute entirely — the same failure the
+        // tier fall-through already guards against for a broken
+        // `tahoma.ttf` — leaving the wide system fallback in
+        // place. A real-face file that contributes no face must
+        // fall through to the substitute tiers.
+        use slint::fontique_011::fontique::{Collection, CollectionOptions};
+        let real = Path::new("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf");
+        if !real.exists() {
+            return;
+        }
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        let root = std::env::temp_dir().join(format!(
+            "openrecorder-fonts-broken-real-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let broken = root.join("micross.ttf");
+        std::fs::write(&broken, b"not a font").unwrap();
+        let empty = root.join("Microsoft Sans Serif.ttf");
+        std::fs::write(&empty, b"").unwrap();
+        let registered =
+            register_ms_sans_serif_into(&mut collection, &[broken, empty, real.to_path_buf()]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(registered, 1);
     }
 }
