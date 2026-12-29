@@ -9381,6 +9381,28 @@ evidence from the named platform before it is marked done.
   no UI warning, real Windows/macOS/desktop DOC-20;
   maintainer decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-30 (merged head
+  f41cc54c, targeted green `-j1` flock on merged head:
+  engine trial 24/0, app compile-bin 46/0; both slices
+  fail-first): trial startup only degraded PermissionDenied,
+  so unhealable filesystem conditions panicked every launch
+  when the leaf/marker still had to be created — EROFS,
+  ENOSPC/EDQUOT, ELOOP, ENAMETOOLONG, EIO, stale handle,
+  file-too-large; they now degrade to an expired trial with
+  a warning naming the fix, marker/links untouched, fixing
+  the condition resumes (shape errors stay fatal). Compile
+  CLI detached quoted bool value (`--licensed ="false"`)
+  bypassed the stray-boolean guard and compiled a same-named
+  file licensed; the guard now strips one quote pair after a
+  detached `=` before judging. Residuals: Windows reparse
+  loop still panics, partial-marker ENOSPC next-launch
+  grants trial (pre-existing), detached `=value` for
+  value-taking compile options, wide-open trial ancestors,
+  POSIX ACLs, cross-host pending re-arm, app-specific
+  clipboard flavors, above-block cron directives with no UI
+  warning, real Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
