@@ -760,8 +760,7 @@ impl PasteChordGuard<'_> {
     /// the macro carried on believing it had. A panic keeps the
     /// flag set, so the drop path still retries the release.
     fn press(&mut self, vk: i32) -> bool {
-        self.playback
-            .note_injected_key(vk, KeyboardEventType::KeyDown);
+        self.playback.note_chord_key(vk, KeyboardEventType::KeyDown);
         if vk == 0x56 {
             self.v_down = true;
         } else {
@@ -776,8 +775,7 @@ impl PasteChordGuard<'_> {
             } else {
                 self.mod_down = false;
             }
-            self.playback
-                .note_injected_key(vk, KeyboardEventType::KeyUp);
+            self.playback.note_chord_key(vk, KeyboardEventType::KeyUp);
             return false;
         }
         // Re-note after the injection: a stop landing between the
@@ -785,8 +783,7 @@ impl PasteChordGuard<'_> {
         // releases before the key physically goes down, so without
         // this the down lands past the cleanup untracked (the
         // registry dedups, so the repeat is free normally).
-        self.playback
-            .note_injected_key(vk, KeyboardEventType::KeyDown);
+        self.playback.note_chord_key(vk, KeyboardEventType::KeyDown);
         true
     }
     fn release(&mut self, vk: i32) -> bool {
@@ -807,8 +804,7 @@ impl PasteChordGuard<'_> {
         // is a new failure, not a repeat of the latched one.
         self.host
             .forget_backend_warning_key(WARN_PASTE_RELEASE_FAILED);
-        self.playback
-            .note_injected_key(vk, KeyboardEventType::KeyUp);
+        self.playback.note_chord_key(vk, KeyboardEventType::KeyUp);
         if vk == 0x56 {
             self.v_down = false;
         } else {
@@ -949,7 +945,7 @@ impl Drop for PasteChordGuard<'_> {
                     // releases). A faulting release likewise keeps
                     // the entry: the note is never reached.
                     if host.send_keybd_event_checked(vk, KeyboardEventType::KeyUp) {
-                        playback.note_injected_key(vk, KeyboardEventType::KeyUp);
+                        playback.note_chord_key(vk, KeyboardEventType::KeyUp);
                         host.forget_backend_warning_key(WARN_PASTE_RELEASE_FAILED);
                     } else {
                         // Last attempt failed too: the entry stays
@@ -1019,7 +1015,7 @@ fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
     // silently breaking the rest of the macro's chord. Suspend
     // the interfering keys for the chord and restore them after;
     // a paste modifier already held is left entirely alone.
-    let held = playback.held_injected_keys();
+    let held = playback.macro_held_injected_keys();
     let mod_family = modifier_family(mod_vk);
     let mod_held = held
         .iter()
@@ -2442,6 +2438,10 @@ mod tests {
     struct MockPlayback {
         stopped: Arc<AtomicBool>,
         noted_keys: Vec<(i32, KeyboardEventType)>,
+        /// Parallel to `noted_keys`: true for paste-chord notes,
+        /// which the registry tracks for stop cleanup without
+        /// counting them as macro-held.
+        noted_chord: Vec<bool>,
     }
 
     impl MockPlayback {
@@ -2449,12 +2449,14 @@ mod tests {
             Self {
                 stopped: Arc::new(AtomicBool::new(false)),
                 noted_keys: Vec::new(),
+                noted_chord: Vec::new(),
             }
         }
         fn stopped() -> Self {
             Self {
                 stopped: Arc::new(AtomicBool::new(true)),
                 noted_keys: Vec::new(),
+                noted_chord: Vec::new(),
             }
         }
         fn stop_flag(&self) -> Arc<AtomicBool> {
@@ -2473,10 +2475,34 @@ mod tests {
         fn resume_play_wait_for_user(&mut self) {}
         fn note_injected_key(&mut self, vk: i32, event: KeyboardEventType) {
             self.noted_keys.push((vk, event));
+            self.noted_chord.push(false);
+        }
+        fn note_chord_key(&mut self, vk: i32, event: KeyboardEventType) {
+            self.noted_keys.push((vk, event));
+            self.noted_chord.push(true);
         }
         fn held_injected_keys(&self) -> Vec<i32> {
+            // Union of the macro-held and chord-held registries:
+            // the same VK can sit in both at once.
+            let mut held = self.held_where(|chord| !chord);
+            for vk in self.held_where(|chord| chord) {
+                if !held.contains(&vk) {
+                    held.push(vk);
+                }
+            }
+            held
+        }
+        fn macro_held_injected_keys(&self) -> Vec<i32> {
+            self.held_where(|chord| !chord)
+        }
+    }
+    impl MockPlayback {
+        fn held_where(&self, include: impl Fn(bool) -> bool) -> Vec<i32> {
             let mut held: Vec<i32> = Vec::new();
-            for &(vk, event) in &self.noted_keys {
+            for (i, &(vk, event)) in self.noted_keys.iter().enumerate() {
+                if !include(self.noted_chord[i]) {
+                    continue;
+                }
                 match event {
                     KeyboardEventType::KeyDown => {
                         if !held.contains(&vk) {
@@ -2895,7 +2921,10 @@ mod tests {
 
         // Chord release: a clean release re-arms the stuck-key
         // warning (two failed 'V' KeyUps: the chord's own
-        // release and the drop retry).
+        // release and the drop retry). The stuck chord 'V' left
+        // in the registry is not macro-held state, so the clean
+        // paste below presses/releases it as its own key and
+        // must not also warn that a macro-held 'V' was lost.
         let host = MockHost::new(false)
             .fail_keybd_up_checked(86)
             .fail_keybd_up_checked(86);
@@ -3151,6 +3180,35 @@ mod tests {
             ]
         );
         assert_eq!(playback.held_injected_keys(), vec![162]);
+    }
+
+    #[test]
+    fn paste_stuck_chord_modifier_is_not_macro_held() {
+        // A chord modifier whose release and drop retry both
+        // failed stays in the held registry for the stop
+        // cleanup, but it is not a key the macro is holding:
+        // the next paste must press and release it as its own
+        // chord key (unsticking it), not leave it down as
+        // macro-owned state the way a genuinely macro-held
+        // paste modifier is left alone.
+        let host = MockHost::new(false)
+            .fail_keybd_up_checked(162)
+            .fail_keybd_up_checked(162);
+        let mut playback = MockPlayback::running();
+        paste(&host, &mut playback);
+        assert_eq!(playback.held_injected_keys(), vec![162]);
+        assert!(playback.macro_held_injected_keys().is_empty());
+        paste(&host, &mut playback);
+        let mut expected = vec![
+            "keybd_event(162,KeyDown)".to_string(),
+            "keybd_event(86,KeyDown)".to_string(),
+            "keybd_event(86,KeyUp)".to_string(),
+        ];
+        expected.extend(ctrl_v_keys());
+        assert_eq!(host.entries(), expected);
+        assert!(playback.held_injected_keys().is_empty());
+        let keys: Vec<String> = host.warnings().into_iter().map(|w| w.0).collect();
+        assert_eq!(keys, vec![WARN_PASTE_RELEASE_FAILED]);
     }
 
     #[test]
