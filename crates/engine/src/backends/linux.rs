@@ -824,6 +824,53 @@ impl LinuxHost {
     }
 
     fn claim_warning(&self, key: &str, msg: &str) -> WarningClaim {
+        self.claim_warning_from(&PENDING_BACKEND_WARNINGS, key, msg)
+    }
+
+    /// Claim a warning that reached the host directly,
+    /// applying any pending re-arm for its key first. A
+    /// recovery reported where no host was reachable leaves
+    /// its re-arm in the pending stash, and it used to apply
+    /// only at the next drain: a recurrence reaching the
+    /// host directly before that drain claimed against the
+    /// pre-recovery gate identity, deduped, and was lost
+    /// (the drain then applied the re-arm with nothing left
+    /// to warn about). Consuming the re-arm here — under
+    /// the stash lock, then the gate lock, the drain's own
+    /// order, so warn/forget/drain still linearize — makes
+    /// the direct recurrence claim afresh. A pending copy
+    /// of the same recurrence (stashed after the recovery,
+    /// since the re-arm drops older copies) is dropped with
+    /// it, or the drain would dialog the same recurrence a
+    /// second time; pending copies naming other subjects
+    /// stay, as distinct warnings. Re-arms for other keys
+    /// are untouched.
+    fn claim_warning_from(
+        &self,
+        slot: &Mutex<PendingWarningStash>,
+        key: &str,
+        msg: &str,
+    ) -> WarningClaim {
+        let bounded_key = bounded_pending_warning_key(key);
+        let bounded_msg = bounded_pending_warning_message(msg);
+        let mut stash = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gate = self.warning_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = stash.forgets.iter().position(|k| k == bounded_key.as_ref()) {
+            stash.forgets.remove(pos);
+            stash
+                .pending
+                .retain(|(k, m)| !(k == bounded_key.as_ref() && m == bounded_msg.as_ref()));
+            gate.forget_key(&bounded_key);
+        }
+        gate.claim(&bounded_key, &bounded_msg)
+    }
+
+    /// Claim against the gate alone, without consulting the
+    /// pending stash: for copies already taken out of it
+    /// (the drain, which applies the re-arms itself while
+    /// holding the stash lock — consulting the stash again
+    /// there would deadlock on the global slot).
+    fn claim_warning_gate(&self, key: &str, msg: &str) -> WarningClaim {
         // Claim under the bounded forms the pending stash
         // retains: the same overlong key or message arriving
         // directly and via a pending drain must be one gate
@@ -856,7 +903,7 @@ impl LinuxHost {
     /// time.
     fn queue_pending_backend_warnings(&self, pending: Vec<(String, String)>) {
         for (key, msg) in pending {
-            match self.claim_warning(&key, &msg) {
+            match self.claim_warning_gate(&key, &msg) {
                 WarningClaim::Show { occurrence } => {
                     self.push_backend_warning(warning_line(&msg, occurrence))
                 }
@@ -898,7 +945,7 @@ impl LinuxHost {
                 self.forget_warning_keys(&[key]);
             }
             for (key, msg) in pending {
-                match self.claim_warning(&key, &msg) {
+                match self.claim_warning_gate(&key, &msg) {
                     WarningClaim::Show { occurrence } => {
                         self.push_backend_warning(warning_line(&msg, occurrence))
                     }
@@ -3589,11 +3636,13 @@ struct PendingWarningStash {
     /// is logged at raise time, so draining must not log again.
     pending: Vec<(String, String)>,
     /// Pending re-arms: the degradation recovered, so the host
-    /// gate must forget the kind on the next drain (and any
-    /// not-yet-drained pending copy is dropped at re-arm time,
-    /// so a recurrence after the recovery stashes afresh
-    /// instead of deduping against the pre-recovery copy).
-    /// Dialog caps are not refunded, like the gate's own forget.
+    /// gate must forget the kind — at the next drain, or at a
+    /// direct claim for the same key before it, whichever
+    /// comes first (and any not-yet-drained pending copy is
+    /// dropped at re-arm time, so a recurrence after the
+    /// recovery stashes afresh instead of deduping against
+    /// the pre-recovery copy). Dialog caps are not refunded,
+    /// like the gate's own forget.
     forgets: Vec<String>,
 }
 
@@ -3737,9 +3786,10 @@ fn bounded_pending_warning_message(msg: &str) -> std::borrow::Cow<'_, str> {
 
 /// Re-arm a pending-warning kind after its degradation
 /// recovered: drop any not-yet-drained pending copy and queue
-/// the gate re-arm for the next drain, atomically under the
-/// stash lock so a concurrent drain cannot claim the stale
-/// copy or lose a recurrence stashed after the recovery.
+/// the gate re-arm for the next drain (or a direct claim for
+/// the same key before it), atomically under the stash lock
+/// so a concurrent drain cannot claim the stale copy or lose
+/// a recurrence stashed after the recovery.
 pub(super) fn forget_pending_warning_key(key: &str) {
     forget_pending_warning_key_into(&PENDING_BACKEND_WARNINGS, key);
 }
@@ -11285,6 +11335,56 @@ mod tests {
         assert_eq!(
             drain_warnings(&host),
             vec!["not bound (occurrence 3 in this session)"]
+        );
+    }
+
+    #[test]
+    fn pending_warning_rearm_applies_to_direct_recurrence_before_drain() {
+        // The recovery is reported where no host is reachable,
+        // so its re-arm sits in the pending stash; the
+        // recurrence then reaches the host directly before any
+        // drain. Judging it against the pre-recovery gate
+        // identity deduped and lost it — the drain later
+        // applied the re-arm, but the recurrence had already
+        // passed. The direct claim must consume the pending
+        // re-arm for its key, and a pending copy of the same
+        // recurrence must not dialog a second time at the
+        // drain.
+        let host = LinuxHost::new();
+        let slot: Mutex<PendingWarningStash> = Mutex::new(PendingWarningStash::default());
+        host.warn_backend("portal-hotkey-not-bound", "not bound".to_string());
+        assert_eq!(drain_warnings(&host), vec!["not bound"]);
+        forget_pending_warning_key_into(&slot, "portal-hotkey-not-bound");
+        assert!(warn_pending_once_into(
+            &slot,
+            "portal-hotkey-not-bound",
+            "openrecorder: warning: not bound",
+        ));
+        assert_eq!(
+            host.claim_warning_from(&slot, "portal-hotkey-not-bound", "not bound"),
+            WarningClaim::Show { occurrence: 2 },
+            "direct recurrence after a pending re-arm was deduped"
+        );
+        host.drain_pending_backend_warnings(&slot);
+        assert!(
+            drain_warnings(&host).is_empty(),
+            "pending copy of the same recurrence dialoged again"
+        );
+        {
+            let stash = slot.lock().unwrap();
+            assert!(stash.pending.is_empty() && stash.forgets.is_empty());
+        }
+        // No intervening recovery: the repeat still dedups,
+        // and an unrelated pending re-arm is not consumed by
+        // a direct claim for another key.
+        forget_pending_warning_key_into(&slot, "portal-hotkeys-session-closed");
+        assert_eq!(
+            host.claim_warning_from(&slot, "portal-hotkey-not-bound", "not bound"),
+            WarningClaim::Duplicate
+        );
+        assert_eq!(
+            slot.lock().unwrap().forgets.as_slice(),
+            ["portal-hotkeys-session-closed"]
         );
     }
 
