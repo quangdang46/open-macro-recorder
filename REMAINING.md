@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  6f04c0fe, targeted green `-j1` flock on merged head:
+  app lib compile_ 42/0, engine lib settings_store::
+  169/0; both slices fail-first): a compile output link
+  retargeted during the tmp write was re-verified clean
+  for the unpinned/`Unknown` expectation forms and the
+  rename clobbered the old target while success was
+  reported for the new one; the pre-rename verified
+  target is now compared against the compile-start
+  resolved target for every form. A corrupt JSON store
+  whose `.bak` slot aliased the store itself (symlink or
+  hard link) counted as already preserved, so the first
+  save destroyed the only recoverable copy; alias slots
+  no longer count and preserve skips the store's own
+  landing slot. Residuals: parent-dir symlink retarget
+  mid-write can orphan the tmp (target untouched, error
+  reported), `--force` mode captured at compile start,
+  rename-aside alias check unix-only, real Windows/
+  macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   222288a7, targeted green `-j1` flock on merged head:
   app lib compile_ 40/0, engine lib settings_store::
   168/0; both slices fail-first): a panic between
