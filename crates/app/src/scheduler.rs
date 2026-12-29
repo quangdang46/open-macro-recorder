@@ -10821,12 +10821,20 @@ const LAUNCHD_PLIST_PROBE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// [`plist_activation_or_restriction_is_inert`]) is preserved
 /// like a user key, while an activating/restricting spelling is
 /// drift and is dropped.
-const LAUNCHD_OWNED_KEYS: [&str; 39] = [
+const LAUNCHD_OWNED_KEYS: [&str; 51] = [
     "Label",
     "Program",
     "ProgramArguments",
     "StartCalendarInterval",
     "StartInterval",
+    // Competing executable / inetd mode: `BundleProgram`
+    // names the executable beside `ProgramArguments` the
+    // same way `Program` does, and the mere presence of
+    // `inetdCompatibility` selects inetd mode (the
+    // listening/accepted socket passed on stdio). Neither
+    // has a proven inert spelling.
+    "BundleProgram",
+    "inetdCompatibility",
     // Load/respawn activation: `RunAtLoad` fires the macro once
     // at every load/login and `KeepAlive` respawns it after it
     // exits, both outside the calendar/interval schedule — the
@@ -10847,6 +10855,31 @@ const LAUNCHD_OWNED_KEYS: [&str; 39] = [
     "OnDemand",
     "WaitForDebugger",
     "LaunchOnlyOnce",
+    // Argument/lifecycle control beside the trigger:
+    // `EnableGlobbing=true` glob-expands the argument
+    // vector before invocation, `EnableTransactions` and
+    // `EnablePressuredExit` change when launchd kills or
+    // relaunches the job (pressured exit also ignores
+    // SIGTERM by default), `AbandonProcessGroup=true` lets
+    // the job's children survive it, `SessionCreate=true`
+    // spawns it into a new audit session, and
+    // `LegacyTimers=true` un-coalesces its timers. Only
+    // the `false` spellings are inert. `ExitTimeOut` has
+    // no proven inert spelling (the default is
+    // system-defined; zero means never SIGKILL),
+    // `MaterializeDatalessFiles` either way overrides the
+    // system dataless-file policy, and a
+    // `SpawnConstraint` is tested before launchd starts
+    // the job at all.
+    "EnableGlobbing",
+    "EnableTransactions",
+    "EnablePressuredExit",
+    "AbandonProcessGroup",
+    "SessionCreate",
+    "LegacyTimers",
+    "ExitTimeOut",
+    "MaterializeDatalessFiles",
+    "SpawnConstraint",
     // Throttling and resource limits beside the trigger: a
     // `ThrottleInterval` above the documented 10s default
     // holds back spawns the schedule asks for, a
@@ -10858,6 +10891,9 @@ const LAUNCHD_OWNED_KEYS: [&str; 39] = [
     // [`plist_activation_or_restriction_is_inert`]).
     "ThrottleInterval",
     "ProcessType",
+    // The spawn-class spelling system plists use beside
+    // `ProcessType`, with the same values.
+    "POSIXSpawnType",
     "SoftResourceLimits",
     "HardResourceLimits",
     // Execution environment beside the trigger: a non-zero
@@ -11033,11 +11069,14 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
 /// restarts on the exits it names, so no dict spelling is
 /// proven inert), `OnDemand` as `true` (documented as doing
 /// nothing; `false` is `KeepAlive=true`), `WaitForDebugger`/
-/// `LaunchOnlyOnce` as `false`, a `ThrottleInterval` of
+/// `LaunchOnlyOnce`/`EnableGlobbing`/`EnableTransactions`/
+/// `EnablePressuredExit`/`AbandonProcessGroup`/`SessionCreate`/
+/// `LegacyTimers` as `false`, a `ThrottleInterval` of
 /// 0..=10 (the documented default is 10s; a smaller value only
 /// lowers the minimum between spawns and creates no trigger,
 /// while a larger one holds scheduled spawns back),
-/// `ProcessType` as `Standard` (the default scheduling class;
+/// `ProcessType`/`POSIXSpawnType` as `Standard` (the default
+/// scheduling class;
 /// `Background`/`Adaptive` are throttled and `Interactive`
 /// changes the class the other way, so no other spelling is
 /// proven inert), an empty soft/hard resource-limit dict (any
@@ -11058,7 +11097,9 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
 /// `LimitLoadFrom*` exclusions. `LimitLoadToHosts` has no inert
 /// spelling (an empty list applies to no host), and neither
 /// do the stdio-path, `Umask`, `UserName`/`GroupName`,
-/// `UID`/`GID` or `RootDirectory` keys: no documented
+/// `UID`/`GID`, `RootDirectory`, `BundleProgram`,
+/// `inetdCompatibility`, `ExitTimeOut`,
+/// `MaterializeDatalessFiles` or `SpawnConstraint` keys: no documented
 /// default makes a path (empty included — launchd would have
 /// to open or create it), a file-creation mask, a named or
 /// numeric identity (no id is provably the submitting
@@ -11071,14 +11112,16 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
 /// calendar trigger.
 fn plist_activation_or_restriction_is_inert(key: &str, value: &PlistValue) -> Option<bool> {
     let inert = match key {
-        "RunAtLoad" | "KeepAlive" | "WaitForDebugger" | "LaunchOnlyOnce" => {
+        "RunAtLoad" | "KeepAlive" | "WaitForDebugger" | "LaunchOnlyOnce" | "EnableGlobbing"
+        | "EnableTransactions" | "EnablePressuredExit" | "AbandonProcessGroup"
+        | "SessionCreate" | "LegacyTimers" => {
             matches!(value, PlistValue::Bool(false))
         }
         "OnDemand" => matches!(value, PlistValue::Bool(true)),
         "ThrottleInterval" => {
             matches!(value, PlistValue::Int(n) if (0..=10).contains(n))
         }
-        "ProcessType" => {
+        "ProcessType" | "POSIXSpawnType" => {
             matches!(value, PlistValue::Str(kind) if kind == "Standard")
         }
         "SoftResourceLimits" | "HardResourceLimits" => {
@@ -11090,7 +11133,9 @@ fn plist_activation_or_restriction_is_inert(key: &str, value: &PlistValue) -> Op
             matches!(value, PlistValue::Bool(false))
         }
         "StandardInPath" | "StandardOutPath" | "StandardErrorPath" | "Umask" | "UserName"
-        | "GroupName" | "RootDirectory" | "UID" | "GID" => false,
+        | "GroupName" | "RootDirectory" | "UID" | "GID" | "BundleProgram"
+        | "inetdCompatibility" | "ExitTimeOut" | "MaterializeDatalessFiles"
+        | "SpawnConstraint" => false,
         "Sockets" => matches!(value, PlistValue::Dict(dict) if dict.is_empty()),
         "MachServices" => matches!(
             value,
@@ -23549,6 +23594,46 @@ mod tests {
                 "<key>LimitLoadFromHardware</key><dict>\
                  <key>model</key><array/></dict>",
             ),
+            // Remaining documented keys at their inert/default
+            // spellings, plus keys documented as changing
+            // nothing about firing/execution: `Debug` only
+            // adjusts launchd's log mask, `TimeOut` and
+            // `HopefullyExitsFirst`/`Last` are no longer
+            // implemented, and `AssociatedBundleIdentifiers`
+            // only names the bundle shown in Login Items.
+            ("EnableGlobbing false", "<key>EnableGlobbing</key><false/>"),
+            (
+                "EnableTransactions false",
+                "<key>EnableTransactions</key><false/>",
+            ),
+            (
+                "EnablePressuredExit false",
+                "<key>EnablePressuredExit</key><false/>",
+            ),
+            (
+                "AbandonProcessGroup false",
+                "<key>AbandonProcessGroup</key><false/>",
+            ),
+            ("SessionCreate false", "<key>SessionCreate</key><false/>"),
+            ("LegacyTimers false", "<key>LegacyTimers</key><false/>"),
+            (
+                "POSIXSpawnType Standard",
+                "<key>POSIXSpawnType</key><string>Standard</string>",
+            ),
+            ("Debug true", "<key>Debug</key><true/>"),
+            ("TimeOut", "<key>TimeOut</key><integer>60</integer>"),
+            (
+                "HopefullyExitsFirst",
+                "<key>HopefullyExitsFirst</key><string>com.example.a</string>",
+            ),
+            (
+                "HopefullyExitsLast",
+                "<key>HopefullyExitsLast</key><string>com.example.b</string>",
+            ),
+            (
+                "AssociatedBundleIdentifiers",
+                "<key>AssociatedBundleIdentifiers</key>                 <string>com.example.app</string>",
+            ),
         ] {
             let plist = canonical.replace(
                 "</dict></plist>",
@@ -24282,6 +24367,164 @@ mod tests {
                      </dict></plist>",
                 ),
             ),
+            // Remaining documented execution keys: globbing
+            // rewrites the argument vector, transactions /
+            // pressured exit change when launchd kills or
+            // relaunches the job, `AbandonProcessGroup` lets
+            // its children survive it, `SessionCreate` moves
+            // it to a new audit session, `LegacyTimers`
+            // un-coalesces its timers, and `POSIXSpawnType`
+            // is the spawn-class spelling beside
+            // `ProcessType`. Only the inert spellings above
+            // are exempt. Keys with no proven inert spelling:
+            // a competing `BundleProgram` executable,
+            // `inetdCompatibility` (its mere presence selects
+            // inetd mode, socket on stdio), `ExitTimeOut`
+            // (the default is system-defined; zero means
+            // never SIGKILL), `MaterializeDatalessFiles`
+            // (either boolean overrides the system
+            // dataless-file policy), and a `SpawnConstraint`
+            // launchd tests before starting the job at all.
+            (
+                "EnableGlobbing true",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>EnableGlobbing</key><true/></dict></plist>",
+                ),
+            ),
+            (
+                "EnableGlobbing not a bool",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>EnableGlobbing</key><integer>1</integer></dict></plist>",
+                ),
+            ),
+            (
+                "EnableTransactions true",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>EnableTransactions</key><true/></dict></plist>",
+                ),
+            ),
+            (
+                "EnablePressuredExit true",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>EnablePressuredExit</key><true/></dict></plist>",
+                ),
+            ),
+            (
+                "AbandonProcessGroup true",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>AbandonProcessGroup</key><true/></dict></plist>",
+                ),
+            ),
+            (
+                "SessionCreate true",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>SessionCreate</key><true/></dict></plist>",
+                ),
+            ),
+            (
+                "LegacyTimers true",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LegacyTimers</key><true/></dict></plist>",
+                ),
+            ),
+            (
+                "LegacyTimers not a bool",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LegacyTimers</key><string>true</string></dict></plist>",
+                ),
+            ),
+            (
+                "POSIXSpawnType Background",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>POSIXSpawnType</key><string>Background</string></dict></plist>",
+                ),
+            ),
+            (
+                "POSIXSpawnType Interactive",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>POSIXSpawnType</key><string>Interactive</string></dict></plist>",
+                ),
+            ),
+            (
+                "competing BundleProgram",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>BundleProgram</key><string>Contents/MacOS/other</string></dict></plist>",
+                ),
+            ),
+            (
+                "inetdCompatibility empty",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>inetdCompatibility</key><dict/></dict></plist>",
+                ),
+            ),
+            (
+                "inetdCompatibility Wait false",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>inetdCompatibility</key><dict><key>Wait</key><false/></dict></dict></plist>",
+                ),
+            ),
+            (
+                "ExitTimeOut zero",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>ExitTimeOut</key><integer>0</integer></dict></plist>",
+                ),
+            ),
+            (
+                "ExitTimeOut 20",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>ExitTimeOut</key><integer>20</integer></dict></plist>",
+                ),
+            ),
+            (
+                "MaterializeDatalessFiles true",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>MaterializeDatalessFiles</key><true/></dict></plist>",
+                ),
+            ),
+            (
+                "MaterializeDatalessFiles false",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>MaterializeDatalessFiles</key><false/></dict></plist>",
+                ),
+            ),
+            (
+                "SpawnConstraint empty",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>SpawnConstraint</key><dict/></dict></plist>",
+                ),
+            ),
+            (
+                "SpawnConstraint team",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>SpawnConstraint</key><dict><key>team-identifier</key><string>ABCDE12345</string></dict></dict></plist>",
+                ),
+            ),
+            (
+                "duplicate EnableGlobbing false",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>EnableGlobbing</key><false/><key>EnableGlobbing</key><false/></dict></plist>",
+                ),
+            ),
             (
                 "competing Program",
                 canonical.replace(
@@ -24416,6 +24659,10 @@ mod tests {
                  <key>LimitLoadToSessionType</key><string>Aqua</string>\
                  <key>LaunchEvents</key><dict>\
                  <key>com.apple.notifyd.matching</key><dict/></dict>\
+                 <key>EnableGlobbing</key><false/>\
+                 <key>LegacyTimers</key><false/>\
+                 <key>POSIXSpawnType</key><string>Standard</string>\
+                 <key>Debug</key><true/>\
                  </dict></plist>",
             );
         fs::write(&plist_path, &variant).unwrap();
@@ -24447,6 +24694,11 @@ mod tests {
                  <key>LimitLoadToHardware</key><dict>\
                  <key>model</key><array><string>MacBookPro4,2</string>\
                  </array></dict>\
+                 <key>EnablePressuredExit</key><true/>\
+                 <key>BundleProgram</key>\
+                 <string>Contents/MacOS/other</string>\
+                 <key>SpawnConstraint</key><dict/>\
+                 <key>ExitTimeOut</key><integer>0</integer>\
                  </dict></plist>",
             );
         fs::write(&plist_path, &drifted).unwrap();
@@ -24516,6 +24768,25 @@ mod tests {
         assert!(!healed.contains("Sockets"), "{healed}");
         assert!(!healed.contains("MachServices"), "{healed}");
         assert!(!healed.contains("LimitLoadToHardware"), "{healed}");
+        assert!(
+            healed.contains("<key>EnableGlobbing</key><false/>"),
+            "{healed}"
+        );
+        assert!(
+            healed.contains("<key>LegacyTimers</key><false/>"),
+            "{healed}"
+        );
+        assert!(
+            healed.contains(
+                "<key>POSIXSpawnType</key><string>Standard</string>"
+            ),
+            "{healed}"
+        );
+        assert!(healed.contains("<key>Debug</key><true/>"), "{healed}");
+        assert!(!healed.contains("EnablePressuredExit"), "{healed}");
+        assert!(!healed.contains("BundleProgram"), "{healed}");
+        assert!(!healed.contains("SpawnConstraint"), "{healed}");
+        assert!(!healed.contains("ExitTimeOut"), "{healed}");
         assert_eq!(
             launchd_plist_drift(healed.as_bytes(), &m, &env.exe, None),
             LaunchdPlistDrift::Match
