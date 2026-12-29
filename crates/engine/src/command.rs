@@ -2502,6 +2502,80 @@ pub fn escape_text_middle_field(s: &str, round_trips: impl Fn(&str) -> bool) -> 
     standard
 }
 
+/// Escape a window/process title for a MIDDLE field of its command
+/// line (CLOSE/SWITCH/MOVE WINDOW, IF WINDOW EXISTS/IN FOCUS,
+/// IF PROCESS EXISTS, WAIT FOR / WAIT FOR PROCESS), where tail
+/// fields follow it.
+///
+/// The plain chain replaces only the first, non-overlapping
+/// `" : "`, so a title ending in the overlapping separator
+/// (`"a : :"`) is written `a :: :`, whose last colon merges into
+/// the following flag/mode field on reload and returns a
+/// different title (`a :: :`) — CLOSE WINDOW would close a
+/// window the macro never named. A title carrying both an
+/// overlapping separator and a literal `" :: "` (`"a : : :: b"`)
+/// likewise leaves the literal block for the loader to unescape.
+/// Both shapes load exactly from a hand-authored literal line
+/// through the tail anchoring, so a plain load/save cycle
+/// silently corrupted them.
+///
+/// When the standard encoding carries that hazard and does not
+/// reload exact, search the other encodings of the same title
+/// (each `" : "` written literally or as a `" :: "` block) for
+/// one the caller confirms reloads exact, like
+/// [`escape_text_middle_field`] does for clipboard text.
+/// Titles with no exact encoding (a bare literal `" :: "`, or a
+/// search past the bounds below) keep the standard encoding,
+/// exactly as before.
+pub fn escape_title_middle_field(s: &str, round_trips: impl Fn(&str) -> bool) -> String {
+    let standard = s.replace(" : ", " :: ");
+    if !standard.contains(" : ")
+        && !standard.ends_with(" :")
+        && crate::mcr::unescape_title(&standard) == s
+    {
+        return standard;
+    }
+    if round_trips(&standard) {
+        return standard;
+    }
+    let units: Vec<char> = s.chars().collect();
+    if units.len() > 512 {
+        return standard;
+    }
+    // Depth-first over the encoding choices, literal-first (the
+    // block-first greedy path is the standard encoding, already
+    // known not to reload exact). Bounded node budget: each
+    // leaf that unescapes to `s` costs the caller one parse.
+    let mut budget = 8192usize;
+    let mut stack: Vec<(usize, String)> = vec![(0, String::new())];
+    while let Some((i, mut candidate)) = stack.pop() {
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+        if i == units.len() {
+            if candidate != standard
+                && crate::mcr::unescape_title(&candidate) == s
+                && round_trips(&candidate)
+            {
+                return candidate;
+            }
+            continue;
+        }
+        if units.get(i..i + 3) == Some(&[' ', ':', ' ']) {
+            let mut blocked = candidate.clone();
+            blocked.push_str(" :: ");
+            stack.push((i + 3, blocked));
+            candidate.push(' ');
+            stack.push((i + 1, candidate));
+        } else {
+            candidate.push(units[i]);
+            stack.push((i + 1, candidate));
+        }
+    }
+    standard
+}
+
 /// [`escape_text`] for a text payload that is the LAST field of its
 /// command line (TYPE TEXT, MESSAGE BOX, IF MESSAGE).
 ///
@@ -2817,7 +2891,7 @@ pub fn raw_last_field(s: &str) -> String {
 }
 
 /// Whether a written MIDDLE field needs the sacrificial-tail form:
-/// the field text ends in `" :"` and carries no other `" : "`.
+/// the field text ends in `" :"` and carries no `" : "` anywhere.
 /// Such a value loads only from a line ending in the sacrificial
 /// `" :"` the loader strips (the strip merges the tail into the
 /// field and the following fields take their defaults), and
@@ -2826,11 +2900,14 @@ pub fn raw_last_field(s: &str) -> String {
 /// silently dropping its trailing colon. When every following
 /// field is at its load default, the writer instead omits them
 /// and ends the line with the sacrificial `" :"` again, which
-/// reloads the value exactly. A written field with an interior
-/// `" : "` besides the trailing one has no such form (the
-/// re-split would cut it earlier) and keeps the canonical tail.
+/// reloads the value exactly. A written field carrying a
+/// `" : "` — interior, or overlapping the trailing colon as in
+/// `a : :` — has no such form (the sacrificial line would
+/// re-split at that separator, truncating a raw OPEN FILE
+/// arguments / REPEAT prompt value) and keeps the canonical
+/// tail, which the tail anchoring reloads exact.
 pub fn middle_field_needs_sacrificial_tail(written: &str) -> bool {
-    written.ends_with(" :") && !written[..written.len() - 2].contains(" : ")
+    written.ends_with(" :") && !written.contains(" : ")
 }
 
 /// Port of `MacroCommand.Unescape` — inverse used by the parser:

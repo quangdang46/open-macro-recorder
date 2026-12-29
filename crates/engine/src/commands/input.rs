@@ -1615,6 +1615,7 @@ impl MacroCommand for SetClipboardCommand {
         if !self.prompt_for_value
             && self.prompt_text == "Please enter the text to store in clipboard:"
             && middle_field_needs_sacrificial_tail(&standard)
+            && crate::command::unescape_text(&standard) == self.stored_text()
         {
             return format!("SET CLIPBOARD : {standard} :");
         }

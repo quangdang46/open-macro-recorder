@@ -11,9 +11,10 @@
 use std::path::Path;
 
 use crate::command::{
-    caption_nul_can_never_match, escape_text_last_field, middle_field_needs_sacrificial_tail,
-    parse_integer, parse_integer_saturating, parse_unsigned_integer, raw_last_field,
-    window_caption_is_blank, CommandContext, CommandKind, MacroCommand, SharedCommand,
+    caption_nul_can_never_match, escape_text_last_field, escape_title_middle_field,
+    middle_field_needs_sacrificial_tail, parse_integer, parse_integer_saturating,
+    parse_unsigned_integer, raw_last_field, window_caption_is_blank, CommandContext, CommandKind,
+    MacroCommand, SharedCommand,
 };
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
@@ -775,11 +776,35 @@ impl MacroCommand for CloseWindowCommand {
     fn to_line(&self) -> String {
         let caption = escape_caption(&self.window_caption);
         // Caption ending in " :" (regex off is its load default):
-        // sacrificial form, or the canonical tail re-splits it.
-        if !self.treat_as_regex && middle_field_needs_sacrificial_tail(&caption) {
+        // sacrificial form, or the canonical tail re-splits it —
+        // unless the written form unescapes to a different
+        // caption (`a :: :` -> `a : :`), which the canonical
+        // tail below reloads exact instead.
+        if !self.treat_as_regex
+            && middle_field_needs_sacrificial_tail(&caption)
+            && crate::mcr::unescape_title(&caption) == self.window_caption
+        {
             return format!("CLOSE WINDOW : {caption} :");
         }
-        format!("CLOSE WINDOW : {caption} : {}", flag(self.treat_as_regex))
+        let line =
+            |caption: &str| format!("CLOSE WINDOW : {caption} : {}", flag(self.treat_as_regex));
+        let expected = crate::command::WindowCaptionDialogFields {
+            window_caption: self.window_caption.clone(),
+            treat_as_regex: self.treat_as_regex,
+        };
+        let caption = escape_title_middle_field(&self.window_caption, |candidate| {
+            crate::mcr::parse_commands(&line(candidate)).is_ok_and(|cmds| {
+                cmds.len() == 1
+                    && matches!(
+                        cmds[0]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .edit_dialog_fields(),
+                        Some(crate::command::EditDialogFields::WindowCaption(f)) if f == expected
+                    )
+            })
+        });
+        line(&caption)
     }
 
     // ---- EditCloseWindowForm dialog accessors (batch 2) ----
@@ -844,14 +869,39 @@ impl MacroCommand for SwitchToWindowCommand {
     fn to_line(&self) -> String {
         let caption = escape_caption(&self.window_caption);
         // Caption ending in " :" (regex off is its load default):
-        // sacrificial form, or the canonical tail re-splits it.
-        if !self.treat_as_regex && middle_field_needs_sacrificial_tail(&caption) {
+        // sacrificial form, or the canonical tail re-splits it —
+        // unless the written form unescapes to a different
+        // caption (`a :: :` -> `a : :`), which the canonical
+        // tail below reloads exact instead.
+        if !self.treat_as_regex
+            && middle_field_needs_sacrificial_tail(&caption)
+            && crate::mcr::unescape_title(&caption) == self.window_caption
+        {
             return format!("SWITCH TO WINDOW : {caption} :");
         }
-        format!(
-            "SWITCH TO WINDOW : {caption} : {}",
-            flag(self.treat_as_regex)
-        )
+        let line = |caption: &str| {
+            format!(
+                "SWITCH TO WINDOW : {caption} : {}",
+                flag(self.treat_as_regex)
+            )
+        };
+        let expected = crate::command::WindowCaptionDialogFields {
+            window_caption: self.window_caption.clone(),
+            treat_as_regex: self.treat_as_regex,
+        };
+        let caption = escape_title_middle_field(&self.window_caption, |candidate| {
+            crate::mcr::parse_commands(&line(candidate)).is_ok_and(|cmds| {
+                cmds.len() == 1
+                    && matches!(
+                        cmds[0]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .edit_dialog_fields(),
+                        Some(crate::command::EditDialogFields::WindowCaption(f)) if f == expected
+                    )
+            })
+        });
+        line(&caption)
     }
 
     // ---- EditSwitchToWindowForm dialog accessors (batch 2) ----
@@ -983,16 +1033,43 @@ impl MacroCommand for MoveWindowCommand {
         ]
     }
     fn to_line(&self) -> String {
-        format!(
-            "MOVE WINDOW : {} : {} : {} : {} : {} : {} : {}",
-            escape_caption(&self.window_caption),
-            flag(self.treat_as_regex),
-            self.state_code(),
-            self.rect.left,
-            self.rect.top,
-            self.rect.width(),
-            self.rect.height()
-        )
+        let line = |caption: &str| {
+            format!(
+                "MOVE WINDOW : {} : {} : {} : {} : {} : {} : {}",
+                caption,
+                flag(self.treat_as_regex),
+                self.state_code(),
+                self.rect.left,
+                self.rect.top,
+                self.rect.width(),
+                self.rect.height()
+            )
+        };
+        let expected = crate::command::MoveWindowDialogFields {
+            window_caption: self.window_caption.clone(),
+            treat_as_regex: self.treat_as_regex,
+            // The file state code normalizes any other stored
+            // state to normal on reload.
+            state: if matches!(self.state, 1 | 2) {
+                self.state
+            } else {
+                0
+            },
+            rect: self.rect,
+        };
+        let caption = escape_title_middle_field(&self.window_caption, |candidate| {
+            crate::mcr::parse_commands(&line(candidate)).is_ok_and(|cmds| {
+                cmds.len() == 1
+                    && matches!(
+                        cmds[0]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .edit_dialog_fields(),
+                        Some(crate::command::EditDialogFields::MoveWindow(f)) if f == expected
+                    )
+            })
+        });
+        line(&caption)
     }
 
     // ---- EditMoveWndForm dialog accessors (batch 2) ----

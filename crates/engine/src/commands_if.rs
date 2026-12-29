@@ -12,9 +12,9 @@
 use std::path::Path;
 
 use crate::command::{
-    escape_text, escape_text_last_field, escape_text_middle_field, fold_case_simple, like,
-    middle_field_needs_sacrificial_tail, raw_last_field, window_caption_is_blank, CommandContext,
-    CommandKind, MacroCommand,
+    escape_text, escape_text_last_field, escape_text_middle_field, escape_title_middle_field,
+    fold_case_simple, like, middle_field_needs_sacrificial_tail, raw_last_field,
+    window_caption_is_blank, CommandContext, CommandKind, MacroCommand,
 };
 use crate::commands::flow::skip_to_else_or_endif;
 use crate::dotnet_regex::{compile_user_regex, fancy_is_match_warned, UserRegex};
@@ -460,6 +460,7 @@ impl MacroCommand for IfClipboardCommand {
             && !self.contains
             && self.compare_type == ClipboardCompareType::Equals
             && middle_field_needs_sacrificial_tail(&standard)
+            && crate::command::unescape_text(&standard) == self.compared_text
         {
             return format!("IF CLIPBOARD EQUALS : {standard} :");
         }
@@ -669,15 +670,40 @@ impl MacroCommand for IfWindowExistsCommand {
         // regex flag into the wrong field.
         let caption = self.window_name.replace(" : ", " :: ");
         // Caption ending in " :" (regex off is its load default):
-        // sacrificial form, or the canonical tail re-splits it.
-        if !self.treat_as_regex && middle_field_needs_sacrificial_tail(&caption) {
+        // sacrificial form, or the canonical tail re-splits it —
+        // unless the written form unescapes to a different
+        // caption (`a :: :` -> `a : :`), which the canonical
+        // tail below reloads exact instead.
+        if !self.treat_as_regex
+            && middle_field_needs_sacrificial_tail(&caption)
+            && crate::mcr::unescape_title(&caption) == self.window_name
+        {
             return format!("IF WINDOW EXISTS : {caption} :");
         }
-        format!(
-            "IF WINDOW EXISTS : {} : {}",
-            caption,
-            flag(self.treat_as_regex)
-        )
+        let line = |caption: &str| {
+            format!(
+                "IF WINDOW EXISTS : {} : {}",
+                caption,
+                flag(self.treat_as_regex)
+            )
+        };
+        let expected = crate::command::WindowCaptionDialogFields {
+            window_caption: self.window_name.clone(),
+            treat_as_regex: self.treat_as_regex,
+        };
+        let caption = escape_title_middle_field(&self.window_name, |candidate| {
+            crate::mcr::parse_commands(&line(candidate)).is_ok_and(|cmds| {
+                cmds.len() == 1
+                    && matches!(
+                        cmds[0]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .edit_dialog_fields(),
+                        Some(crate::command::EditDialogFields::WindowCaption(f)) if f == expected
+                    )
+            })
+        });
+        line(&caption)
     }
     fn kind(&self) -> CommandKind {
         CommandKind::If
@@ -919,14 +945,36 @@ impl MacroCommand for IfWindowInFocusCommand {
     }
     fn to_line(&self) -> String {
         let caption = self.window_name.replace(" : ", " :: ");
-        if !self.treat_as_regex && middle_field_needs_sacrificial_tail(&caption) {
+        if !self.treat_as_regex
+            && middle_field_needs_sacrificial_tail(&caption)
+            && crate::mcr::unescape_title(&caption) == self.window_name
+        {
             return format!("IF WINDOW IN FOCUS : {caption} :");
         }
-        format!(
-            "IF WINDOW IN FOCUS : {} : {}",
-            caption,
-            flag(self.treat_as_regex)
-        )
+        let line = |caption: &str| {
+            format!(
+                "IF WINDOW IN FOCUS : {} : {}",
+                caption,
+                flag(self.treat_as_regex)
+            )
+        };
+        let expected = crate::command::WindowCaptionDialogFields {
+            window_caption: self.window_name.clone(),
+            treat_as_regex: self.treat_as_regex,
+        };
+        let caption = escape_title_middle_field(&self.window_name, |candidate| {
+            crate::mcr::parse_commands(&line(candidate)).is_ok_and(|cmds| {
+                cmds.len() == 1
+                    && matches!(
+                        cmds[0]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .edit_dialog_fields(),
+                        Some(crate::command::EditDialogFields::WindowCaption(f)) if f == expected
+                    )
+            })
+        });
+        line(&caption)
     }
     fn kind(&self) -> CommandKind {
         CommandKind::If
@@ -1014,14 +1062,36 @@ impl MacroCommand for IfProcessExistsCommand {
         // parser already reads it from field 2, so dropping it here
         // silently flipped regex matching off on save->load.
         let name = self.process_name.replace(" : ", " :: ");
-        if !self.treat_as_regex && middle_field_needs_sacrificial_tail(&name) {
+        if !self.treat_as_regex
+            && middle_field_needs_sacrificial_tail(&name)
+            && crate::mcr::unescape_title(&name) == self.process_name
+        {
             return format!("IF PROCESS EXISTS : {name} :");
         }
-        format!(
-            "IF PROCESS EXISTS : {} : {}",
-            name,
-            flag(self.treat_as_regex)
-        )
+        let line = |caption: &str| {
+            format!(
+                "IF PROCESS EXISTS : {} : {}",
+                caption,
+                flag(self.treat_as_regex)
+            )
+        };
+        let expected = crate::command::ProcessNameDialogFields {
+            process_name: self.process_name.clone(),
+            treat_as_regex: self.treat_as_regex,
+        };
+        let caption = escape_title_middle_field(&self.process_name, |candidate| {
+            crate::mcr::parse_commands(&line(candidate)).is_ok_and(|cmds| {
+                cmds.len() == 1
+                    && matches!(
+                        cmds[0]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .edit_dialog_fields(),
+                        Some(crate::command::EditDialogFields::ProcessName(f)) if f == expected
+                    )
+            })
+        });
+        line(&caption)
     }
     fn kind(&self) -> CommandKind {
         CommandKind::If

@@ -45,17 +45,20 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use openrecorder_engine::command::{
-    middle_field_needs_sacrificial_tail, parse_integer_saturating, DelayDialogFields,
-    EditDialogFields, KeyboardDialogFields, MacroCommand, MouseDialogFields, SharedCommand,
-    WaitForProcessDialogFields, WaitForUserDialogFields, WaitForWindowDialogFields,
+    middle_field_needs_sacrificial_tail, DelayDialogFields, EditDialogFields, IfClipDialogFields,
+    KeyboardDialogFields, MacroCommand, MouseDialogFields, RepeatDialogFields,
+    SetClipboardDialogFields, SharedCommand, WaitForProcessDialogFields, WaitForUserDialogFields,
+    WaitForWindowDialogFields,
 };
+use openrecorder_engine::commands::input::SetClipboardCommand;
+use openrecorder_engine::commands_if::IfClipboardCommand;
 use openrecorder_engine::commands_wait::{
-    wait_process_name_is_blank, wait_window_caption_is_blank,
+    wait_process_name_is_blank, wait_window_caption_is_blank, RepeatCommand,
 };
 use openrecorder_engine::primitives::{
     canonical_hotkey_vk, culture_contains, hotkey_chords_collide, is_unbound_key_name,
-    key_name_by_vk, keycode_escape_tail, vk_by_key_name, CoordinatesMode, HotkeyModifiers,
-    KeyboardEventType, MouseEventCodes,
+    key_name_by_vk, keycode_escape_tail, vk_by_key_name, ClipboardCompareType, CoordinatesMode,
+    HotkeyModifiers, KeyboardEventType, MouseEventCodes,
 };
 use openrecorder_engine::PlatformHost;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -406,21 +409,10 @@ pub(crate) fn preserved_trimmed_field(prev: &str, field: &str) -> SingleLineFiel
 /// from that form, so refusing it on an untouched OK trapped the
 /// dialog; the representability rejects below still run for a
 /// freshly typed spelling and whenever a sibling edit makes the
-/// tail non-default, which would re-split the value on reload.
-/// Each variant simulates its field's write -> load round trip
-/// under the sacrificial form, so a value that is also
-/// unrepresentable another way (a literal `" :: "`, `"{#crlf#}"`)
-/// is not exempted.
+/// tail non-default, which would re-split the value on reload
+/// (the OPEN FILE filename, which has no anchor before it).
 pub(crate) fn raw_trailing_colon_preservable(stored: &str) -> bool {
     middle_field_needs_sacrificial_tail(stored)
-}
-
-/// [`raw_trailing_colon_preservable`] for an escaped text field
-/// (SET CLIPBOARD / IF CLIPBOARD).
-pub(crate) fn escaped_trailing_colon_preservable(stored: &str) -> bool {
-    let written = openrecorder_engine::escape_text(stored);
-    middle_field_needs_sacrificial_tail(&written)
-        && openrecorder_engine::unescape_text(&written) == stored
 }
 
 /// Reject text a raw (non-escaped) `.mcr` field cannot represent.
@@ -506,127 +498,193 @@ pub(crate) fn reject_last_field_separator(stored: &str) -> Result<(), DialogReje
     Ok(())
 }
 
-/// Reject REPEAT prompt text the raw middle field cannot represent.
-/// The loader anchors the random flag / upper limit to the last two
-/// fields and re-joins the prompt between them, so most interior
-/// `" : "` (and a lone `":"`) round-trip exactly. Two shapes do not:
-///
-/// - a trailing `" :"` merges with the following separator into an
-///   extra empty field and reloads with a trailing space instead
-///   (a preserved one with the random tail at its load defaults
-///   is exempted by the caller — the writer's sacrificial form
-///   carries it);
-/// - a prompt whose first separator is followed by a flag-like
-///   segment (`"How many : 1"`, `"x : 0 : 5"`) mimics a canonical
-///   tail: the loader's positional fields then already look like
-///   the random flag / upper limit pair, so it resolves the line
-///   positionally — the prompt is cut at the separator and the
-///   random mode flips to whatever the prompt tail spelled (a
-///   prompt-mode REPEAT reloads as random, a random REPEAT as
-///   fixed). The same line could equally be a canonical tail plus
-///   trailing extra fields, which the loader deliberately ignores,
-///   so no parser rule can honour both readings; like the other
-///   raw-field checks, the dialog refuses the spelling up front.
-///   A value loaded from disk never trips the tail-mimic shape:
-///   it is the re-join of a line the loader already resolved, so
-///   its first separator segment cannot mimic the tail (or it
-///   would have been cut).
-pub(crate) fn reject_repeat_prompt_unrepresentable(stored: &str) -> Result<(), DialogReject> {
-    if stored.ends_with(" :") {
-        return Err(DialogReject::Message(
-            "This text cannot end with \" :\" — the macro file format would cut it off when the macro is saved and reloaded. Please change it (for example, add a trailing space).",
-        ));
-    }
-    let mut segments = stored.split(" : ");
-    let _head = segments.next();
-    if let Some(second) = segments.next() {
-        // Positional tail check in the loader: fields[5] is this
-        // segment, fields[6] is the next segment — or, with only
-        // one separator, the written random flag itself, which is
-        // always an integer. The mimic therefore needs a flag-like
-        // second segment and (past one separator) an integer third.
-        let mimics_tail = matches!(second, "0" | "1")
-            && match segments.next() {
-                None => true,
-                Some(third) => parse_integer_saturating(third).is_some(),
-            };
-        if mimics_tail {
-            return Err(DialogReject::Message(
-                "This text cannot contain \" : 0\" or \" : 1\" here — the macro file format would read that part as the repeat settings when the macro is saved and reloaded, cutting the text off and changing the repeat mode. Please change it (for example, write \"0/1\" or add a word after the colon).",
-            ));
-        }
-    }
-    Ok(())
+/// Whether `cmd`'s written line reloads as exactly the fields
+/// `matches` accepts — the engine writer/loader round trip the
+/// representability rejects below judge by, run on the real
+/// command so the tail being stored (flag/prompt/compare/random)
+/// is part of the verdict instead of a sentinel.
+fn written_line_reloads_exact(
+    cmd: &dyn MacroCommand,
+    matches: impl Fn(&EditDialogFields) -> bool,
+) -> bool {
+    let line = cmd.to_line();
+    openrecorder_engine::mcr::parse_commands(&format!("{line}\n")).is_ok_and(|cmds| {
+        cmds.len() == 1
+            && cmds[0]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .edit_dialog_fields()
+                .is_some_and(|fields| matches(&fields))
+    })
 }
 
-/// Reject text an ESCAPED `.mcr` MIDDLE field (IF CLIPBOARD,
-/// SET CLIPBOARD text; the escaped last fields TYPE TEXT,
+/// Reject REPEAT prompt text the raw middle field cannot
+/// represent under the random tail being stored. The loader
+/// anchors the random flag / upper limit to the last two fields
+/// and re-joins the prompt between them, and a trailing `" :"`
+/// merges its colon into the flag field (`prompt : : 1 : 5`
+/// splits to `prompt`, `: 1`, `5`), which the loader returns to
+/// the prompt — so an interior `" : "`, a trailing `" :"` (at
+/// the sacrificial default tail and at a canonical one), and a
+/// lone `":"` all round-trip exactly. What still corrupts is a
+/// prompt whose first separator is followed by a flag-like
+/// segment (`"How many : 1"`, `"x : 0 : 5"`, and the same with
+/// a trailing colon, `"x : 1 : 5 :"`): the loader's positional
+/// fields then already look like the random flag / upper limit
+/// pair, so it resolves the line positionally — the prompt is
+/// cut at the separator and the random mode flips to whatever
+/// the prompt tail spelled. The same line could equally be a
+/// canonical tail plus trailing extra fields, which the loader
+/// deliberately ignores, so no parser rule can honour both
+/// readings; like the other raw-field checks, the dialog
+/// refuses the spelling up front. The verdict is the exact
+/// write -> load round trip of a REPEAT carrying this prompt
+/// and tail, so a near-miss the re-join carries (`"x : 1 :"`,
+/// where the merged colon field breaks the positional pair)
+/// stays accepted. Callers pass the exact value that will be
+/// stored.
+pub(crate) fn reject_repeat_prompt_unrepresentable(
+    stored: &str,
+    random_number_repeats: bool,
+    random_repeats_upper_limit: i64,
+) -> Result<(), DialogReject> {
+    // No separator and no trailing colon: the prompt is one raw
+    // field and reloads verbatim whatever the tail.
+    if !stored.contains(" : ") && !stored.ends_with(" :") && !stored.contains(['\r', '\n']) {
+        return Ok(());
+    }
+    let mut cmd = RepeatCommand::new();
+    cmd.set_random_number_repeats(random_number_repeats);
+    cmd.random_repeats_upper_limit = random_repeats_upper_limit;
+    cmd.prompt_text = stored.to_string();
+    let expected = RepeatDialogFields {
+        repeat_count: 0,
+        prompt_number_repeats: false,
+        clipboard_number_repeats: false,
+        prompt_text: stored.to_string(),
+        random_number_repeats,
+        random_repeats_upper_limit,
+    };
+    if written_line_reloads_exact(
+        &cmd,
+        |fields| matches!(fields, EditDialogFields::Repeat(f) if *f == expected),
+    ) {
+        Ok(())
+    } else {
+        Err(DialogReject::Message(
+            "This text cannot contain \" : 0\" or \" : 1\" here — the macro file format would read that part as the repeat settings when the macro is saved and reloaded, cutting the text off and changing the repeat mode. Please change it (for example, write \"0/1\" or add a word after the colon).",
+        ))
+    }
+}
+
+/// Reject text an ESCAPED `.mcr` MIDDLE field (SET CLIPBOARD /
+/// IF CLIPBOARD text; the escaped last fields TYPE TEXT,
 /// MESSAGE BOX and IF MESSAGE use
 /// [`reject_escaped_last_field_unrepresentable`]) cannot
-/// represent, even though the escape chain handles
-/// the common cases (`" : "` writes as `" :: "`, a line break as
-/// `"{#crlf#}"`).
+/// represent under the tail being stored.
 ///
-/// Some stored shapes still corrupt silently on save/reload:
-/// a trailing `" :"` (in a middle field it merges with the
-/// following separator into an extra empty field, shifting every
-/// field after it — `escape_text` needs a trailing space to write
-/// `" :: "`; a lone `":"`, by contrast, re-splits to itself in a
-/// middle field and is representable exactly), a literal `" :: "`
-/// (the loader's unescape reads it back as `" : "`), a literal
-/// `"{#crlf#}"` (read back as a line break), and the overlapping
-/// `" : : "`: the escape replaces only the first, non-overlapping
-/// `" : "`, leaving a residual separator in the written field
-/// (`"a : : b"` writes `"a :: : b"`), which re-splits on load,
-/// truncating the text and shifting every field after it. No
-/// alternative encoding exists without changing what existing
-/// files containing those spellings mean, so — like the
-/// raw-field checks above — the dialog refuses them up front.
-/// Callers pass the exact value that will be stored.
+/// The escape chain handles the common cases (`" : "` writes as
+/// `" :: "`, a line break as `"{#crlf#}"`), the loader returns
+/// a trailing `" :"`'s merged colon to the text at a canonical
+/// tail (the writer's sacrificial form carries it at the load
+/// defaults), and for the overlapping `" : : "` the writer
+/// searches the other encodings of the same text for one
+/// verified to parse back with the flag tail intact — so
+/// `"foo :"`, `"a : : b"` and `"a : : 1"` are all exact and
+/// must be enterable. What still corrupts: a literal `" :: "`
+/// with no exact encoding (a bare `"a :: b"` unescapes to
+/// `"a : b"`), a literal `"{#crlf#}"` (read back as a line
+/// break), and any spelling whose exact encoding the writer's
+/// bounded search cannot reach. No alternative encoding exists
+/// for those without changing what existing files containing
+/// the spellings mean, so — like the raw-field checks above —
+/// the dialog refuses them up front.
 ///
-/// The separator shapes are decided by simulating the exact
-/// write -> split -> unescape round trip against a sentinel tail
-/// (like [`reject_caption_unrepresentable`]) instead of
-/// substring-matching: `"a : :: b"` contains `" :: "` yet
-/// round-trips (it writes `"a :: :: b"`, whose first `" :: "`
-/// unescapes back), while `"a : : b"` corrupts despite
-/// containing no `" :: "` at all. A value loaded from disk passes
-/// except for a trailing `" :"` loaded from the sacrificial line
-/// ending, which callers exempt while the tail stays at its load
-/// defaults (see [`escaped_trailing_colon_preservable`]), so this
-/// never traps an unchanged command. The sentinel makes the
-/// field a middle one, so the simulation itself accepts the
-/// lone `":"` that a last field could not carry before the
-/// sacrificial-suffix writer.
-pub(crate) fn reject_escaped_field_unrepresentable(stored: &str) -> Result<(), DialogReject> {
-    if stored.ends_with(" :") {
-        return Err(DialogReject::Message(
-            "This text cannot end with \" :\" — the macro file format would cut it off when the macro is saved and reloaded. Please change it (for example, add a trailing space).",
-        ));
-    }
+/// The verdict is the exact write -> load round trip of the
+/// real command carrying this text and tail
+/// ([`written_line_reloads_exact`]) instead of substring
+/// matching against a sentinel: representability depends on
+/// the tail actually stored (the SET CLIPBOARD prompt after
+/// the flag, the IF CLIPBOARD NOT/compare pair), and a value
+/// loaded from disk passes at its own tail, so this never
+/// traps an unchanged command. Callers pass the exact value
+/// that will be stored.
+fn reject_clipboard_text_unrepresentable(
+    stored: &str,
+    cmd: &dyn MacroCommand,
+    matches: impl Fn(&EditDialogFields) -> bool,
+) -> Result<(), DialogReject> {
     if stored.contains("{#crlf#}") {
         return Err(DialogReject::Message(
             "This text cannot contain \"{#crlf#}\" — the macro file format uses that spelling to store a line break, so it would change when the macro is saved and reloaded. Please change it.",
         ));
     }
+    // Fast path: the standard encoding is a single field that
+    // unescapes back to the stored text, so the positional
+    // flag field and the tail after it reload untouched.
     let escaped = openrecorder_engine::escape_text(stored);
-    let line = format!("TEXT : {escaped} : 1");
-    let mut fields = line.split(" : ");
-    let round_trips = matches!(
-        (fields.next(), fields.next(), fields.next(), fields.next()),
-        (Some("TEXT"), Some(field), Some("1"), None)
-            if field.replace("{#crlf#}", "\r\n").replace(" :: ", " : ") == stored
-    );
-    if round_trips {
+    if !escaped.contains(" : ")
+        && !escaped.ends_with(" :")
+        && openrecorder_engine::unescape_text(&escaped) == stored
+    {
+        return Ok(());
+    }
+    if written_line_reloads_exact(cmd, matches) {
         Ok(())
     } else {
         Err(DialogReject::Message(
-            "This text cannot contain \" :: \" or \" : : \" — the macro file format uses \" :: \" to store \" : \", so those spellings would change or be cut off when the macro is saved and reloaded. Please remove one of the colons or the surrounding spaces.",
+            "This text cannot be stored exactly — the macro file format uses \" :: \" to store \" : \", so this spelling would change or be cut off when the macro is saved and reloaded. Please remove one of the colons or the surrounding spaces.",
         ))
     }
 }
 
-/// [`reject_escaped_field_unrepresentable`] for an escaped LAST
+/// [`reject_clipboard_text_unrepresentable`] for SET CLIPBOARD,
+/// judged with the prompt text that will follow the flag.
+pub(crate) fn reject_set_clipboard_text_unrepresentable(
+    stored: &str,
+    prompt_text: &str,
+) -> Result<(), DialogReject> {
+    let mut cmd = SetClipboardCommand::new(stored);
+    cmd.prompt_text = prompt_text.to_string();
+    let expected = SetClipboardDialogFields {
+        text: stored.to_string(),
+        prompt_for_value: false,
+        prompt_text: prompt_text.to_string(),
+    };
+    reject_clipboard_text_unrepresentable(
+        stored,
+        &cmd,
+        |fields| matches!(fields, EditDialogFields::SetClipboard(f) if *f == expected),
+    )
+}
+
+/// [`reject_clipboard_text_unrepresentable`] for IF CLIPBOARD,
+/// judged with the NOT/compare tail that will follow the text.
+pub(crate) fn reject_if_clipboard_text_unrepresentable(
+    stored: &str,
+    not_equals: bool,
+    compare_type: ClipboardCompareType,
+) -> Result<(), DialogReject> {
+    let cmd = IfClipboardCommand {
+        compared_text: stored.to_string(),
+        contains: compare_type == ClipboardCompareType::Contains,
+        not_equals,
+        compare_type,
+    };
+    let expected = IfClipDialogFields {
+        compared_text: stored.to_string(),
+        not_equals,
+        contains: compare_type == ClipboardCompareType::Contains,
+        compare_type,
+    };
+    reject_clipboard_text_unrepresentable(
+        stored,
+        &cmd,
+        |fields| matches!(fields, EditDialogFields::IfClip(f) if *f == expected),
+    )
+}
+
+/// The clipboard rejects above, for an escaped LAST
 /// field whose loader re-joins the split tail before unescaping
 /// (TYPE TEXT, MESSAGE BOX, IF MESSAGE). The re-join makes the
 /// overlapping " : : " representable — it writes "a :: : b", splits
