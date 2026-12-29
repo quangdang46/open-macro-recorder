@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  1710c35f, targeted green `-j1` flock on merged head:
+  engine lib single_instance:: 45/0, app lib file_assoc
+  31/0; both slices fail-first): single-instance lock
+  file/dir/held marker were created group/other-readable,
+  so another local user could flock the read-only fd and
+  block every launch as AlreadyRunning; entries are now
+  owner-only (0600/0700) with best-effort tightening of
+  legacy wide-open entries through the locked fd after
+  identity re-check (symlink targets never chmod-ed).
+  Linux desktop entry re-registration rewrote
+  OpenMacroRecorder.desktop wholesale on every launch,
+  wiping menu-editor customisation; it now merges over
+  the existing entry (Type/Exec/MimeType heal, user
+  keys/groups/comments and extra MIME types preserved,
+  Hidden/DBusActivatable/TryExec dropped, idempotent).
+  Residuals: config dir still traversable, other-owned
+  pre-planted lock entry, unreadable/oversized desktop
+  entry falls back to canonical rewrite, concurrent
+  menu-editor edit race, real Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   18f10391, targeted green `-j1` flock on merged head:
   app lib compile_ 48/0, engine lib settings_store::
   178/0; both slices fail-first): the JSON store writer
