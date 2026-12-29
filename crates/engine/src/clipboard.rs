@@ -569,7 +569,23 @@ fn restore_or_warn(
         host.queue_backend_warning(key, msg);
         return;
     }
-    if restore(snapshot, host) {
+    // The restore write itself is contained the same way: a
+    // fault inside it (backend panic mid-write, after the
+    // snapshot was consumed) is a failed restore, not a new
+    // command error. Uncontained it unwound out of the dance
+    // on the normal path — turning a landed paste into a
+    // command error with the typed text left in place and no
+    // restore-failed warning — and on the unwind paths the
+    // guard's containment swallowed it silently, masking the
+    // loss behind the original fault. Whether the fault
+    // landed before or after the write took effect is
+    // unknowable here, so it warns like a `false` return
+    // (whose message already says the clipboard *may* no
+    // longer hold the previous contents) and never re-arms.
+    let restored =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| restore(snapshot, host)))
+            .unwrap_or(false);
+    if restored {
         for (key, msg) in clipboard_loss_warnings() {
             host.forget_backend_warning(key, &msg);
         }
@@ -1982,6 +1998,10 @@ mod tests {
         /// formats) fails and leaves the current contents in
         /// place.
         restore_fails: AtomicBool,
+        /// When set, the next fallible snapshot restore (text
+        /// or formats) panics before applying anything — a
+        /// backend fault inside the restore write itself.
+        panic_on_restore: AtomicBool,
         /// When set, the capped all-formats snapshot reports
         /// `TooLarge` (a clipboard whose formats together pass
         /// the cap, whatever the text channel holds).
@@ -2049,6 +2069,7 @@ mod tests {
                 fail_send_key_checked: Mutex::new(Vec::new()),
                 clear_fails: AtomicBool::new(false),
                 restore_fails: AtomicBool::new(false),
+                panic_on_restore: AtomicBool::new(false),
                 formats_too_large: AtomicBool::new(false),
                 formats_partial: AtomicBool::new(false),
                 text_too_large: AtomicBool::new(false),
@@ -2114,6 +2135,10 @@ mod tests {
         }
         fn restore_fails(self) -> Self {
             self.restore_fails.store(true, Ordering::Relaxed);
+            self
+        }
+        fn panic_on_restore(self) -> Self {
+            self.panic_on_restore.store(true, Ordering::Relaxed);
             self
         }
         fn formats_too_large(self) -> Self {
@@ -2395,6 +2420,9 @@ mod tests {
         }
         fn clipboard_try_restore_text(&self, text: &str) -> bool {
             self.log.lock().unwrap().push(format!("set_text({text})"));
+            if self.panic_on_restore.swap(false, Ordering::Relaxed) {
+                panic!("backend fault in restore write");
+            }
             if self.restore_fails.load(Ordering::Relaxed) {
                 return false;
             }
@@ -2404,6 +2432,9 @@ mod tests {
         }
         fn clipboard_try_restore_formats(&self, snapshot: Box<dyn Any + Send>) -> bool {
             self.log.lock().unwrap().push("restore_formats".to_string());
+            if self.panic_on_restore.swap(false, Ordering::Relaxed) {
+                panic!("backend fault in restore write");
+            }
             if self.restore_fails.load(Ordering::Relaxed) {
                 return false;
             }
@@ -2949,6 +2980,79 @@ mod tests {
             assert!(!warnings[0].1.contains("typed"));
             assert!(!warnings[0].1.contains("keep"));
         }
+    }
+
+    #[test]
+    fn type_text_restore_write_panic_warns_instead_of_propagating() {
+        // A backend fault inside the restore write itself (not
+        // a `false` return) unwound straight out of the dance
+        // on the normal path: the paste had already landed, so
+        // a successful TYPE TEXT turned into a command error,
+        // the typed text stayed on the clipboard, and no
+        // restore-failed warning was queued. The fault is a
+        // failed restore like any other: contain it, keep the
+        // typed text where the fault left it, warn once —
+        // for the text restore, the all-formats restore
+        // (whose snapshot the fault consumes), and the
+        // oversize snapshot's fallback-text restore (which
+        // warns under its snapshot-loss key).
+        for (host, key) in [
+            (
+                MockHost::new(false).with_text("keep").panic_on_restore(),
+                "type-text-clipboard-restore-failed",
+            ),
+            (
+                MockHost::new(true).with_text("keep").panic_on_restore(),
+                "type-text-clipboard-restore-failed",
+            ),
+            (
+                MockHost::new(true)
+                    .with_text("keep")
+                    .formats_too_large()
+                    .panic_on_restore(),
+                "type-text-clipboard-snapshot-too-large",
+            ),
+        ] {
+            let mut playback = MockPlayback::running();
+            type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
+            let entries = host.entries();
+            assert!(
+                entries.iter().any(|e| e == "keybd_event(86,KeyDown)"),
+                "paste chord must fire: {entries:?}"
+            );
+            assert_eq!(host.text.lock().unwrap().clone(), "typed");
+            let warnings = host.warnings();
+            assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+            assert_eq!(warnings[0].0, key);
+            assert!(!warnings[0].1.contains("typed"));
+            assert!(!warnings[0].1.contains("keep"));
+        }
+    }
+
+    #[test]
+    fn type_text_restore_write_panic_does_not_mask_original_fault() {
+        // Double fault: the text producer panics after the
+        // clear, and the restore write on the unwind path
+        // faults too. The restore fault was contained by the
+        // producer path's catch, so the original error
+        // propagated — but the loss was silent: the cleared
+        // state stayed and no restore-failed warning queued.
+        // The original fault must still propagate unchanged,
+        // and the failed restore must warn.
+        let host = MockHost::new(false).with_text("keep").panic_on_restore();
+        let mut playback = MockPlayback::running();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            type_text_via_clipboard(|| panic!("producer boom"), &host, &mut playback);
+        }));
+        let payload = r.expect_err("producer panic must propagate");
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("producer boom")
+        );
+        assert_eq!(host.text.lock().unwrap().clone(), "");
+        let warnings = host.warnings();
+        assert_eq!(warnings.len(), 1, "warnings {warnings:?}");
+        assert_eq!(warnings[0].0, "type-text-clipboard-restore-failed");
     }
 
     #[test]
