@@ -22,7 +22,7 @@
 //!   (W3-M8/F4). "Identical" is semantic, not byte-wise
 //!   ([`launchd_plist_drift`]): a plist rewritten by `plutil` or edited
 //!   by hand — key order, indentation, entity/CDATA spellings, extra
-//!   user keys such as `WorkingDirectory`/`RunAtLoad` — is left exactly
+//!   user keys such as `WorkingDirectory` — is left exactly
 //!   as it stands while the fields this app owns still match, and a
 //!   user-added `Disabled` is never healed back on at startup; an
 //!   explicit re-schedule does clear both that key and a proven
@@ -7554,7 +7554,7 @@ impl ScheduledMacros {
         // "Identical" is semantic ([`plist_owned_matches`]), not
         // byte-wise: a plist `plutil` reformatted or the user edited
         // (key order, indentation, entity/CDATA spellings, extra
-        // keys such as `WorkingDirectory`/`RunAtLoad`/
+        // keys such as `WorkingDirectory`/
         // `EnvironmentVariables`) whose app-owned fields still match
         // is left byte-for-byte as it stands — rewriting it would
         // silently delete the user's keys and reset the interval
@@ -7614,7 +7614,7 @@ impl ScheduledMacros {
         // agent being re-enabled) still preserves the user's extra
         // top-level keys verbatim: they are outside this app's
         // scope, and healing the schedule must not delete a
-        // `WorkingDirectory`/`EnvironmentVariables`/`KeepAlive` the
+        // `WorkingDirectory`/`EnvironmentVariables` the
         // user added on purpose. App-owned keys and `Disabled` are
         // replaced by the canonical registration (a proven-inert
         // activation/restriction spelling is preserved with the
@@ -10784,8 +10784,8 @@ fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
 // The launchd plist is a user-visible file other tools rewrite:
 // `plutil -convert xml1` reindents and may reorder keys, editors
 // respell entities, and users add keys this app does not own
-// (`WorkingDirectory`, `EnvironmentVariables`, `RunAtLoad`,
-// `KeepAlive`, `Disabled`, ...). A byte-compare against the
+// (`WorkingDirectory`, `EnvironmentVariables`, `Disabled`,
+// ...). A byte-compare against the
 // canonical registration reads every one of those as drift and
 // "heals" by rewriting the file — deleting the user's keys,
 // re-enabling a disabled agent, and resetting the `StartInterval`
@@ -10794,8 +10794,8 @@ fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
 // difference in a field this app owns (`Label`,
 // `ProgramArguments`, `StartCalendarInterval`/`StartInterval`, and
 // the absence of a competing `Program`, an extra launch or
-// demand-activation trigger such as `WatchPaths`/`Sockets`/
-// `LaunchEvents`, or a
+// demand-activation trigger such as `RunAtLoad`/`KeepAlive`/
+// `WatchPaths`/`Sockets`/`LaunchEvents`, or a
 // load restriction that can keep the agent from loading) is
 // drift; a disabled agent is user intent; anything unparseable
 // (garbage, a binary plist, an oversized file) is unknown and
@@ -10814,12 +10814,20 @@ const LAUNCHD_PLIST_PROBE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// [`plist_activation_or_restriction_is_inert`]) is preserved
 /// like a user key, while an activating/restricting spelling is
 /// drift and is dropped.
-const LAUNCHD_OWNED_KEYS: [&str; 17] = [
+const LAUNCHD_OWNED_KEYS: [&str; 19] = [
     "Label",
     "Program",
     "ProgramArguments",
     "StartCalendarInterval",
     "StartInterval",
+    // Load/respawn activation: `RunAtLoad` fires the macro once
+    // at every load/login and `KeepAlive` respawns it after it
+    // exits, both outside the calendar/interval schedule — the
+    // same unscheduled firing as the extra triggers below. Only
+    // the `false` spelling is inert (see
+    // [`plist_activation_or_restriction_is_inert`]).
+    "RunAtLoad",
+    "KeepAlive",
     // Extra launch triggers: beside the canonical calendar /
     // interval trigger these fire the macro at unscheduled
     // times (a watched path changes, a queue directory becomes
@@ -10956,7 +10964,10 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
 /// proven inert — it neither activates the job nor restricts
 /// where it loads — as opposed to drift. `None` for keys outside
 /// that family. Only the spellings launchd documents as
-/// advertising/restricting nothing count: an empty `Sockets`
+/// advertising/restricting nothing count: `RunAtLoad`/
+/// `KeepAlive` as `false` (a `KeepAlive` condition dict
+/// restarts on the exits it names, so no dict spelling is
+/// proven inert), an empty `Sockets`
 /// dict, a `MachServices` dict whose entries are all `false`
 /// (an entry must be true or a dict to be advertised), a
 /// `LaunchEvents` dict whose event streams are all empty
@@ -10973,6 +10984,7 @@ fn plist_last_value<'a>(entries: &'a [PlistEntry], key: &str) -> Option<&'a Plis
 /// calendar trigger.
 fn plist_activation_or_restriction_is_inert(key: &str, value: &PlistValue) -> Option<bool> {
     let inert = match key {
+        "RunAtLoad" | "KeepAlive" => matches!(value, PlistValue::Bool(false)),
         "Sockets" => matches!(value, PlistValue::Dict(dict) if dict.is_empty()),
         "MachServices" => matches!(
             value,
@@ -11042,7 +11054,9 @@ fn plist_owned_matches(entries: &[PlistEntry], canonical: &[PlistEntry]) -> bool
         return false;
     }
     // Demand activation and load restrictions are drift the
-    // same way, unless the spelling is proven inert: a
+    // same way, unless the spelling is proven inert:
+    // `RunAtLoad` fires it at load/login and `KeepAlive`
+    // respawns it after exit, a
     // `Sockets`/`MachServices` entry fires the macro on a
     // connection/lookup, a `LaunchEvents` entry on a matching
     // event, and a restricting `LimitLoad*` value
@@ -11142,9 +11156,10 @@ fn plist_calendar_matches(got: &PlistValue, want: &PlistValue) -> bool {
 /// own formatting survive). App-owned keys and `Disabled` are not
 /// preserved — the canonical registration replaces them — except
 /// a sole proven-inert demand-activation/load-restriction entry
-/// (an `Aqua`-only session restriction, an empty `Sockets`
-/// dict): it changes nothing about when the macro fires, so
-/// healing an unrelated drift must not delete it. A duplicated
+/// (`RunAtLoad=false`, an `Aqua`-only session restriction, an
+/// empty `Sockets` dict): it changes nothing about when the
+/// macro fires, so healing an unrelated drift must not delete
+/// it. A duplicated
 /// such key is dropped whole, like any duplicated app-owned
 /// key, so the healed plist converges instead of re-reading as
 /// drift at the next startup.
@@ -23260,7 +23275,7 @@ mod tests {
 	<key>RunAtLoad</key>
 	<false/>
 	<key>KeepAlive</key>
-	<dict><key>SuccessfulExit</key><false/></dict>
+	<false/>
 	<key>EnvironmentVariables</key>
 	<dict><key>PATH</key><string>/usr/bin</string></dict>
 </dict>
@@ -23302,7 +23317,9 @@ mod tests {
         );
 
         // Inert/default spellings of the activation and
-        // load-restricting keys are not drift: an empty
+        // load-restricting keys are not drift:
+        // `RunAtLoad`/`KeepAlive` as `false` fire/respawn
+        // nothing, an empty
         // `Sockets`/`MachServices` advertises nothing (a
         // `MachServices` entry must be true or a dict to be
         // advertised), a `LaunchEvents` dict with only empty
@@ -23312,6 +23329,8 @@ mod tests {
         // nothing away, and empty `LimitLoadFrom*` lists exclude
         // nothing.
         for (name, extra) in [
+            ("RunAtLoad false", "<key>RunAtLoad</key><false/>"),
+            ("KeepAlive false", "<key>KeepAlive</key><false/>"),
             ("empty Sockets", "<key>Sockets</key><dict/>"),
             ("empty MachServices", "<key>MachServices</key><dict/>"),
             (
@@ -23408,6 +23427,49 @@ mod tests {
                 canonical.replace(
                     "</dict></plist>",
                     "<key>StartOnMount</key><true/></dict></plist>",
+                ),
+            ),
+            // `RunAtLoad` fires the macro once at every load/login
+            // and `KeepAlive` respawns it after it exits — both
+            // unscheduled firings beside the canonical trigger.
+            // Only the `false` spelling (above) is inert: a
+            // `KeepAlive` condition dict restarts on the exits it
+            // names (`SuccessfulExit=false` on unsuccessful ones),
+            // and a non-boolean spelling is not proven inert.
+            (
+                "extra RunAtLoad",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>RunAtLoad</key><true/></dict></plist>",
+                ),
+            ),
+            (
+                "extra KeepAlive",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>KeepAlive</key><true/></dict></plist>",
+                ),
+            ),
+            (
+                "KeepAlive SuccessfulExit false",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>KeepAlive</key><dict>\
+                     <key>SuccessfulExit</key><false/></dict></dict></plist>",
+                ),
+            ),
+            (
+                "KeepAlive empty dict",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>KeepAlive</key><dict/></dict></plist>",
+                ),
+            ),
+            (
+                "RunAtLoad not a bool",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>RunAtLoad</key><integer>1</integer></dict></plist>",
                 ),
             ),
             // Demand-activation keys fire the macro when a socket
@@ -23689,7 +23751,7 @@ mod tests {
             .replace(
                 "</dict></plist>",
                 "<key>WorkingDirectory</key><string>/tmp</string>\
-                 <key>RunAtLoad</key><true/>\
+                 <key>RunAtLoad</key><false/>\
                  <key>LimitLoadToSessionType</key><string>Aqua</string>\
                  <key>LaunchEvents</key><dict>\
                  <key>com.apple.notifyd.matching</key><dict/></dict>\
@@ -23737,7 +23799,7 @@ mod tests {
             healed.contains("<key>WorkingDirectory</key><string>/tmp</string>"),
             "{healed}"
         );
-        assert!(healed.contains("<key>RunAtLoad</key><true/>"), "{healed}");
+        assert!(healed.contains("<key>RunAtLoad</key><false/>"), "{healed}");
         assert!(
             healed.contains(
                 "<key>LimitLoadToSessionType</key><string>Aqua</string>"
@@ -23779,6 +23841,35 @@ mod tests {
         store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
         let rehealed = fs::read_to_string(&plist_path).unwrap();
         assert!(!rehealed.contains("LaunchEvents"), "{rehealed}");
+        assert!(
+            rehealed.contains("<key>WorkingDirectory</key><string>/tmp</string>"),
+            "{rehealed}"
+        );
+        assert_eq!(
+            launchd_plist_drift(rehealed.as_bytes(), &m, &env.exe, None),
+            LaunchdPlistDrift::Match
+        );
+
+        // Activating `RunAtLoad`/`KeepAlive` alone is proven
+        // drift the same way: the next write heals both away
+        // (they fire/respawn the macro outside the schedule)
+        // instead of preserving them as user keys, while the
+        // genuine user keys beside them survive.
+        let respawning = rehealed
+            .replace(
+                "<key>RunAtLoad</key><false/>",
+                "<key>RunAtLoad</key><true/>",
+            )
+            .replace(
+                "</dict></plist>",
+                "<key>KeepAlive</key><true/></dict></plist>",
+            );
+        assert_ne!(respawning, rehealed);
+        fs::write(&plist_path, &respawning).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
+        let rehealed = fs::read_to_string(&plist_path).unwrap();
+        assert!(!rehealed.contains("RunAtLoad"), "{rehealed}");
+        assert!(!rehealed.contains("KeepAlive"), "{rehealed}");
         assert!(
             rehealed.contains("<key>WorkingDirectory</key><string>/tmp</string>"),
             "{rehealed}"
@@ -23991,10 +24082,11 @@ mod tests {
             "{healed}"
         );
 
-        // A matching plist with another user key: no churn.
+        // A matching plist with another user key (the inert
+        // `RunAtLoad=false` spelling): no churn.
         let variant = healed.replace(
             "</dict></plist>",
-            "<key>RunAtLoad</key><true/></dict></plist>",
+            "<key>RunAtLoad</key><false/></dict></plist>",
         );
         fs::write(&plist_path, &variant).unwrap();
         store.apply_all(&env);
