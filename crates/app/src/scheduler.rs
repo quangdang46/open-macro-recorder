@@ -23527,6 +23527,28 @@ mod tests {
                 "empty LimitLoadFromHardware",
                 "<key>LimitLoadFromHardware</key><dict/>",
             ),
+            // Every `MachServices` entry false advertises none
+            // of them, a repeated `Aqua` still names only the
+            // GUI session, and an exclusion naming no hardware
+            // values excludes nothing (unlike the inclusion
+            // spelling below, whose empty list matches no
+            // hardware at all).
+            (
+                "MachServices several all false",
+                "<key>MachServices</key><dict>\
+                 <key>com.example.x</key><false/>\
+                 <key>com.example.y</key><false/></dict>",
+            ),
+            (
+                "session [Aqua, Aqua]",
+                "<key>LimitLoadToSessionType</key>\
+                 <array><string>Aqua</string><string>Aqua</string></array>",
+            ),
+            (
+                "LimitLoadFromHardware empty model list",
+                "<key>LimitLoadFromHardware</key><dict>\
+                 <key>model</key><array/></dict>",
+            ),
         ] {
             let plist = canonical.replace(
                 "</dict></plist>",
@@ -24124,6 +24146,142 @@ mod tests {
                      </array></dict></dict></plist>",
                 ),
             ),
+            // The same demand-activation and load-restricting
+            // keys in their other spellings: a socket entry as
+            // an array of parameter dicts (the documented
+            // multi-socket form) or with no parameters at all,
+            // non-boolean `MachServices` entries, a session
+            // restriction naming a non-GUI session or a
+            // non-string, host/hardware restrictions in
+            // malformed shapes, an inclusion hardware list
+            // naming no values (matches no hardware, so the
+            // agent never loads), and duplicated keys — even
+            // duplicated inert spellings, since which copy
+            // launchd honours is not worth guessing.
+            (
+                "extra Sockets array form",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>Sockets</key><dict><key>Listener</key><array><dict>\
+                     <key>SockServiceName</key><string>9999</string>\
+                     </dict></array></dict></dict></plist>",
+                ),
+            ),
+            (
+                "extra Sockets empty listener",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>Sockets</key><dict><key>Listener</key><dict/>\
+                     </dict></dict></plist>",
+                ),
+            ),
+            (
+                "Sockets not a dict",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>Sockets</key><array/></dict></plist>",
+                ),
+            ),
+            (
+                "MachServices integer entry",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>MachServices</key><dict>\
+                     <key>com.example.x</key><integer>1</integer>\
+                     </dict></dict></plist>",
+                ),
+            ),
+            (
+                "MachServices not a dict",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>MachServices</key><true/></dict></plist>",
+                ),
+            ),
+            (
+                "session LoginWindow",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadToSessionType</key>\
+                     <string>LoginWindow</string></dict></plist>",
+                ),
+            ),
+            (
+                "session [Aqua, integer]",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadToSessionType</key><array>\
+                     <string>Aqua</string><integer>1</integer>\
+                     </array></dict></plist>",
+                ),
+            ),
+            (
+                "LimitLoadToHosts not an array",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadToHosts</key>\
+                     <string>otherhost</string></dict></plist>",
+                ),
+            ),
+            (
+                "LimitLoadFromHosts not an array",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadFromHosts</key>\
+                     <string>somehost</string></dict></plist>",
+                ),
+            ),
+            (
+                "LimitLoadToHardware empty model list",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadToHardware</key><dict>\
+                     <key>model</key><array/></dict></dict></plist>",
+                ),
+            ),
+            (
+                "LimitLoadToHardware not a dict",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadToHardware</key><array/></dict></plist>",
+                ),
+            ),
+            (
+                "LimitLoadFromHardware model not an array",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadFromHardware</key><dict>\
+                     <key>model</key><string>MacBookPro4,2</string>\
+                     </dict></dict></plist>",
+                ),
+            ),
+            (
+                "duplicate Sockets inert then listener",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>Sockets</key><dict/>\
+                     <key>Sockets</key><dict><key>Listener</key><dict>\
+                     <key>SockServiceName</key><string>9999</string>\
+                     </dict></dict></dict></plist>",
+                ),
+            ),
+            (
+                "duplicate empty Sockets",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>Sockets</key><dict/><key>Sockets</key><dict/>\
+                     </dict></plist>",
+                ),
+            ),
+            (
+                "duplicate session Aqua",
+                canonical.replace(
+                    "</dict></plist>",
+                    "<key>LimitLoadToSessionType</key><string>Aqua</string>\
+                     <key>LimitLoadToSessionType</key><string>Aqua</string>\
+                     </dict></plist>",
+                ),
+            ),
             (
                 "competing Program",
                 canonical.replace(
@@ -24572,6 +24730,120 @@ mod tests {
             "InitGroups",
             "LowPriorityIO",
             "LowPriorityBackgroundIO",
+        ] {
+            assert!(!rehealed.contains(key), "{key} survived: {rehealed}");
+        }
+        assert!(
+            rehealed.contains("<key>WorkingDirectory</key><string>/tmp</string>"),
+            "{rehealed}"
+        );
+        assert_eq!(
+            launchd_plist_drift(rehealed.as_bytes(), &m, &env.exe, None),
+            LaunchdPlistDrift::Match
+        );
+
+        // Inert demand-activation and load-restricting
+        // spellings survive a heal of unrelated drift (an
+        // empty `Sockets` dict, all-false `MachServices`,
+        // empty host/hardware exclusions and an empty
+        // hardware inclusion advertise and restrict nothing),
+        // like the inert `Aqua` session restriction above.
+        let inert = rehealed
+            .replace("<integer>14</integer>", "<integer>9</integer>")
+            .replace(
+                "</dict></plist>",
+                "<key>Sockets</key><dict/>\
+                 <key>MachServices</key><dict>\
+                 <key>com.example.x</key><false/>\
+                 <key>com.example.y</key><false/></dict>\
+                 <key>LimitLoadFromHosts</key><array/>\
+                 <key>LimitLoadToHardware</key><dict/>\
+                 <key>LimitLoadFromHardware</key><dict>\
+                 <key>model</key><array/></dict>\
+                 </dict></plist>",
+            );
+        assert_ne!(inert, rehealed);
+        fs::write(&plist_path, &inert).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
+        let rehealed = fs::read_to_string(&plist_path).unwrap();
+        assert!(rehealed.contains("<integer>14</integer>"), "{rehealed}");
+        for kept in [
+            "<key>Sockets</key><dict/>",
+            "<key>MachServices</key><dict>\
+             <key>com.example.x</key><false/>\
+             <key>com.example.y</key><false/></dict>",
+            "<key>LimitLoadFromHosts</key><array/>",
+            "<key>LimitLoadToHardware</key><dict/>",
+            "<key>LimitLoadFromHardware</key><dict>\
+             <key>model</key><array/></dict>",
+            "<key>LimitLoadToSessionType</key><string>Aqua</string>",
+            "<key>WorkingDirectory</key><string>/tmp</string>",
+        ] {
+            assert!(rehealed.contains(kept), "{kept} lost: {rehealed}");
+        }
+        assert_eq!(
+            launchd_plist_drift(rehealed.as_bytes(), &m, &env.exe, None),
+            LaunchdPlistDrift::Match
+        );
+
+        // The activating/restricting spellings of the same
+        // keys alone are proven drift: a socket listener and
+        // an advertised Mach service fire the macro on
+        // connection/lookup, and the host/hardware/session
+        // restrictions can keep it from loading at all — the
+        // next write heals them all away instead of
+        // preserving them as user keys, while the genuine
+        // user keys survive.
+        let restricted = rehealed
+            .replace(
+                "<key>Sockets</key><dict/>",
+                "<key>Sockets</key><dict><key>Listener</key><dict>\
+                 <key>SockServiceName</key><string>9999</string>\
+                 </dict></dict>",
+            )
+            .replace(
+                "<key>com.example.x</key><false/>",
+                "<key>com.example.x</key><true/>",
+            )
+            .replace(
+                "<key>LimitLoadToSessionType</key><string>Aqua</string>",
+                "<key>LimitLoadToSessionType</key><string>Background</string>",
+            )
+            .replace(
+                "<key>LimitLoadFromHosts</key><array/>",
+                "<key>LimitLoadFromHosts</key>\
+                 <array><string>somehost</string></array>",
+            )
+            .replace(
+                "<key>LimitLoadToHardware</key><dict/>",
+                "<key>LimitLoadToHardware</key><dict>\
+                 <key>model</key><array><string>MacBookPro4,2</string>\
+                 </array></dict>",
+            )
+            .replace(
+                "<key>LimitLoadFromHardware</key><dict>\
+                 <key>model</key><array/></dict>",
+                "<key>LimitLoadFromHardware</key><dict>\
+                 <key>model</key><array><string>MacBookPro4,2</string>\
+                 </array></dict>",
+            )
+            .replace(
+                "</dict></plist>",
+                "<key>LimitLoadToHosts</key>\
+                 <array><string>otherhost</string></array></dict></plist>",
+            );
+        assert_ne!(restricted, rehealed);
+        fs::write(&plist_path, &restricted).unwrap();
+        store.write_launchd(&m, 14, 30, &env, None, false).unwrap();
+        let rehealed = fs::read_to_string(&plist_path).unwrap();
+        for key in [
+            "Sockets",
+            "MachServices",
+            "LimitLoadToSessionType",
+            "LimitLoadToHosts",
+            "LimitLoadFromHosts",
+            "LimitLoadToHardware",
+            "LimitLoadFromHardware",
         ] {
             assert!(!rehealed.contains(key), "{key} survived: {rehealed}");
         }
