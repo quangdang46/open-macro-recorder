@@ -8561,6 +8561,32 @@ evidence from the named platform before it is marked done.
   desktop DOC-20; maintainer decisions, glyph/halftone
   oracle.
 
+- Two more audit slices merged 2026-12-29 (merged head
+  a530f05a, targeted green `-j1` flock on merged head:
+  engine lib linux_wayland_clipboard 9/0, app lib
+  cron_/apply/remove linux 48/0; slice-level fail-first
+  both): the Wayland portal clipboard reader still
+  matched only exact MIME spellings, so an owner
+  offering `text/plain; charset=UTF-8` (spacing, quoted
+  or extra parameters) read as an empty clipboard, and
+  unqualified `text/plain` outranked `UTF8_STRING`;
+  essence/parameters are now parsed, ranked by declared
+  encoding (UTF-8, UTF8_STRING, UTF-16, unqualified,
+  Latin-1/ASCII, STRING, TEXT) and decoded strictly in
+  that encoding, unknown charsets skipped rather than
+  mojibake-decoded. A Linux crontab heal/re-schedule
+  deleted the marked block and appended it at the end,
+  moving the macro job under environment assignments
+  (`DISPLAY=`/`CRON_TZ=`/`PATH=`) written for later user
+  jobs; the replacement block now splices back at the
+  first dropped block's position. Residuals: charsets
+  beyond UTF-8/16/Latin-1/ASCII read as no text, live
+  Wayland portal unverified, env line inside a block
+  preserved after job lines, first-install append under
+  existing assignments (deliberate), real Windows/macOS/
+  desktop DOC-20; maintainer decisions, glyph/halftone
+  oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
