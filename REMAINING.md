@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-29 (merged head
+  9a5ed0ac, targeted green `-j1` flock on merged head:
+  app lib compile_ 44/0, engine lib settings_store::
+  174/0; both slices fail-first): a compile output whose
+  parent-directory link was retargeted after the overwrite
+  decision silently landed in the new directory (or
+  orphaned its tmp mid-write); the landing path now
+  resolves parent links too and every form refuses a
+  retarget, `--force` pre-authorization pinned as
+  deliberate, previous-output mode/ACL captured after the
+  tmp write instead of before it. Store alias slots could
+  still destroy live content: an identical `.bak` aliasing
+  another file counted as preserved, a `.bak` slot that is
+  a sibling store's landing path was overwritten, a store
+  symlinked onto its own `.lock` slot was stale-removed,
+  the orphan-tmp sweep deleted tmp-shaped symlink targets,
+  and the rename-denied fallback rewrote hard-linked
+  destinations; all now guarded/skipped/refused.
+  Residuals: parent dir renamed/replaced mid-write needs
+  fd-relative rename, final-syscall retarget window,
+  hard-link checks unix-only, unknown sibling store names,
+  real Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-29 (merged head
   6f04c0fe, targeted green `-j1` flock on merged head:
   app lib compile_ 42/0, engine lib settings_store::
   169/0; both slices fail-first): a compile output link
