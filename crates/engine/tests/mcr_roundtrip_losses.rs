@@ -402,3 +402,82 @@ fn caption_trailing_colon_with_non_default_tail_survives_save() {
         other => panic!("expected WaitForWindow dialog fields, got {other:?}"),
     }
 }
+
+/// A caption/process name containing the OVERLAPPING separator
+/// `" : : "` (`a : : b`): the writer's escape replaces only the
+/// first, non-overlapping `" : "`, so the written field still
+/// carries a raw `" : "` (`a :: : b`) that re-splits on reload.
+/// The parser used to read the caption from `fields[1]` alone —
+/// truncating it to `a ::` — and read the flag/mode tail from the
+/// shifted fields, flipping regex off and WAIT FOR appear to
+/// disappear (MOVE WINDOW's state/rect shifted too). Like the
+/// SET/IF CLIPBOARD anchoring, the tail must anchor to the last
+/// fields and the caption re-join between, so the written line
+/// reloads to the same command and re-saving is a fixed point.
+#[test]
+fn caption_overlapping_separator_survives_save() {
+    for line in [
+        "CLOSE WINDOW : a :: : b : 1",
+        "SWITCH TO WINDOW : a :: : b : 1",
+        "IF WINDOW EXISTS : a :: : b : 1",
+        "IF WINDOW IN FOCUS : a :: : b : 1",
+        "IF PROCESS EXISTS : a :: : b : 1",
+        "WAIT FOR : a :: : b : appear : 5000 : 1",
+        "WAIT FOR : a :: : b : disappear : 5000 : 0",
+        "WAIT FOR PROCESS : a :: : b : appear : 5000 : 1",
+        "MOVE WINDOW : a :: : b : 1 : 0 : 10 : 20 : 300 : 200",
+    ] {
+        let cmd = parse_one(line);
+        assert_eq!(cmd.lock().unwrap().to_line(), line, "{line:?}");
+        let reloaded = roundtrip(line);
+        assert_eq!(reloaded.lock().unwrap().to_line(), line, "{line:?}");
+        assert_eq!(
+            format!("{:?}", reloaded.lock().unwrap().edit_dialog_fields()),
+            format!("{:?}", cmd.lock().unwrap().edit_dialog_fields()),
+            "{line:?}"
+        );
+    }
+    // The loaded values really carry the overlapping separator
+    // and the un-shifted tail.
+    assert_eq!(
+        window_fields(&parse_one("CLOSE WINDOW : a :: : b : 1")),
+        ("a : : b".to_string(), true)
+    );
+    assert_eq!(
+        process_fields(&parse_one("IF PROCESS EXISTS : a :: : b : 1")),
+        ("a : : b".to_string(), true)
+    );
+    match parse_one("WAIT FOR : a :: : b : appear : 5000 : 1")
+        .lock()
+        .unwrap()
+        .edit_dialog_fields()
+    {
+        Some(EditDialogFields::WaitForWindow(f)) => {
+            assert_eq!(f.window_caption, "a : : b");
+            assert!(f.exists, "appear must not flip to disappear");
+            assert_eq!(f.pause_in_milliseconds, 5000);
+            assert!(f.treat_as_regex);
+        }
+        other => panic!("expected WaitForWindow dialog fields, got {other:?}"),
+    }
+    match parse_one("MOVE WINDOW : a :: : b : 1 : 0 : 10 : 20 : 300 : 200")
+        .lock()
+        .unwrap()
+        .edit_dialog_fields()
+    {
+        Some(EditDialogFields::MoveWindow(f)) => {
+            assert_eq!(f.window_caption, "a : : b");
+            assert!(f.treat_as_regex);
+            assert_eq!(f.state, 0);
+            assert_eq!((f.rect.left, f.rect.top), (10, 20));
+            assert_eq!((f.rect.width(), f.rect.height()), (300, 200));
+        }
+        other => panic!("expected MoveWindow dialog fields, got {other:?}"),
+    }
+    // Extra trailing fields after a canonical tail stay ignored,
+    // as everywhere else in the format.
+    assert_eq!(
+        window_fields(&parse_one("CLOSE WINDOW : Notepad : 1 : extra")),
+        ("Notepad".to_string(), true)
+    );
+}

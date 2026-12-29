@@ -1449,13 +1449,69 @@ pub(crate) fn caption_and_regex_flag(
     fields: &[&str],
     flag_required: bool,
 ) -> Result<(String, bool), String> {
+    let (caption, regex, _) = caption_and_tail_start(fields, 1, flag_required)?;
+    Ok((caption, regex))
+}
+
+/// [`caption_and_regex_flag`] for a command whose tail after the
+/// caption is `tail_len` fields (1 for the flag-only commands, 6
+/// for MOVE WINDOW's flag/state/rect), also returning where that
+/// tail starts.
+///
+/// A caption containing the overlapping separator `" : : "`
+/// (`a : : b`) survives the writer's escape with a raw `" : "`
+/// still inside it (`a :: : b` — the escape replaces only the
+/// first, non-overlapping separator), so the written line splits
+/// into extra fields and the positional flag field holds a
+/// caption segment instead of `0`/`1`. Past the canonical length,
+/// when that positional field is not flag-like and the LAST
+/// `tail_len` fields form a canonical tail (flag-like head, the
+/// rest integers), anchor the tail there and re-join the caption
+/// between — like the SET/IF CLIPBOARD anchoring — instead of
+/// truncating the caption at `fields[1]` and flipping regex off
+/// (MOVE WINDOW's state/rect shifted with it). Extra trailing
+/// fields after a positional canonical tail stay ignored, and a
+/// caption segment that itself looks like the flag resolves
+/// positionally, as before.
+pub(crate) fn caption_and_tail_start(
+    fields: &[&str],
+    tail_len: usize,
+    flag_required: bool,
+) -> Result<(String, bool, usize), String> {
+    let flag_like = |f: &str| matches!(f, "0" | "1");
+    let colon_flag = |f: &str| match f {
+        ": 0" => Some(false),
+        ": 1" => Some(true),
+        _ => None,
+    };
+    if fields.len() > 2 + tail_len {
+        let start = fields.len() - tail_len;
+        let positional = fields[2];
+        let anchored_flag = if flag_like(fields[start]) {
+            Some((fields[start] == "1", false))
+        } else {
+            colon_flag(fields[start]).map(|flag| (flag, true))
+        };
+        if !flag_like(positional)
+            && colon_flag(positional).is_none()
+            && anchored_flag.is_some()
+            && fields[start + 1..].iter().all(|f| parse_int(f).is_ok())
+        {
+            let (regex, colon) = anchored_flag.unwrap();
+            let mut written = fields[1..start].join(" : ");
+            if colon {
+                written.push_str(" :");
+            }
+            return Ok((mcr::unescape_title(&written), regex, start));
+        }
+    }
     let caption = mcr::unescape_title(field(fields, 1)?);
     match fields.get(2).copied() {
-        Some(": 0") => Ok((format!("{caption} :"), false)),
-        Some(": 1") => Ok((format!("{caption} :"), true)),
-        Some(f) => Ok((caption, f == "1")),
+        Some(": 0") => Ok((format!("{caption} :"), false, 2)),
+        Some(": 1") => Ok((format!("{caption} :"), true, 2)),
+        Some(f) => Ok((caption, f == "1", 2)),
         None if flag_required => Err(field(fields, 2).unwrap_err()),
-        None => Ok((caption, false)),
+        None => Ok((caption, false, 2)),
     }
 }
 
@@ -1544,19 +1600,24 @@ impl CommandParser for MiscCommandParser {
             "MOVE WINDOW" => {
                 // C# reads `array[2]` unguarded in the object
                 // initializer — a 2-field line throws and aborts.
-                let (window_caption, treat_as_regex) = caption_and_regex_flag(&fields, true)?;
+                // The 6-field tail (flag/state/rect) anchors to
+                // the last fields when an overlapping-separator
+                // caption split into extra fields (see
+                // `caption_and_tail_start`).
+                let (window_caption, treat_as_regex, tail) =
+                    caption_and_tail_start(&fields, 6, true)?;
                 let mut c = MoveWindowCommand {
                     window_caption,
                     treat_as_regex,
                     state: 0,
                     rect: Rect::EMPTY,
                 };
-                c.set_state_code(parse_int(field(&fields, 3)?)?);
+                c.set_state_code(parse_int(field(&fields, tail + 1)?)?);
                 // File order `L : T : W : H`.
-                let l = parse_int(field(&fields, 4)?)?;
-                let t = parse_int(field(&fields, 5)?)?;
-                let w = parse_int(field(&fields, 6)?)?;
-                let h = parse_int(field(&fields, 7)?)?;
+                let l = parse_int(field(&fields, tail + 2)?)?;
+                let t = parse_int(field(&fields, tail + 3)?)?;
+                let w = parse_int(field(&fields, tail + 4)?)?;
+                let h = parse_int(field(&fields, tail + 5)?)?;
                 c.rect = Rect::new(l, t, l.wrapping_add(w), t.wrapping_add(h));
                 mcr::shared_command(c)
             }

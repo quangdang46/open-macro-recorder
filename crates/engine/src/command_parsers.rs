@@ -98,6 +98,29 @@ fn wait_tail(fields: &[&str], start: usize) -> Result<(String, bool, i64, bool),
     if fields.len() == start && fields[start - 1].ends_with(" :") {
         return Ok((mcr::unescape_title(fields[start - 1]), true, 0, false));
     }
+    // A caption/name containing the overlapping separator
+    // `" : : "` (`a : : b`) survives the writer's escape with a
+    // raw `" : "` still inside it (`a :: : b`), so the written
+    // line splits into extra fields and the positional mode
+    // field holds a caption segment. Past the canonical length,
+    // when that field is not a mode and the LAST three fields
+    // form a canonical tail, anchor the tail there and re-join
+    // the caption between — like the caption commands'
+    // `caption_and_tail_start` — instead of truncating the
+    // caption and flipping appear to disappear. Extra trailing
+    // fields after a positional canonical tail stay ignored.
+    let mode_like = |f: &str| matches!(f, "appear" | "disappear" | ": appear" | ": disappear");
+    let anchored = if fields.len() > start + 3
+        && !mode_like(fields[start])
+        && mode_like(fields[fields.len() - 3])
+        && parse_int64_saturating(fields[fields.len() - 2]).is_ok()
+        && matches!(fields[fields.len() - 1], "0" | "1")
+    {
+        Some(fields.len() - 3)
+    } else {
+        None
+    };
+    let start = anchored.unwrap_or(start);
     // A caption/name ending in `" :"` with a non-default tail has
     // no sacrificial form: the writer's canonical tail merges the
     // trailing colon into the mode field (`WAIT FOR : Notepad : :
@@ -105,16 +128,21 @@ fn wait_tail(fields: &[&str], start: usize) -> Result<(String, bool, i64, bool),
     // `: appear`). Return the colon to the caption and read the
     // mode after it — otherwise the caption loses its colon and
     // an appear wait flips to disappear on reload.
+    let written_caption = if anchored.is_some() {
+        fields[1..start].join(" : ")
+    } else {
+        field(fields, 1)?.to_string()
+    };
     let (caption, mode) = match field(fields, start)? {
         ": appear" => (
-            format!("{} :", mcr::unescape_title(field(fields, 1)?)),
+            format!("{} :", mcr::unescape_title(&written_caption)),
             "appear",
         ),
         ": disappear" => (
-            format!("{} :", mcr::unescape_title(field(fields, 1)?)),
+            format!("{} :", mcr::unescape_title(&written_caption)),
             "disappear",
         ),
-        mode => (mcr::unescape_title(field(fields, 1)?), mode),
+        mode => (mcr::unescape_title(&written_caption), mode),
     };
     // Outside the specified try: a missing field here is a real parse error.
     let exists = mode == "appear";
