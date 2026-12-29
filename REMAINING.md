@@ -9287,6 +9287,32 @@ evidence from the named platform before it is marked done.
   no UI warning, real Windows/macOS/desktop DOC-20;
   maintainer decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-30 (merged head
+  9d8167e0, targeted green `-j1` flock on merged head:
+  engine lib trial 18/0, app lib play_ 22/0; both
+  slices fail-first): a trial leaf dir that lost its
+  owner execute bit (0600/0400/0077) made marker
+  creation fail EACCES and panicked at startup; the
+  shared owner-only-dir tightening now heals app-owned
+  leaves to `(mode & 0o700) | 0o100` (owner r/w
+  preserved, owner-x restored, group/other stripped),
+  via fd chmod or guarded path chmod when unopenable,
+  symlinked/unrelated/other-owned leaves never
+  chmod-ed; config leaf heals the same way. `--play`
+  with a quoted-empty file (`--play '""'`,
+  `--play='""'`) stripped to the empty path and failed
+  with a bare cannot-read instead of the missing-file
+  usage error the runner/compile surfaces already give;
+  it now reports the usage error, quoted real paths
+  still play. Residuals: symlinked trial leaf target
+  without owner-x, read-only leaf with no marker,
+  wide-open trial ancestors, POSIX ACLs, cross-host
+  pending re-arm, app-specific clipboard flavors,
+  above-block cron directives with no UI warning,
+  quoted-empty GUI positional/extra arg, real Windows/
+  macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
