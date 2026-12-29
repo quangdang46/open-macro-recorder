@@ -8816,6 +8816,28 @@ evidence from the named platform before it is marked done.
   folded-key hash collision assumption, real Windows/macOS/
   desktop DOC-20; maintainer decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-29 (merged head
+  38268012, targeted green `-j1` flock on merged head:
+  app lib cron_ 35/0, engine lib warning 64/0 +1 ignored;
+  fail-first on both): quoted inert cron spellings inside
+  the managed block (SHELL="/bin/sh", TZ='', PERSISTENT="no"
+  and kin) read as current in the probe but the awk preserve
+  filter dropped them on any heal rewrite; the filter now
+  exempts the matching quoted forms (octal escapes, gawk/
+  mawk verified), while PERSISTENT=false/BATCH=0/DELAY=0
+  stay directive drift per systemd-cron docs (pinned).
+  Linux direct warning claims/re-arms judged the verbatim
+  key while the pending stash hash-folds overlong keys, so
+  the same overlong key crossing surfaces dialogued twice
+  and re-arms never cleared the other surface; direct claim/
+  forget now fold identically (no current caller crosses
+  with an overlong key — contract gap closed). Residuals:
+  pending message truncation vs direct full message still
+  splits gate identity, pending re-arm applies only at
+  drain, folded-key hash collision, above-block TZ/CRON_TZ
+  (documented), real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
