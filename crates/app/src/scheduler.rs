@@ -178,8 +178,23 @@
 //!   spelling for "the system zone" to reset to nor a way to
 //!   restore the user's value afterwards — a user who set it
 //!   for their hand-written jobs and then picks a local time
-//!   in the dialog gets that time in that zone. Inside the
-//!   block it is drift instead (see
+//!   in the dialog gets that time in that zone. The same
+//!   holds for the other cron-consumed assignments above the
+//!   block — `RANDOM_DELAY`/`DELAY`/`PERSISTENT`/`BATCH` and
+//!   the `CRON_BATCH_*`/`CRON_LOG_NAMESPACE`/`CRON_MAIL_*`
+//!   controls move or shape the firing, `HOME`/`MAILTO` and
+//!   kin route its working directory and output: they are
+//!   the user's crontab-wide policy for every job below
+//!   them, so the probe reads the block as current under
+//!   them and a heal preserves them verbatim and in place
+//!   (pinning a reset inside the block would leak into the
+//!   user's jobs below, with no reliable default spelling
+//!   or restore for every name). Only what would break the
+//!   job outright is insulated, inside the command itself:
+//!   `SHELL` by the `/bin/sh -c` re-entry, the guard clock
+//!   by `unset TZ`, and `PATH` by appending the system
+//!   directories in every command form. Inside the
+//!   block such an assignment is drift instead (see
 //!   [`CronBlockLine::Directive`]): the block is app-owned, so
 //!   a heal drops it rather than firing under it.
 //!   `crontab` missing (no cron installed) surfaces as `Failed`,
@@ -12376,7 +12391,13 @@ fn cron_command_at(m: &ScheduledMacro, exe: &str, marker: &str, start: NaiveDate
             start_stamp(boundary)
         )
     } else {
-        base
+        // No guard to run, but the `PATH` augmentation still
+        // applies: the guarded forms export it to the macro,
+        // so a bare command inheriting a `PATH=` assignment
+        // above the block (or cron's minimal default)
+        // verbatim would leave the tools the macro spawns
+        // unresolvable only when `FirstRun` did not parse.
+        format!("{CRON_PATH_SETUP}{base}")
     };
     format!("/bin/sh -c {}", sh_single_quote(&inner)).replace('%', "\\%")
 }
@@ -27537,6 +27558,147 @@ mod tests {
         }
     }
 
+    /// The same cron-consumed assignments standing ABOVE the
+    /// managed block are the user's crontab-wide policy, not
+    /// drift: cron applies them to every job below, ours
+    /// included, and the probe must read the block as current
+    /// while a heal preserves those lines verbatim and in
+    /// place. Counteracting them from inside the block would
+    /// leak the reset into the user's own jobs below (there is
+    /// no reliable "system zone"/default spelling to pin for
+    /// every name, nor a way to restore the user's value
+    /// afterwards), so the firing-shaping ones (`CRON_TZ` on
+    /// cronie, a nonempty `TZ` on systemd-cron,
+    /// `RANDOM_DELAY`/`DELAY`/`PERSISTENT`/`BATCH` and kin)
+    /// are deliberately inherited, like `MAILTO`/`HOME`
+    /// routing. What would break the job outright is instead
+    /// insulated inside the command itself: `SHELL` by the
+    /// `/bin/sh -c` re-entry, the guard clock by `unset TZ`,
+    /// and `PATH` by appending the system directories (see
+    /// [`CRON_PATH_SETUP`]).
+    #[test]
+    fn cron_above_block_directives_are_user_policy_not_drift() {
+        let m = entry(Frequency::Daily);
+        let exe = "/usr/local/bin/openrecorder";
+        let (hh, mm) = parse_time(&m.time);
+        let lines = cron_block_lines_at(&m, exe, hh, mm, None).unwrap();
+        let block = lines.join("\n") + "\n";
+        let above = [
+            "CRON_TZ=Asia/Tokyo",
+            "TZ=Asia/Tokyo",
+            "RANDOM_DELAY=5",
+            "DELAY=5",
+            "PERSISTENT=yes",
+            "BATCH=1",
+            "CRON_BATCH_LOADAVG_BELOW=1.5",
+            "CRON_BATCH_THROTTLE_GROUP=first",
+            "CRON_LOG_NAMESPACE=other",
+            "CRON_MAIL_SUCCESS=always",
+            "CRON_MAIL_FORMAT=nometadata",
+            "CRON_CORRECT_MAIL_HEADER=1",
+            "SHELL=/usr/bin/fish",
+            "PATH=/opt/user/bin",
+            "HOME=/srv/user-home",
+            "MAILTO=user@example.com",
+            "MAILFROM=user-from@example.com",
+            "CONTENT_TYPE=text/html",
+            "CONTENT_TRANSFER_ENCODING=base64",
+            "MLS_LEVEL=SystemHigh",
+            "XDG_SESSION_CLASS=background-light",
+            "DISPLAY=:0",
+        ];
+        for directive in above {
+            let text = format!("{directive}\n{block}");
+            assert!(!cron_block_mismatch(&text, &m, exe, None), "{directive}");
+            assert!(!cron_block_disabled(&text, &m), "{directive}");
+        }
+        // The whole stack at once, with a user job above the
+        // block and another below it: still current, and a
+        // heal/re-schedule preserves every outside line
+        // verbatim, in order, with the block spliced back
+        // where it stood (so the effective environment of
+        // every job is unchanged), then converges.
+        let stack = above.join("\n") + "\n";
+        let text = format!("{stack}0 0 * * * /usr/bin/user-backup\n{block}15 3 * * * /usr/bin/user-job2\n");
+        assert!(!cron_block_mismatch(&text, &m, exe, None), "{text}");
+        #[cfg(target_os = "linux")]
+        {
+            let dir = tmpdir("cron_above_block");
+            let _ = fs::remove_dir_all(&dir);
+            let bin = dir.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let cron_file = dir.join("crontab.txt");
+            let stub = bin.join("crontab");
+            fs::write(
+                &stub,
+                "#!/bin/sh\nif [ \"$1\" = \"-l\" ]; then cat \"$CRON_FILE\" 2>/dev/null || exit 1; else cat > \"$CRON_FILE.tmp\" && mv \"$CRON_FILE.tmp\" \"$CRON_FILE\"; fi\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let run_script = |script: &str| {
+                let path = format!(
+                    "{}:{}",
+                    bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                );
+                let status = std::process::Command::new("sh")
+                    .args(["-c", script])
+                    .env("PATH", path)
+                    .env("CRON_FILE", &cron_file)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "script failed: {script}");
+                fs::read_to_string(&cron_file).unwrap_or_default()
+            };
+            // A stale job line forces the heal rewrite.
+            let stale = text.replace("'/tmp/macros/test.mcr'", "'/bin/old'");
+            assert_ne!(stale, text);
+            fs::write(&cron_file, &stale).unwrap();
+            let script = cron_upsert_script(&m, exe, hh, mm).unwrap();
+            let healed = run_script(&script);
+            assert!(healed.starts_with(&stack), "{healed}");
+            assert!(
+                healed.contains("0 0 * * * /usr/bin/user-backup\n"),
+                "{healed}"
+            );
+            assert!(
+                healed.ends_with("15 3 * * * /usr/bin/user-job2\n"),
+                "{healed}"
+            );
+            assert!(!healed.contains("'/bin/old'"), "{healed}");
+            assert!(!cron_block_mismatch(&healed, &m, exe, None), "{healed}");
+            assert_eq!(run_script(&script), healed);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A recurring entry whose `FirstRun` does not parse gets
+    /// no start guard, but its command must still augment the
+    /// inherited `PATH` like the guarded forms do: a `PATH=`
+    /// assignment above the block (or cron's own minimal
+    /// default) otherwise reaches the macro verbatim only in
+    /// this form, so the tools the macro spawns stop resolving
+    /// depending on whether `FirstRun` happened to parse.
+    #[test]
+    fn cron_bare_command_augments_inherited_path() {
+        let mut m = entry(Frequency::Daily);
+        m.first_run = "garbage".into();
+        assert_eq!(
+            cron_command(&m, "/usr/local/bin/openrecorder", "x"),
+            format!(
+                "/bin/sh -c {}",
+                sh_single_quote(&format!(
+                    "{CRON_PATH_SETUP}\
+                     '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c"
+                ))
+            )
+        );
+    }
+
     /// The under-lock heal guard mirrors `cron_block_disabled`:
     /// it declines only when a commented job line is all that is
     /// left (nothing active still firing). A commented line
@@ -35355,7 +35517,10 @@ mod tests {
             cron_command(&m, "/usr/local/bin/openrecorder", "x"),
             format!(
                 "/bin/sh -c {}",
-                sh_single_quote("'/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c")
+                sh_single_quote(&format!(
+                    "{CRON_PATH_SETUP}\
+                     '/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c"
+                ))
             )
         );
         let plist = launchd_plist(&m, "/usr/local/bin/openrecorder", 14, 30);
