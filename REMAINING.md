@@ -8838,6 +8838,27 @@ evidence from the named platform before it is marked done.
   (documented), real Windows/macOS/desktop DOC-20;
   maintainer decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-29 (merged head
+  dca294d4, targeted green `-j1` flock on merged head:
+  app lib cron_ 37/0, engine lib warning 65/0 +1 ignored;
+  fail-first on both): the Linux pending-warning stash
+  truncated stored messages to 1024 chars while direct
+  claims used the full message, splitting gate identity
+  (duplicate dialogs, re-arm never clearing the drained
+  claim, distinct-tail subjects coalescing); overlong
+  messages now fold to a bounded hash-marked form on both
+  surfaces. Above-block cron env is deliberate user policy
+  (generalized doc + pinned, 22-directive stack), but the
+  bare cron command form lacked the PATH augmentation, so
+  inherited above-block PATH reached the macro verbatim
+  only there; bare form now augments PATH and heals via
+  drift probe. Residuals: pending re-arm applies only at
+  drain (direct recurrence before next drain can be lost),
+  folded-form hash collision, above-block directives move
+  firing by design with no UI warning, real Windows/macOS/
+  desktop DOC-20; maintainer decisions, glyph/halftone
+  oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
