@@ -4164,7 +4164,9 @@ fn is_other_owned(md: &fs::Metadata) -> bool {
 /// fixed `<name>.tmp` sibling lets two concurrent writers
 /// interleave tmp content. `create_new` so a (theoretical) tmp-name
 /// collision errors rather than silently truncating another
-/// writer's tmp file; `mode` (unix) applies at that creation.
+/// writer's tmp file; `mode` (unix) applies at that creation and
+/// is re-applied after the attribute copy, so a copied POSIX ACL
+/// mask cannot widen the replacement past it.
 ///
 /// An entry owned by another user (unix) is refused outright,
 /// whatever its kind: rename-replacing their regular file would
@@ -4235,6 +4237,29 @@ fn atomic_replace_with_rename(
         // onto the tmp before content lands and before the rename,
         // so there is no window where the store exists without them.
         copy_file_attributes_best_effort(path, &tmp);
+    }
+    // Re-apply the intended mode after the attribute copy, before
+    // content lands: copying a POSIX ACL sets the tmp's group bits
+    // to the old file's ACL mask, so a store whose previous file
+    // granted a named user read would otherwise land 0640 with
+    // that grant effective on the new bytes, defeating the
+    // owner-only creation mode (the hard-link and rename-denied
+    // branches already tighten the mask to 0 the same way). This
+    // also restores any bits umask stripped at creation, so the
+    // replacement mode is exact. Best-effort like the attribute
+    // copy: on a filesystem that refuses chmod the mode bits are
+    // synthetic anyway, and failing the save would lose the
+    // content over it. (A macOS ACL grant copied above is not
+    // revoked by chmod; that remains a residual there.)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
+            crate::err_line!(
+                "warning: could not set mode {mode:o} on replacement for {}: {e}",
+                path.display()
+            );
+        }
     }
     let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
@@ -12650,6 +12675,92 @@ mod tests {
         }
     }
 
+    /// Owner-only must hold even when the previous store carried a
+    /// POSIX ACL granting a named user read: the attribute copy
+    /// onto the replacement tmp sets the ACL mask (the group mode
+    /// bits) from the old file, so without re-applying the mode
+    /// the new store lands 0640 with the named grant effective —
+    /// credential bytes readable by that user despite the 0600
+    /// tmp creation. The hard-link and rename-denied branches
+    /// already tighten the mask to 0; the rename path must too.
+    /// (User files keep their ACL grant across a save — see
+    /// `atomic_writes_preserve_xattrs_and_acl`; only the private
+    /// JSON stores are owner-only.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn json_store_save_revokes_acl_grant() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let store = temp_file("mode-acl-store");
+        fs::write(&store, "{}").unwrap();
+        // POSIX ACL granting uid 1000 read, mask read, in the
+        // kernel's system.posix_acl_access xattr encoding.
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (1u16, 6u16, u32::MAX),
+            (2, 4, 1000),
+            (4, 4, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perm.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        let cpath = CString::new(store.as_os_str().as_bytes()).unwrap();
+        let cname = CString::new("system.posix_acl_access").unwrap();
+        let rc = unsafe {
+            libc::setxattr(
+                cpath.as_ptr(),
+                cname.as_ptr(),
+                acl.as_ptr() as *const libc::c_void,
+                acl.len(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "setxattr ACL: {}", io::Error::last_os_error());
+        assert_eq!(
+            fs::metadata(&store).unwrap().permissions().mode() & 0o777,
+            0o640,
+            "setup: ACL mask should show as group-read"
+        );
+        write_json_atomic(&store, "{\"a\":1}").unwrap();
+        assert_eq!(fs::read_to_string(&store).unwrap(), "{\"a\":1}");
+        let mode = fs::metadata(&store).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "store mode {:o} after ACL-carrying save", mode);
+        // The named entry may remain, but with mask 0 it grants
+        // nothing (same end state as the hard-link tighten).
+        assert_eq!(posix_acl_access_mask(&store), Some(0));
+    }
+
+    /// Deliberate pin, unlike compiled output: saving a macro over
+    /// a world-writable file preserves its mode exactly. The save
+    /// widens nothing (a truncating writer would keep the mode
+    /// too, and anyone could already patch the file before the
+    /// save); dropping other-write here would silently change a
+    /// mode the user chose for a shared folder. Compile-to-EXE is
+    /// different because it ADDS execute bits, turning 0666 into
+    /// a world-writable executable.
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_preserves_world_writable_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("atomic-world-writable")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mcr = dir.join("shared.mcr");
+        fs::write(&mcr, "old").unwrap();
+        fs::set_permissions(&mcr, fs::Permissions::from_mode(0o666)).unwrap();
+        write_file_atomic(&mcr, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&mcr).unwrap(), "new");
+        assert_eq!(
+            fs::metadata(&mcr).unwrap().permissions().mode() & 0o777,
+            0o666
+        );
+    }
+
     /// The `StartLauncherMinimized` registry round-trip can't touch HKCU
     /// in tests, so this asserts the cross-platform stub contract only:
     /// off Windows import is `None` (callers keep the JSON/default
@@ -13708,8 +13819,10 @@ mod tests {
     /// Extended attributes a user (or their backup/tagging tool) put
     /// on a macro or store must survive an atomic save: the tmp +
     /// rename replaces the inode, so without an explicit copy every
-    /// save silently drops Finder tags / `user.*` attributes and any
-    /// POSIX ACL granting another user access.
+    /// save silently drops Finder tags / `user.*` attributes and,
+    /// on a user file, any POSIX ACL granting another user access.
+    /// (A private JSON store keeps its xattrs but not the ACL
+    /// grant's effect — see `json_store_save_revokes_acl_grant`.)
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn atomic_writes_preserve_xattrs_and_acl() {
