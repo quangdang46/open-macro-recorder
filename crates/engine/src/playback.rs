@@ -589,12 +589,26 @@ impl PlaybackHost for PlaybackProxy<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .note_key(vk, event);
     }
+    fn note_chord_key(&mut self, vk: i32, event: KeyboardEventType) {
+        self.shared
+            .held_input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_chord_key(vk, event);
+    }
     fn held_injected_keys(&self) -> Vec<i32> {
         self.shared
             .held_input
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .held_keys()
+    }
+    fn macro_held_injected_keys(&self) -> Vec<i32> {
+        self.shared
+            .held_input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .macro_held_keys()
     }
     fn note_injected_mouse_button(&mut self, code: MouseEventCodes) {
         self.shared
@@ -609,6 +623,12 @@ impl PlaybackHost for PlaybackProxy<'_> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Held {
     Key(i32),
+    /// The paste chord's own modifier/'V', tracked for the stop
+    /// cleanup like `Key` but not macro-held state: a chord key
+    /// whose release failed stays registered here, and the next
+    /// paste must press/release it as its own instead of reading
+    /// it back as a key the macro is holding.
+    ChordKey(i32),
     Button(MouseEventCodes),
 }
 
@@ -648,6 +668,13 @@ impl HeldInput {
             KeyboardEventType::KeyPress => {}
         }
     }
+    fn note_chord_key(&mut self, vk: i32, event: KeyboardEventType) {
+        match event {
+            KeyboardEventType::KeyDown => self.press(Held::ChordKey(vk)),
+            KeyboardEventType::KeyUp => self.release(Held::ChordKey(vk)),
+            KeyboardEventType::KeyPress => {}
+        }
+    }
     fn note_button(&mut self, code: MouseEventCodes) {
         match code {
             MouseEventCodes::LeftButtonDown
@@ -670,8 +697,19 @@ impl HeldInput {
         self.held
             .iter()
             .filter_map(|h| match h {
-                Held::Key(vk) => Some(*vk),
+                Held::Key(vk) | Held::ChordKey(vk) => Some(*vk),
                 Held::Button(_) => None,
+            })
+            .collect()
+    }
+    /// Keys the macro itself holds, in press order: chord keys
+    /// are the paste sequence's own, not macro state.
+    fn macro_held_keys(&self) -> Vec<i32> {
+        self.held
+            .iter()
+            .filter_map(|h| match h {
+                Held::Key(vk) => Some(*vk),
+                Held::ChordKey(_) | Held::Button(_) => None,
             })
             .collect()
     }
@@ -1057,7 +1095,9 @@ impl Shared {
         let mut failed: Vec<Held> = Vec::new();
         for item in held {
             let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match item {
-                Held::Key(vk) => self.host.send_key_checked(vk, KeyboardEventType::KeyUp),
+                Held::Key(vk) | Held::ChordKey(vk) => {
+                    self.host.send_key_checked(vk, KeyboardEventType::KeyUp)
+                }
                 Held::Button(down) => {
                     let up = match down {
                         MouseEventCodes::LeftButtonDown => MouseEventCodes::LeftButtonUp,

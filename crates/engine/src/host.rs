@@ -1414,14 +1414,35 @@ pub trait PlaybackHost: Send {
     /// KeyDown and its KeyUp (abort mid-press). Default: not
     /// tracked (direct command execution outside the engine).
     fn note_injected_key(&mut self, _vk: i32, _event: KeyboardEventType) {}
-    /// VKs the macro currently holds down (a noted KeyDown with no
-    /// matching KeyUp yet), in press order. The paste chord reads
-    /// this so a macro-held modifier neither turns Ctrl+V into a
-    /// different chord nor gets released out from under the macro.
+    /// Like [`note_injected_key`](Self::note_injected_key), but for
+    /// the paste chord's own modifier/'V': tracked so the stop
+    /// cleanup can release a chord key whose KeyUp never landed,
+    /// yet not macro-held state. A stuck chord key must not be
+    /// read back as a key the macro is holding — the next paste
+    /// would suspend it as macro state (warning that a held 'V'
+    /// was lost, or leaving a stuck paste modifier down as if
+    /// the macro owned it) instead of simply pressing and
+    /// releasing it again. Default: same registry as macro keys
+    /// (hosts that do not distinguish origins).
+    fn note_chord_key(&mut self, vk: i32, event: KeyboardEventType) {
+        self.note_injected_key(vk, event);
+    }
+    /// VKs currently held down (a noted KeyDown with no matching
+    /// KeyUp yet), in press order, chord keys included.
     /// Default: nothing tracked (direct command execution outside
     /// the engine, where no held state exists).
     fn held_injected_keys(&self) -> Vec<i32> {
         Vec::new()
+    }
+    /// VKs the macro itself holds down, excluding the paste
+    /// chord's own keys (see
+    /// [`note_chord_key`](Self::note_chord_key)). The paste chord
+    /// reads this so a macro-held modifier neither turns Ctrl+V
+    /// into a different chord nor gets released out from under
+    /// the macro. Default: every held key (hosts that do not
+    /// distinguish origins).
+    fn macro_held_injected_keys(&self) -> Vec<i32> {
+        self.held_injected_keys()
     }
     /// Mouse counterpart of [`note_injected_key`](Self::note_injected_key):
     /// a stop/finish mid-drag must not leave the button held.
