@@ -6,6 +6,21 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Audit slice merged 2026-12-29 (merged head e4e5921c,
+  targeted green `-j1` flock on merged head: app lib
+  launchd 12/0; slice fail-first): externally added
+  launchd OnDemand=false (KeepAlive alias),
+  WaitForDebugger=true and LaunchOnlyOnce=true read as
+  current and survived heals, respawning, suspending
+  or single-firing the macro; proven drift now heals,
+  inert spellings preserved. Companion clipboard-drain
+  audit clean: PlaybackProxy drains stuck chord keys on
+  every stop/finish/drop path in-tree. Residuals: other
+  unowned launchd keys (ThrottleInterval, ProcessType,
+  resource limits, stdio paths), real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
 - Two more audit slices merged 2026-12-29 (merged head
   55604c52, targeted green `-j1` flock on merged head:
   app lib launchd 12/0, engine lib clipboard paste/type
