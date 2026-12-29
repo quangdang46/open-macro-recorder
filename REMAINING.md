@@ -9221,6 +9221,29 @@ evidence from the named platform before it is marked done.
   strip, real Windows/macOS/desktop DOC-20; maintainer
   decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-29 (merged head
+  d39c1ff9, targeted green `-j1` flock on merged head:
+  engine lib pending_warning 10/0, app compile-bin
+  space 7/0; both slices fail-first): a pending-warning
+  re-arm recorded where no host exists applied only at
+  drain, so a direct recurrence before the next drain
+  deduped against the pre-recovery gate and its dialog
+  was lost; direct claims now consume the same-key
+  pending re-arm and drop the pending copy. Compile CLI
+  stray space-form `y`/`n`/`t`/`f` after a bare boolean
+  flag became the input (`--licensed n` compiled a file
+  named n licensed, opposite of intent); they now error
+  like `true`/`false`/`yes`/`no`/`on`/`off`, genuine
+  such filenames still parse before the flag, after
+  `--`, or after `=value`. Residuals: pending re-arm
+  consumed by one host does not re-arm another host's
+  gate, folded-key hash collision, `enabled`/`disabled`
+  still positional, existing trial marker mode, POSIX
+  ACLs, app-specific clipboard flavors, above-block
+  cron directives with no UI warning, real Windows/
+  macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
