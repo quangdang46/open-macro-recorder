@@ -505,6 +505,29 @@ fn remove_quote_chars(arg: &OsStr) -> OsString {
     unsafe { OsString::from_encoded_bytes_unchecked(bytes) }
 }
 
+/// Strip ONE surrounding quote pair from a path argument, byte-wise
+/// so a non-UTF-8 path stays verbatim: the GUI binary's `--play`
+/// branch mirrors `Environment.GetCommandLineArgs` this way, so a
+/// quoted spelling copied from a script or task definition
+/// (`--play '"C:\My Macros\x.mcr"'`) plays the named file. The
+/// runner's positional file argument must agree — it used to look
+/// for a file literally named `"x.mcr"` and fail, so the same
+/// quoted spelling played via `--play` but not via
+/// `openrecorder-run`. Only the outer pair goes (`""x.mcr""` keeps
+/// its inner quotes, a lone `"` is untouched), never
+/// `trim_matches`, which would eat literal quote chars that are
+/// part of the name.
+pub fn strip_surrounding_quote_pair(arg: &OsStr) -> &OsStr {
+    let bytes = arg.as_encoded_bytes();
+    if bytes.len() >= 2 && bytes.first() == Some(&b'"') && bytes.last() == Some(&b'"') {
+        // SAFETY: stripping ASCII bytes at both ends of a validly
+        // encoded OsStr keeps it validly encoded.
+        unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[1..bytes.len() - 1]) }
+    } else {
+        arg
+    }
+}
+
 /// Strip an ASCII prefix (`--play=`) from an OS string, keeping the
 /// remainder's bytes verbatim — the value may be a non-UTF-8 path
 /// that `to_str` would reject whole.
@@ -977,6 +1000,33 @@ mod tests {
         // stripped by the specified Replace at the LoadFile call site.
         let a = parse_cli_args(["my\"macro.mcr"]);
         assert_eq!(a.file.as_deref(), Some(OsStr::new("mymacro.mcr")));
+    }
+
+    #[test]
+    fn strip_surrounding_quote_pair_strips_one_pair_only() {
+        // The runner positional shares the `--play` spelling
+        // rule: one outer pair goes, inner/lone quotes are part
+        // of the name and stay.
+        assert_eq!(
+            strip_surrounding_quote_pair(OsStr::new("\"my macro.mcr\"")),
+            OsStr::new("my macro.mcr")
+        );
+        assert_eq!(
+            strip_surrounding_quote_pair(OsStr::new("\"\"x.mcr\"\"")),
+            OsStr::new("\"x.mcr\"")
+        );
+        assert_eq!(
+            strip_surrounding_quote_pair(OsStr::new("\"")),
+            OsStr::new("\"")
+        );
+        assert_eq!(
+            strip_surrounding_quote_pair(OsStr::new("x.mcr")),
+            OsStr::new("x.mcr")
+        );
+        assert_eq!(
+            strip_surrounding_quote_pair(OsStr::new("\"\"")),
+            OsStr::new("")
+        );
     }
 
     #[test]

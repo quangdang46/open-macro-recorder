@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use crate::command::{
-    escape_text, escape_text_last_field, fold_case_simple, like,
+    escape_text, escape_text_last_field, escape_text_middle_field, fold_case_simple, like,
     middle_field_needs_sacrificial_tail, raw_last_field, window_caption_is_blank, CommandContext,
     CommandKind, MacroCommand,
 };
@@ -453,22 +453,43 @@ impl MacroCommand for IfClipboardCommand {
         vec!["IF CLIPBOARD".to_string(), self.compared_text.clone()]
     }
     fn to_line(&self) -> String {
-        let text = escape_text(&self.compared_text);
+        let standard = escape_text(&self.compared_text);
         // Text ending in " :" with the default tail: sacrificial
         // form, or the canonical tail re-splits it on reload.
         if !self.not_equals
             && !self.contains
             && self.compare_type == ClipboardCompareType::Equals
-            && middle_field_needs_sacrificial_tail(&text)
+            && middle_field_needs_sacrificial_tail(&standard)
         {
-            return format!("IF CLIPBOARD EQUALS : {text} :");
+            return format!("IF CLIPBOARD EQUALS : {standard} :");
         }
-        format!(
-            "IF CLIPBOARD EQUALS : {} : {} : {}",
-            text,
-            flag(self.not_equals),
-            self.compare_type as i32
-        )
+        let line = |text: &str| {
+            format!(
+                "IF CLIPBOARD EQUALS : {} : {} : {}",
+                text,
+                flag(self.not_equals),
+                self.compare_type as i32
+            )
+        };
+        // Overlapping separators ("a : : 1") survive the plain
+        // chain as a raw " : " that re-splits on reload and
+        // shifts the flag fields; pick an encoding of the same
+        // text that parses back to these exact fields. The
+        // parser derives `contains` from the compare type, so
+        // that field is not part of the comparison.
+        let text = escape_text_middle_field(&self.compared_text, |candidate| {
+            crate::mcr::parse_commands(&line(candidate)).is_ok_and(|cmds| {
+                cmds.len() == 1
+                    && matches!(
+                        cmds[0].lock().unwrap_or_else(|e| e.into_inner()).edit_dialog_fields(),
+                        Some(crate::command::EditDialogFields::IfClip(f))
+                            if f.compared_text == self.compared_text
+                                && f.not_equals == self.not_equals
+                                && f.compare_type == self.compare_type
+                    )
+            })
+        });
+        line(&text)
     }
     fn kind(&self) -> CommandKind {
         CommandKind::If
@@ -3706,10 +3727,7 @@ mod tests {
     fn if_clipboard_lone_colon_middle_field_round_trips() {
         // Unlike a last field, a lone ":" in this escaped MIDDLE
         // field re-splits to itself and the flag fields after it
-        // stay put, so it is representable exactly. (A trailing
-        // " :" or the overlapping " : : " still merges/re-splits
-        // and shifts those fields — the edit dialog refuses those;
-        // see the UI validation tests.)
+        // stay put, so it is representable exactly.
         let c = IfClipboardCommand {
             compared_text: ":".into(),
             contains: true,
@@ -3725,6 +3743,46 @@ mod tests {
             vec!["IF CLIPBOARD".to_string(), ":".to_string()]
         );
         assert_eq!(cmds[0].lock().unwrap().to_line(), line);
+    }
+
+    #[test]
+    fn if_clipboard_overlapping_separator_text_survives_save_reload() {
+        // Same middle-field hazard as SET CLIPBOARD: a loaded
+        // compared text with overlapping separators ("a : : 1")
+        // was written back through the plain escape chain as
+        // "a :: : 1", which re-splits with the text's own "1"
+        // as notEquals and drops the compare-type field. The
+        // writer must pick an encoding that reloads exact.
+        for (text, not_equals, compare_type) in [
+            ("a : : 1", false, ClipboardCompareType::Equals),
+            ("a : : 0", true, ClipboardCompareType::Contains),
+            ("x : : 3", false, ClipboardCompareType::GreaterThan),
+        ] {
+            let c = IfClipboardCommand {
+                compared_text: text.into(),
+                contains: compare_type == ClipboardCompareType::Contains,
+                not_equals,
+                compare_type,
+            };
+            let line = c.to_line();
+            let cmds =
+                crate::mcr::parse_commands(&line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "text {text:?} line `{line}`");
+            let reloaded = cmds[0].lock().unwrap();
+            assert_eq!(
+                reloaded.describe(),
+                vec!["IF CLIPBOARD".to_string(), text.to_string()],
+                "text {text:?} line `{line}`"
+            );
+            match reloaded.edit_dialog_fields() {
+                Some(crate::command::EditDialogFields::IfClip(f)) => {
+                    assert_eq!(f.not_equals, not_equals, "text {text:?} line `{line}`");
+                    assert_eq!(f.compare_type, compare_type, "text {text:?} line `{line}`");
+                }
+                other => panic!("unexpected fields {other:?} for line `{line}`"),
+            }
+            assert_eq!(reloaded.to_line(), line, "text {text:?}");
+        }
     }
 
     #[test]

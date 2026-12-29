@@ -121,9 +121,13 @@ fn payload_arg(
     let Some(path) = positional.first() else {
         return Ok(None);
     };
-    if positional.iter().any(|p| p.is_empty()) {
+    if positional
+        .iter()
+        .any(|p| app::cli::strip_surrounding_quote_pair(p).is_empty())
+    {
         // An empty positional (a shell variable that expanded
-        // away) is a usage error, not a read of the empty path.
+        // away, or the quoted-empty spelling `""`) is a usage
+        // error, not a read of the empty path.
         anyhow::bail!("empty argument\n{USAGE}");
     }
     if positional.len() > 1 {
@@ -132,7 +136,13 @@ fn payload_arg(
             app::bounded_display_line(&positional[1].to_string_lossy())
         );
     }
-    let path = PathBuf::from(path);
+    // One surrounding quote pair is stripped, like the GUI
+    // binary's `--play` file argument: a quoted spelling copied
+    // from a script or task definition plays the named file
+    // instead of failing to read a file literally named
+    // `"x.mcr"`. The stripped path is also the PLAY MACRO
+    // anchor below.
+    let path = PathBuf::from(app::cli::strip_surrounding_quote_pair(path));
     // Keep the file path: relative PLAY MACRO children anchor to
     // its folder (CWD fallback), like every other surface.
     app::read_payload_file(&path).map(|(payload, source)| Some((payload, source, path)))
@@ -498,6 +508,32 @@ mod tests {
             format!("{err:#}").contains("unexpected extra argument `-b.mcr`"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn quoted_positional_path_reads_like_play_flag() {
+        // `--play '"x.mcr"'` strips one surrounding quote pair
+        // (the GUI binary mirrors GetCommandLineArgs), so the
+        // same quoted spelling from a script/task definition
+        // must play through the runner too instead of failing
+        // to read a file literally named `"x.mcr"`. The
+        // stripped path is also the PLAY MACRO anchor.
+        let dir = std::env::temp_dir().join(format!("or_run_test_quoted_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("my macro.mcr");
+        std::fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let quoted = OsString::from(format!("\"{}\"", mcr.display()));
+        let (payload, source, path) = payload_arg(&[quoted])
+            .unwrap()
+            .expect("quoted positional plays");
+        assert_eq!(payload, "DELAY : 1\n");
+        assert_eq!(source, app::PayloadSource::RawMcr);
+        assert_eq!(path, mcr);
+        // A quoted empty spelling is the empty-argument usage
+        // error, like the unquoted empty positional.
+        let err = payload_arg(&argv(&["\"\""])).unwrap_err();
+        assert!(format!("{err:#}").contains("empty"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
