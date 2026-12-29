@@ -6,6 +6,27 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-30 (merged head
+  84a0ef9e, targeted green `-j1` flock on merged head:
+  engine csharp_runner 64/0, ui fonts 9/0; both slices
+  fail-first): RUN CSHARP on a machine with a newer SDK
+  beside only an older WindowsDesktop runtime targeted
+  the older framework but the throwaway project's
+  nuget.config cleared every package source, so restore
+  could not fetch the missing targeting packs and every
+  script died with NU1101; the generated config now
+  re-adds only the stock nuget.org feed, source-mapped
+  to the framework/host ref packs. A broken/empty file
+  merely named like the real MS Sans Serif face blocked
+  registration of the metric-compatible substitute
+  entirely, leaving wide system fallback that clips
+  fixed-layout dialog captions; real-face candidates
+  are now validated and a broken one falls through to
+  the substitute tiers (plain-stem LiberationSans/Arimo
+  files also recognised). Residuals: real Windows
+  SDK/runtime mix and macOS/Windows font behaviour
+  DOC-20, offline targeting-pack fetch still fails,
+  maintainer decisions, glyph/halftone oracle.
 - Two more audit slices merged 2026-12-29 (merged head
   e72c6249, targeted green `-j1` flock on merged head:
   engine mcr_roundtrip_losses 15/0, ui config_dir
