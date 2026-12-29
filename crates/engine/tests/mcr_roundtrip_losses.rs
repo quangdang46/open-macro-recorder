@@ -688,3 +688,55 @@ fn caption_trailing_overlapping_separator_survives_save() {
         ("a : :".to_string(), true)
     );
 }
+
+/// The trailing-overlapping-separator hazard above is not limited
+/// to short values: a caption / clipboard text over 512 chars
+/// ending in `" : :"` loads exact through the tail anchoring, but
+/// the writer's encoding search was skipped past 512 chars, so the
+/// plain escape (`... :: :`) merged its last colon into the tail
+/// field and reload returned a different caption/text. Long
+/// values must get an encoding verified exact on parse-back too.
+#[test]
+fn long_middle_field_trailing_overlapping_separator_survives_save() {
+    let long = "x".repeat(600);
+    for line in [
+        format!("CLOSE WINDOW : {long} : : : 1"),
+        format!("WAIT FOR : {long} : : : appear : 5000 : 1"),
+        format!("SET CLIPBOARD : {long} : : : 0 : Please enter the text to store in clipboard:"),
+        format!("IF CLIPBOARD EQUALS : {long} : : : 0 : 0"),
+        // Long caption with an interior overlapping separator
+        // beside a literal ` :: ` (loaded caption ends
+        // ` : : :: b`): the literal spelling does not unescape
+        // to it, so this needs the right-greedy escape.
+        format!("CLOSE WINDOW : {long} : :: :: b : 1"),
+    ] {
+        let cmd = parse_one(&line);
+        let reloaded = roundtrip(&line);
+        assert_eq!(
+            format!("{:?}", reloaded.lock().unwrap().edit_dialog_fields()),
+            format!("{:?}", cmd.lock().unwrap().edit_dialog_fields()),
+            "{line:?} written as {:?}",
+            cmd.lock().unwrap().to_line()
+        );
+        assert_eq!(
+            reloaded.lock().unwrap().to_line(),
+            cmd.lock().unwrap().to_line(),
+            "{line:?}"
+        );
+    }
+    // The loaded values really carry the long trailing separator.
+    assert_eq!(
+        window_fields(&parse_one(&format!("CLOSE WINDOW : {long} : : : 1"))),
+        (format!("{long} : :"), true)
+    );
+    assert_eq!(
+        set_clipboard_fields(&parse_one(&format!(
+            "SET CLIPBOARD : {long} : : : 0 : Please enter the text to store in clipboard:"
+        ))),
+        (
+            format!("{long} : :"),
+            false,
+            "Please enter the text to store in clipboard:".to_string()
+        )
+    );
+}
