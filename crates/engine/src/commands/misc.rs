@@ -1433,6 +1433,32 @@ pub(crate) fn flag_field(fields: &[&str], i: usize) -> bool {
     fields.get(i).is_some_and(|s| *s == "1")
 }
 
+/// Caption/name field 1 + regex flag field 2 (CLOSE/SWITCH/MOVE
+/// WINDOW, IF WINDOW EXISTS/IN FOCUS, IF PROCESS EXISTS). A
+/// caption ending in `" :"` with the regex flag on has no
+/// sacrificial form — the writer emits the canonical tail, which
+/// merges the trailing colon into the flag field (`... : Notepad
+/// : : 1` splits to caption `Notepad`, flag `: 1`). Return the
+/// colon to the caption and read the flag after it, like the
+/// IF/SET CLIPBOARD colon-flag anchoring; otherwise the caption
+/// loses its colon and regex silently flips off on reload.
+/// `flag_required` keeps MOVE WINDOW's unguarded `array[2]` read
+/// a parse error; the other commands treat a missing flag as
+/// regex-off.
+pub(crate) fn caption_and_regex_flag(
+    fields: &[&str],
+    flag_required: bool,
+) -> Result<(String, bool), String> {
+    let caption = mcr::unescape_title(field(fields, 1)?);
+    match fields.get(2).copied() {
+        Some(": 0") => Ok((format!("{caption} :"), false)),
+        Some(": 1") => Ok((format!("{caption} :"), true)),
+        Some(f) => Ok((caption, f == "1")),
+        None if flag_required => Err(field(fields, 2).unwrap_err()),
+        None => Ok((caption, false)),
+    }
+}
+
 /// `new Rect(left, top, right, bottom)` from the `L ; T ; W ; H` parts —
 /// C# computes `right = left + width`, `bottom = top + height` in
 /// unchecked int arithmetic, so `wrapping_add` matches (no panic on
@@ -1501,20 +1527,27 @@ impl CommandParser for MiscCommandParser {
             "RASCONNECT" => mcr::shared_command(RasCommand {
                 connection_name: field(&fields, 1)?.to_string(),
             }),
-            "CLOSE WINDOW" => mcr::shared_command(CloseWindowCommand {
-                window_caption: mcr::unescape_title(field(&fields, 1)?),
-                treat_as_regex: flag_field(&fields, 2),
-            }),
-            "SWITCH TO WINDOW" => mcr::shared_command(SwitchToWindowCommand {
-                window_caption: mcr::unescape_title(field(&fields, 1)?),
-                treat_as_regex: flag_field(&fields, 2),
-            }),
+            "CLOSE WINDOW" => {
+                let (window_caption, treat_as_regex) = caption_and_regex_flag(&fields, false)?;
+                mcr::shared_command(CloseWindowCommand {
+                    window_caption,
+                    treat_as_regex,
+                })
+            }
+            "SWITCH TO WINDOW" => {
+                let (window_caption, treat_as_regex) = caption_and_regex_flag(&fields, false)?;
+                mcr::shared_command(SwitchToWindowCommand {
+                    window_caption,
+                    treat_as_regex,
+                })
+            }
             "MOVE WINDOW" => {
+                // C# reads `array[2]` unguarded in the object
+                // initializer — a 2-field line throws and aborts.
+                let (window_caption, treat_as_regex) = caption_and_regex_flag(&fields, true)?;
                 let mut c = MoveWindowCommand {
-                    window_caption: mcr::unescape_title(field(&fields, 1)?),
-                    // C# reads `array[2]` unguarded in the object
-                    // initializer — a 2-field line throws and aborts.
-                    treat_as_regex: field(&fields, 2)? == "1",
+                    window_caption,
+                    treat_as_regex,
                     state: 0,
                     rect: Rect::EMPTY,
                 };
