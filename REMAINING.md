@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  34fe5126, targeted green `-j1` flock on merged head:
+  engine 9/0; both slices fail-first): the desktop
+  association text read judged regular-file/size from
+  path metadata then opened blocking, so a .desktop or
+  mimeapps.list swapped for a FIFO/device hung OPEN
+  FILE playback, and the XDG_DATA_DIRS/XDG_CONFIG_DIRS
+  lists and XDG_CURRENT_DESKTOP prefixes feeding the
+  lookup were uncapped; the read now opens
+  non-blocking and judges the opened fd, honoured dirs
+  cap at 64 unique (4096 scanned, per-user dir always
+  kept), prefixes at 16. The macro text load probed the
+  path then opened blocking, so a macro path swapped
+  for a FIFO/device hung GUI/launcher/collection loads;
+  it now opens non-blocking on unix and judges the
+  opened file (existing 256 MiB cap and decode
+  semantics preserved; a directory now errors
+  InvalidInput). Residuals: uncapped PATH scans in
+  association/open resolution (headless open_file_plan,
+  resolve_associated_program, try_exec_found),
+  write_if_changed metadata-to-open swap,
+  fallback_prompt helper-side stdin read, desktop scan
+  budget not shared across candidate IDs, non-unix
+  named-pipe macro open, real Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   d06131a7, targeted green `-j1` flock on merged head:
   engine 8/0; both slices fail-first): the settings
   store read judged regular-file/size from path
