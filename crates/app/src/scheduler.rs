@@ -1189,7 +1189,8 @@ impl CommandRunner for ProcessRunner {
             Err(_) => return Some((false, Vec::new())),
         };
         let mut stdout = child.stdout.take()?;
-        let reader = std::thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::channel::<(Vec<u8>, bool)>();
+        std::thread::spawn(move || {
             let mut kept = Vec::new();
             let mut buf = [0u8; 8192];
             let mut over = false;
@@ -1205,11 +1206,28 @@ impl CommandRunner for ProcessRunner {
                     }
                 }
             }
-            (kept, over)
+            // Receiver gone (capture abandoned below): the
+            // result is simply dropped; draining above already
+            // kept the writer unblocked while it ran.
+            let _ = tx.send((kept, over));
         });
         wait_exit_timeout(&mut child);
         let success = child.try_wait().ok()??.success();
-        let (kept, over) = reader.join().ok()?;
+        // Bounded post-exit grace for the reader's EOF: the
+        // kill bound above covers the child only, so a
+        // grandchild inheriting stdout (a backgrounded sleeper
+        // in a `crontab`/`schtasks` wrapper) held an unbounded
+        // reader join open until it exited, freezing
+        // `apply_all` at every app start far past the bound.
+        // No EOF within the grace means more output could
+        // still arrive, so the capture is unknown (`None` —
+        // trust the applied marker), never a truncated
+        // verdict, exactly like the over-bound case. The
+        // detached reader keeps draining (retention still
+        // capped) until the pipe finally closes.
+        let (kept, over) = rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .ok()?;
         if over {
             return None;
         }
@@ -17250,6 +17268,46 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    /// A capture child that prints, backgrounds a sleeper
+    /// inheriting stdout, and exits 0 must not hang the drift
+    /// probe until the sleeper ends: the 10s kill bound covers
+    /// the child only, so joining the stdout reader unbounded
+    /// froze `apply_all` (every app start) far past it. The
+    /// capture is untrustworthy then — more output could still
+    /// arrive — so it reports unknown (`None`, trust the
+    /// applied marker), never a truncated verdict.
+    #[cfg(unix)]
+    #[test]
+    fn capture_argv_grandchild_holding_stdout_does_not_hang() {
+        let started = std::time::Instant::now();
+        let got = ProcessRunner.capture_argv(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "echo probe-output; sleep 30 & exit 0".to_string(),
+            ],
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(got, None);
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "capture took {elapsed:?}"
+        );
+    }
+
+    /// The post-exit grace must not break the ordinary
+    /// capture: a child that prints and exits (EOF at once)
+    /// still returns its exact output and status.
+    #[cfg(unix)]
+    #[test]
+    fn capture_argv_returns_output_on_clean_exit() {
+        let got = ProcessRunner.capture_argv(
+            "/bin/sh",
+            &["-c".to_string(), "printf probe-output".to_string()],
+        );
+        assert_eq!(got, Some((true, b"probe-output".to_vec())));
+    }
 
     /// Injected command runner — records `(program, args)` instead of
     /// spawning, so schtasks/launchctl never run in tests.
