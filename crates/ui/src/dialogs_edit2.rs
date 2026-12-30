@@ -94,6 +94,7 @@ use openrecorder_engine::command::{
 use openrecorder_engine::commands_if::{
     IfFileExistsCommand, IfProcessExistsCommand, IfWindowExistsCommand, IfWindowInFocusCommand,
 };
+use openrecorder_engine::commands_wait::wait_process_name_is_blank;
 use openrecorder_engine::host::PlatformHost;
 use openrecorder_engine::primitives::Rect;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -1418,23 +1419,28 @@ impl IfProcessDraft {
     }
 
     /// `SaveCommand` — blank name rejected; stored verbatim.
+    /// Blank is the engine playback guard's definition, not a
+    /// plain trim: ".exe" alone (the matcher strips it to the
+    /// empty pattern) and ignorable-only paste artefacts name no
+    /// process, so saving one would store a condition playback
+    /// always evaluates false, like WAIT FOR PROCESS.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         let prev = match cmd.edit_dialog_fields() {
             Some(EditDialogFields::ProcessName(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        if self.process_name_text.trim().is_empty() {
-            return Err(DialogReject::MessageFocused {
-                text: INVALID_PROCESS_NAME_MESSAGE,
-                focus: "processes",
-            });
-        }
         let name = preserved_caption_field(
             &prev.process_name,
             &self.process_name_text,
             prev.treat_as_regex,
             self.treat_as_regex,
         );
+        if wait_process_name_is_blank(&name.normalized) {
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_PROCESS_NAME_MESSAGE,
+                focus: "processes",
+            });
+        }
         reject_caption_nul(&name.stored, self.treat_as_regex)?;
         if name.needs_representability_check() {
             reject_process_name_line_break(&self.process_name_text)?;
@@ -5681,6 +5687,58 @@ mod tests {
                 lock_command(&cmd).unwrap().to_line(),
                 "IF PROCESS EXISTS : orig : 0"
             );
+        }
+        // Process names that are blank only under the engine
+        // playback guard's definition — ".exe" alone (the matcher
+        // strips it to the empty pattern), ignorable-only paste
+        // artefacts a plain trim misses — are rejected too, in
+        // both regex modes, like WAIT FOR PROCESS: playback
+        // matches nothing for them, so saving one would store a
+        // condition that can never be true.
+        for blank in [
+            ".exe",
+            "..exe",
+            ".e\u{AD}xe",
+            ".exe\u{AD}",
+            "\u{AD}",
+            " \u{200B} ",
+        ] {
+            for treat_as_regex in [false, true] {
+                let cmd = shared(IfProcessExistsCommand {
+                    process_name: "orig".into(),
+                    treat_as_regex: false,
+                });
+                assert_eq!(
+                    IfProcessDraft {
+                        process_name_text: blank.into(),
+                        treat_as_regex,
+                    }
+                    .commit(&cmd),
+                    Err(DialogReject::MessageFocused {
+                        text: INVALID_PROCESS_NAME_MESSAGE,
+                        focus: "processes",
+                    }),
+                    "process name {blank:?} regex={treat_as_regex}"
+                );
+                assert_eq!(
+                    lock_command(&cmd).unwrap().to_line(),
+                    "IF PROCESS EXISTS : orig : 0"
+                );
+            }
+        }
+        // Controls: real names and explicit match-any spellings
+        // stay saveable.
+        for ok in ["foo.exe", ".foo.exe", "*", ".*"] {
+            let cmd = shared(IfProcessExistsCommand {
+                process_name: "orig".into(),
+                treat_as_regex: false,
+            });
+            IfProcessDraft {
+                process_name_text: ok.into(),
+                treat_as_regex: false,
+            }
+            .commit(&cmd)
+            .unwrap_or_else(|e| panic!("process name {ok:?} must save: {e:?}"));
         }
     }
 

@@ -1138,8 +1138,8 @@ impl MacroCommand for IfProcessExistsCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
-        // A blank name (hand-edited file, or ".exe" alone, which
-        // the edit dialog's trim check lets through) must match
+        // A blank name (hand-edited file; the edit dialog rejects
+        // it, ".exe" alone included) must match
         // nothing, like IF WINDOW EXISTS / IN FOCUS with a blank
         // caption: the matcher strips it to the empty pattern,
         // which matches EVERY running process, so the gated body
@@ -4857,8 +4857,8 @@ mod tests {
 
     #[test]
     fn if_process_exists_blank_name_matches_nothing() {
-        // A blank name (hand-edited file, or ".exe" alone, which
-        // the edit dialog's trim check lets through) strips to the
+        // A blank name (hand-edited file; the edit dialog rejects
+        // it, ".exe" alone included) strips to the
         // empty pattern in the backend matcher, and the empty
         // pattern matches EVERY running process — so the gated
         // body ran unconditionally. Like IF WINDOW IN FOCUS /
