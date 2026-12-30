@@ -847,7 +847,7 @@ fn gsettings_get_with(program: &str, schema: &str, key: &str) -> Option<String> 
         rx
     });
     let mut out: Vec<u8> = Vec::new();
-    let mut collect = |out: &mut Vec<u8>| {
+    let collect = |out: &mut Vec<u8>| {
         if let Some(rx) = &stdout_rx {
             while let Ok(chunk) = rx.try_recv() {
                 out.extend_from_slice(&chunk);
