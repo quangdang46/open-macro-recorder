@@ -1310,13 +1310,21 @@ fn ui_font() -> Option<&'static ab_glyph::FontVec> {
                 "/usr/share/fonts/truetype/msttcorefonts/Arial.ttf",
             ]
         };
-        candidates.iter().find_map(|p| {
-            std::fs::read(p)
-                .ok()
-                .and_then(|b| ab_glyph::FontVec::try_from_vec(b).ok())
-        })
+        load_ui_font(candidates)
     })
     .as_ref()
+}
+
+/// First candidate that reads and parses as a font. Reads go
+/// through the bounded font reader: these are fixed system paths,
+/// but a huge/corrupt file there — or a FIFO/device squatting on
+/// the path — must read as absent (width heuristic fallback), not
+/// load whole into memory or block first strip sizing.
+fn load_ui_font(candidates: &[&str]) -> Option<ab_glyph::FontVec> {
+    candidates.iter().find_map(|p| {
+        crate::fonts::read_font_file(std::path::Path::new(p))
+            .and_then(|b| ab_glyph::FontVec::try_from_vec(b).ok())
+    })
 }
 
 fn font_text_width(text: &str) -> Option<f32> {
@@ -4337,6 +4345,62 @@ mod tests {
                 assert_eq!(read_theme_file_capped(&fifo, 64), None);
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_font_load_rejects_oversized_and_non_regular() {
+        // The measuring face is read from fixed system paths at
+        // first strip sizing. A huge/corrupt file there (or a
+        // FIFO/device squatting on the path) must read as absent
+        // — falling back to the width heuristic — not load whole
+        // into memory or block opening. Real faces are well under
+        // the 32 MiB cap fonts.rs already applies.
+        let real =
+            std::path::Path::new("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf");
+        if !real.exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("openrecorder-ui-font-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A valid face padded past the cap still parses if read
+        // whole, so only a bounded read rejects it.
+        let huge = dir.join("arial.ttf");
+        std::fs::copy(real, &huge).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&huge)
+            .unwrap()
+            .set_len(32 * 1024 * 1024 + 1)
+            .unwrap();
+        let huge = huge.to_str().unwrap().to_owned();
+        assert!(load_ui_font(&[&huge]).is_none(), "oversized face loaded");
+        // A directory carrying a font name reads as absent.
+        let subdir = dir.join("tahoma.ttf");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let subdir = subdir.to_str().unwrap().to_owned();
+        assert!(load_ui_font(&[&subdir]).is_none());
+        // A FIFO at the font path must not block on open.
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("micross.ttf");
+            if std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                let fifo = fifo.to_str().unwrap().to_owned();
+                assert!(load_ui_font(&[&fifo]).is_none());
+            }
+        }
+        // Positive control: an ordinary face still loads, and an
+        // oversized first candidate falls through to it.
+        let good = dir.join("good.ttf");
+        std::fs::copy(real, &good).unwrap();
+        let good = good.to_str().unwrap().to_owned();
+        assert!(load_ui_font(&[&good]).is_some());
+        assert!(load_ui_font(&[&huge, &good]).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

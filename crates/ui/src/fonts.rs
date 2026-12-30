@@ -213,7 +213,7 @@ const MAX_FONT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// startup before the first window opens, and neither must a huge
 /// regular file. The `take` bound also covers a file that grows
 /// between the metadata check and the read.
-fn read_font_file(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_font_file(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     let metadata = std::fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_FONT_FILE_BYTES {
