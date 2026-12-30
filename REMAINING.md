@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  76cce229, targeted green `-j1` flock on merged head:
+  engine in_place_backup 2/0, ui launchctl 1/0 under
+  Xvfb; both slices fail-first): the in-place rollback
+  snapshot opened the destination with a plain blocking
+  open and unbounded read_to_end trusting an earlier
+  stat, so a destination swapped for a FIFO/device (or
+  grown) between stat and snapshot hung or OOMed a
+  settings/macro/COPY FILE save, and the streamed
+  fallback re-opened the same path blocking too; both
+  now open non-blocking, require a regular file, and
+  the in-memory read is bounded at old_len+1. macOS
+  launchctl autostart probe/enable ran unbounded
+  .output()/.status() with inherited stdin on the UI
+  thread, so a wedged launchd hung launcher Settings
+  open/commit and print-disabled output was retained
+  whole; all three calls now run null-stdio with a
+  3s bound, bounded reap, and 1 MiB retained-output
+  cap (over-cap probe reads unknown, not truncated).
+  Residuals: Windows in-place snapshot fd check
+  unverified on real Windows, real launchctl
+  unverified on macOS, fallback_prompt helper-side
+  stdin read and dialog_shell handoff wait noted
+  lower-impact, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   c446bfb2, targeted green `-j1` flock on merged head:
   engine settings_save_lock_drop 1/0, app
   database_refresh_helper 1/0; engine slice fail-first):
