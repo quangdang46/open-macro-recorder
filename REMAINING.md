@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  9aee775b, targeted green `-j1` flock on merged head:
+  engine macos_resolve_bare_name 3/0, ui fallback_prompt
+  28/0; both slices fail-first): macOS bare-name OPEN
+  FILE resolution scanned PATH unbounded, duplicates
+  included; it now probes at most 256 unique dirs /
+  4096 entries scanned, duplicates dropped, order and
+  empty/relative entries preserved, past-cap reads as
+  not-found via PATH with the fixed standard-location
+  fallback intact (darwin target check green, not yet
+  exercised on a real Mac). The fallback prompt helper
+  read its stdin request unbounded, so a huge or
+  never-ending stream was retained whole or parked the
+  helper; the read now stops just past a cap sized to
+  every legitimate parent request (1 MiB answer cap +
+  64 KiB) and rejects over-cap input whole rather than
+  truncating it. Residuals: desktop budget not shared
+  across candidate IDs, non-unix named-pipe macro open,
+  real Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   445ce294, targeted green `-j1` flock on merged head:
   engine dotnet PATH-bound, ui autostart TryExec
   PATH-bound; both slices fail-first): RUN CSHARP
