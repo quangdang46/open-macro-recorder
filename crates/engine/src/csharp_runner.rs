@@ -787,6 +787,25 @@ fn parse_stat_ppid_starttime(stat: &str) -> Option<(u32, u64)> {
     Some((ppid, starttime))
 }
 
+/// Most `(pid, ppid)` pairs the macOS kill-time `ps` scan
+/// retains — the same table-size bound the libproc snapshot
+/// above applies. A real table is orders of magnitude
+/// smaller; the cap only bites a table swollen by the very
+/// script being stopped (or a misbehaving `ps`), whose output
+/// must not grow retention without bound on the stop path.
+/// Pairs past the cap are drained and dropped, so a
+/// descendant listed only there falls back to the
+/// process-group and tracker nets, as with the snapshot cap.
+#[cfg(target_os = "macos")]
+const PS_PAIRS_MAX_RETAINED: usize = 1 << 20;
+
+/// Longest `ps -axo pid=,ppid=` line retained for parsing.
+/// Two padded decimal pids need well under this; a longer
+/// line is malformed and dropped whole — never parsed
+/// truncated, which could name a wrong pid to kill.
+#[cfg(any(target_os = "macos", test))]
+const PS_LINE_MAX_RETAINED_BYTES: usize = 64;
+
 #[cfg(target_os = "macos")]
 fn descendant_pids(root: u32) -> Vec<u32> {
     // Kill-time ppid enumeration stays on `ps`: it covers every
@@ -795,29 +814,92 @@ fn descendant_pids(root: u32) -> Vec<u32> {
     // enough for tracking — descendants of our own child are
     // ours — but the one-shot kill net keeps the wider view.
     // A failed scan degrades to the old direct-child kill.
-    let output = Command::new("/bin/ps")
+    // Stdout is stream-parsed with bounded retention (see
+    // [`read_ps_pairs`]) instead of `Command::output()`, which
+    // retained all of stdout and stderr plus a decoded copy;
+    // stderr is not read at all, so it goes to null rather
+    // than a pipe nobody drains.
+    let spawned = Command::new("/bin/ps")
         .args(["-axo", "pid=,ppid="])
-        .output();
-    match output {
-        Ok(out) if out.status.success() => {
-            descendants_from_pairs(root, &parse_ps_pairs(&String::from_utf8_lossy(&out.stdout)))
-        }
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = spawned else {
+        return Vec::new();
+    };
+    let pairs = match child.stdout.take() {
+        Some(mut stdout) => read_ps_pairs(&mut stdout, PS_PAIRS_MAX_RETAINED),
+        None => Vec::new(),
+    };
+    match child.wait() {
+        Ok(status) if status.success() => descendants_from_pairs(root, &pairs),
         _ => Vec::new(),
     }
 }
 
-/// Parse `ps -axo pid=,ppid=` lines into `(pid, ppid)` pairs;
-/// malformed lines are skipped.
+/// Parse one `ps -axo pid=,ppid=` line into a `(pid, ppid)`
+/// pair; malformed lines yield `None`.
 #[cfg(any(target_os = "macos", test))]
+fn parse_ps_line(line: &[u8]) -> Option<(u32, u32)> {
+    let mut fields = std::str::from_utf8(line).ok()?.split_whitespace();
+    let pid: u32 = fields.next()?.parse().ok()?;
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    Some((pid, ppid))
+}
+
+/// Parse `ps -axo pid=,ppid=` text into `(pid, ppid)` pairs;
+/// malformed lines are skipped. Test-only: production
+/// stream-parses via [`read_ps_pairs`].
+#[cfg(test)]
 fn parse_ps_pairs(text: &str) -> Vec<(u32, u32)> {
     text.lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let pid: u32 = fields.next()?.parse().ok()?;
-            let ppid: u32 = fields.next()?.parse().ok()?;
-            Some((pid, ppid))
-        })
+        .filter_map(|line| parse_ps_line(line.as_bytes()))
         .collect()
+}
+
+/// Stream-parse `ps -axo pid=,ppid=` output, retaining at
+/// most `max_pairs` pairs. Reading continues to EOF past
+/// the cap (and past any over-long line, dropped whole) so
+/// `ps` never blocks on a full pipe, but neither the pair
+/// list nor the current line grows without bound. A read
+/// error ends the scan with whatever parsed so far; the
+/// caller still checks the exit status before trusting it.
+#[cfg(any(target_os = "macos", test))]
+fn read_ps_pairs(reader: &mut impl std::io::Read, max_pairs: usize) -> Vec<(u32, u32)> {
+    let mut pairs = Vec::new();
+    let mut line: Vec<u8> = Vec::new();
+    let mut line_overlong = false;
+    let finish_line = |line: &mut Vec<u8>, overlong: &mut bool, pairs: &mut Vec<(u32, u32)>| {
+        if !*overlong && pairs.len() < max_pairs {
+            if let Some(pair) = parse_ps_line(line) {
+                pairs.push(pair);
+            }
+        }
+        line.clear();
+        *overlong = false;
+    };
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                for &byte in &chunk[..n] {
+                    if byte == b'\n' {
+                        finish_line(&mut line, &mut line_overlong, &mut pairs);
+                    } else if line.len() < PS_LINE_MAX_RETAINED_BYTES {
+                        line.push(byte);
+                    } else {
+                        line_overlong = true;
+                    }
+                }
+            }
+        }
+    }
+    if !line.is_empty() || line_overlong {
+        finish_line(&mut line, &mut line_overlong, &mut pairs);
+    }
+    pairs
 }
 
 #[cfg(windows)]
@@ -3400,6 +3482,35 @@ mod tests {
             parse_ps_pairs("  10     1\n  11    10\njunk line\n 12 11\n"),
             vec![(10, 1), (11, 10), (12, 11)]
         );
+    }
+
+    #[test]
+    fn read_ps_pairs_caps_retention_and_drains() {
+        // Regression: the macOS kill-time scan used
+        // `Command::output()`, retaining all of `ps` stdout
+        // (and stderr) plus a lossy-decoded copy before
+        // parsing. A process table swollen by the very script
+        // being stopped (or a misbehaving `ps`) grew that
+        // retention without bound on the stop path. Retention
+        // is now capped while draining continues to EOF, so
+        // `ps` never blocks on a full pipe; an over-long line
+        // is dropped whole rather than parsed truncated into
+        // a wrong pid, and lines after it still parse.
+        let mut input = Vec::new();
+        input.extend_from_slice(b"  10     1\n");
+        input.extend_from_slice(&vec![b'x'; 1 << 20]);
+        input.extend_from_slice(b"\n  11    10\n  12    11\n  13    12\n");
+        let mut cursor = std::io::Cursor::new(input.clone());
+        let pairs = read_ps_pairs(&mut cursor, 3);
+        assert_eq!(pairs, vec![(10, 1), (11, 10), (12, 11)]);
+        assert_eq!(
+            cursor.position(),
+            input.len() as u64,
+            "drain must reach EOF past the retention cap"
+        );
+        // A final line without a newline still parses.
+        let mut cursor = std::io::Cursor::new(b"  10     1\n  11    10".to_vec());
+        assert_eq!(read_ps_pairs(&mut cursor, 8), vec![(10, 1), (11, 10)]);
     }
 
     #[test]
