@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  0b31afdb, targeted green `-j1` flock on merged head:
+  app capture_argv 6/0, engine restore_token 2/0;
+  both slices fail-first): a scheduler probe whose
+  child exited but left a silent grandchild holding
+  stdout leaked the abandoned reader thread and pipe
+  fd until the grandchild wrote or died, accumulating
+  across apply_all probes in a long-lived process;
+  the unix reader now polls with a 100ms timeout, sees
+  the abandoned flag, and drops the pipe (writer gets
+  EPIPE), verdict semantics unchanged. Wayland portal
+  restore-token files were read unbounded in two
+  places, so a FIFO/device/huge file at the token
+  path could hang or OOM first playback injection or
+  recording capture; loads now refuse non-regular or
+  >64 KiB files and read as "no token" (portal
+  re-prompts, fresh token overwrites), both clients
+  sharing one loader. Residuals: Windows abandoned
+  reader still blocks to EOF/next write (verdict
+  bounded), macOS poll unverified on real hardware,
+  given-up reap may leave a zombie, real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   ca07b324, targeted green `-j1` flock on merged head:
   app capture_argv/stdin_is_null/reap_bounded, ui
   fallback_prompt 26/0 under Xvfb; app slice
