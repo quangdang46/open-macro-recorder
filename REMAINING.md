@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  0a4a51fc, targeted green `-j1` flock on merged head:
+  ui raw_fields_reject_field_separator 2/0 under Xvfb,
+  engine macro_path:: 27/0; both slices fail-first):
+  the DELETE FILE / OPEN WEBSITE / RASCONNECT / COPY
+  FILE destination dialogs still refused " : " even
+  though the loader now re-joins that tail, so such
+  macros could not be created or edited in the UI
+  (and an untouched stored OPEN WEBSITE target with
+  " : " was trapped on OK); the dialogs now accept
+  it, middle fields still refuse. OPEN FILE env
+  spelling expansion re-ran the lookup per occurrence
+  and re-collected/case-folded the whole environment
+  per distinct undefined %VAR%, so a hand-edited
+  macro with many spellings stalled playback past
+  the stop checks; resolutions are now memoized per
+  expansion with one lazily taken pre-folded env
+  snapshot, semantics unchanged. Residuals: COPY
+  source separator unrepresentable, per-occurrence
+  allocation, real-desktop/DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   eab7c549, targeted green `-j1` flock on merged head:
   engine separator_text_not_truncated 5/0 +
   raw_text_fields 1/0, ui csharp_load_apply 1/0 under
