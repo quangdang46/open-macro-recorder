@@ -89,10 +89,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use openrecorder_engine::command::{
-    parse_numeric, CommentDialogFields, EditDialogFields, GotoDialogFields, IfClipDialogFields,
-    IfCurIterDialogFields, IfMessageDialogFields, LabelDialogFields, MacroCommand,
-    MessageBoxDialogFields, PlayMacroDialogFields, RasDialogFields, RepeatDialogFields,
-    RunCSharpDialogFields, SharedCommand, ShutdownDialogFields, UrlDialogFields,
+    parse_numeric, window_caption_is_blank, CommentDialogFields, EditDialogFields,
+    GotoDialogFields, IfClipDialogFields, IfCurIterDialogFields, IfMessageDialogFields,
+    LabelDialogFields, MacroCommand, MessageBoxDialogFields, PlayMacroDialogFields,
+    RasDialogFields, RepeatDialogFields, RunCSharpDialogFields, SharedCommand,
+    ShutdownDialogFields, UrlDialogFields,
 };
 use openrecorder_engine::commands_if::{IfClipboardCommand, IfCurIterCommand, IfMessageCommand};
 use openrecorder_engine::primitives::ClipboardCompareType;
@@ -2688,8 +2689,15 @@ impl UrlDraft {
         // `https://:8080/`, `https://user@/` and a host with a
         // space in it were stored as valid and only failed at
         // playback, as did a non-numeric or out-of-range port.
-        // Spaces later in the address (path/query) stay accepted,
-        // as do userinfo, an empty port and a bracketed IPv6 host.
+        // So was a host — or one DNS label of it — made only of
+        // blank-looking chars (the braille blank, a zero-width
+        // space, a soft hyphen, a Hangul filler): it renders as
+        // an empty host, like the blank caption the window
+        // dialogs reject, and IDNA mapping drops the ignorable
+        // chars and disallows the rest, leaving an empty label
+        // no browser can open. Spaces later in the address
+        // (path/query) stay accepted, as do userinfo, an empty
+        // port and a bracketed IPv6 host.
         fn authority_names_a_host(rest: &str) -> bool {
             let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
             if authority.is_empty() || authority.chars().any(char::is_whitespace) {
@@ -2707,7 +2715,7 @@ impl UrlDraft {
                 let Some((host, after)) = bracketed.split_once(']') else {
                     return false;
                 };
-                if host.is_empty() {
+                if host.is_empty() || window_caption_is_blank(host) {
                     return false;
                 }
                 return match after {
@@ -2721,7 +2729,14 @@ impl UrlDraft {
                 Some((host, port)) => (host, Some(port)),
                 None => (host_port, None),
             };
-            !host.is_empty() && !host.contains(['[', ']']) && port_ok(port)
+            // A label of only blank-looking chars names no host
+            // (see above); the IDNA label separators count as
+            // dots here, as they do in a browser. Empty labels
+            // (a trailing dot) keep their existing acceptance.
+            let blank_label = host
+                .split(['.', '\u{3002}', '\u{FF0E}', '\u{FF61}'])
+                .any(|label| !label.is_empty() && window_caption_is_blank(label));
+            !host.is_empty() && !blank_label && !host.contains(['[', ']']) && port_ok(port)
         }
         let web_address =
             rest.is_some_and(authority_names_a_host) && !url.chars().any(char::is_control);
@@ -7383,6 +7398,14 @@ mod tests {
             ("https://example.com/a?b=c#d", "https://example.com/a?b=c#d"),
             // Spaces and unicode/IDN in the address stay accepted.
             ("https://münchen.example/a b", "https://münchen.example/a b"),
+            // An invisible char inside a real label (the ZWNJ a
+            // Persian IDN label needs) and a trailing dot are not
+            // a blank host.
+            (
+                "https://\u{645}\u{6CC}\u{200C}\u{634}\u{648}\u{62F}.example/",
+                "https://\u{645}\u{6CC}\u{200C}\u{634}\u{648}\u{62F}.example/",
+            ),
+            ("https://example.com./", "https://example.com./"),
             // Userinfo, a port (empty included), a bracketed IPv6
             // host and a backslash path separator are all real
             // addresses a browser opens.
@@ -7439,6 +7462,22 @@ mod tests {
             "https://#frag",
             "https://:8080/path",
             "https://user@/path",
+            // A host (or one DNS label of it) made only of
+            // blank-looking chars — the braille blank, a
+            // zero-width space, a soft hyphen, a Hangul filler —
+            // renders as an empty host in the field, like the
+            // blank caption the window dialogs reject, and names
+            // no host a browser can open: IDNA mapping drops the
+            // ignorable chars and disallows the rest, leaving an
+            // empty label. It used to save and only fail at
+            // playback.
+            "https://\u{2800}/path",
+            "https://\u{200B}/",
+            "https://\u{AD}/",
+            "https://user@\u{3164}:8080/",
+            "https://\u{2800}.example.com/",
+            "https://example.\u{200B}/",
+            "https://[\u{2800}]/",
             "https://exa mple.com/path",
             "https://example.com:abc/path",
             "https://example.com:99999/path",
