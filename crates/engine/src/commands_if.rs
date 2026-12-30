@@ -17,6 +17,7 @@ use crate::command::{
     window_caption_is_blank, CommandContext, CommandKind, MacroCommand,
 };
 use crate::commands::flow::skip_to_else_or_endif;
+use crate::commands_wait::wait_process_name_is_blank;
 use crate::dotnet_regex::{compile_user_regex, fancy_is_match_warned, UserRegex};
 use crate::primitives::{ClipboardCompareType, Rect};
 use crate::screen_match::{
@@ -1137,6 +1138,16 @@ impl MacroCommand for IfProcessExistsCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
+        // A blank name (hand-edited file, or ".exe" alone, which
+        // the edit dialog's trim check lets through) must match
+        // nothing, like IF WINDOW EXISTS / IN FOCUS with a blank
+        // caption: the matcher strips it to the empty pattern,
+        // which matches EVERY running process, so the gated body
+        // would run unconditionally. Explicit match-any spellings
+        // (`*`, `.*`) keep working.
+        if wait_process_name_is_blank(&self.process_name) {
+            return if_process(false, ctx);
+        }
         // NOTE: C# falls back to a `ps` scan when Host.ProcessExists is null;
         // the PlatformHost trait cannot express "unsupported", so hosts that
         // don't implement process_exists report false (see bead report).
@@ -1897,8 +1908,12 @@ impl IfWindowInFocusCommand {
 
 impl IfProcessExistsCommand {
     /// `btnTest` condition for IF PROCESS EXISTS —
-    /// `Host.ProcessExists(name, regex)`.
+    /// `Host.ProcessExists(name, regex)`. A blank name matches
+    /// nothing, like playback (see `process`).
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
+        if wait_process_name_is_blank(&self.process_name) {
+            return false;
+        }
         host.process_exists(&self.process_name, self.treat_as_regex)
     }
 
@@ -1906,9 +1921,12 @@ impl IfProcessExistsCommand {
     /// `FindProcessByName` throws (invalid pattern → `new Regex`
     /// ArgumentException) — `BaseEditIfForm.btnTest_Click`'s
     /// catch-all shows "Error. Could not test the IF command." for it.
-    /// An empty name does NOT throw — .NET's full-scan fallback
-    /// matches every process.
+    /// A blank name does NOT throw — it matches nothing, like
+    /// playback (see `process`).
     pub fn eval_condition_checked(&self, host: &dyn crate::host::PlatformHost) -> Option<bool> {
+        if wait_process_name_is_blank(&self.process_name) {
+            return Some(false);
+        }
         host.process_exists_checked(&self.process_name, self.treat_as_regex)
     }
 }
@@ -4835,5 +4853,84 @@ mod tests {
         // btnTest checked one (unsupported patterns queue warn-once
         // there instead of logging stderr-only).
         assert_eq!(*host.process_playback_calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn if_process_exists_blank_name_matches_nothing() {
+        // A blank name (hand-edited file, or ".exe" alone, which
+        // the edit dialog's trim check lets through) strips to the
+        // empty pattern in the backend matcher, and the empty
+        // pattern matches EVERY running process — so the gated
+        // body ran unconditionally. Like IF WINDOW IN FOCUS /
+        // EXISTS with a blank caption, it must match nothing and
+        // take the ELSE branch, without enumerating processes.
+        // The mock host reports a match for any name it is asked
+        // about, standing in for that match-all backend result.
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let settings = Settings::default();
+        for name in ["", "   ", ".exe", "..exe", "\u{AD}"] {
+            for treat_as_regex in [false, true] {
+                let host = MockHost {
+                    process_exists: true,
+                    ..Default::default()
+                };
+                let mut playback = MockPlayback {
+                    stopped: AtomicBool::new(false),
+                    confirm: false,
+                };
+                let mut repeaters = Vec::new();
+                let mut c = IfProcessExistsCommand {
+                    process_name: name.into(),
+                    treat_as_regex,
+                };
+                assert!(!c.eval_condition(&host), "name {name:?}");
+                assert_eq!(
+                    c.eval_condition_checked(&host),
+                    Some(false),
+                    "name {name:?}"
+                );
+                let parts = base_parts(
+                    &commands,
+                    &labels,
+                    &mut repeaters,
+                    &host,
+                    &mut playback,
+                    &settings,
+                );
+                assert_eq!(
+                    run(0, parts, |cx| c.process(cx)),
+                    Some(1),
+                    "name {name:?} regex={treat_as_regex}"
+                );
+                assert_eq!(*host.process_playback_calls.lock().unwrap(), 0);
+            }
+        }
+        // Explicit match-any spellings keep working.
+        for (name, treat_as_regex) in [("*", false), (".*", true)] {
+            let host = MockHost {
+                process_exists: true,
+                ..Default::default()
+            };
+            let mut playback = MockPlayback {
+                stopped: AtomicBool::new(false),
+                confirm: false,
+            };
+            let mut repeaters = Vec::new();
+            let mut c = IfProcessExistsCommand {
+                process_name: name.into(),
+                treat_as_regex,
+            };
+            assert!(c.eval_condition(&host), "name {name:?}");
+            let parts = base_parts(
+                &commands,
+                &labels,
+                &mut repeaters,
+                &host,
+                &mut playback,
+                &settings,
+            );
+            assert_eq!(run(0, parts, |cx| c.process(cx)), None, "name {name:?}");
+        }
     }
 }

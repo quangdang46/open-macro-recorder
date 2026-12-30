@@ -684,8 +684,10 @@ pub trait PlatformHost: Send + Sync {
     /// `None` where the specified `FindProcessByName` throws (invalid regex
     /// pattern) — `BaseEditIfForm.btnTest_Click`'s catch-all maps it to
     /// "Error. Could not test the IF command." An empty stripped name
-    /// does NOT throw: .NET's full-scan fallback matches every process
-    /// (wave-39 BB-fix). The default wraps `process_exists` in
+    /// does NOT throw at this layer: .NET's full-scan fallback matches
+    /// every process (wave-39 BB-fix) — the IF PROCESS EXISTS command
+    /// guards blank names before reaching here, so that match-all
+    /// never gates a macro body. The default wraps `process_exists` in
     /// `catch_unwind`; the real backends override with the
     /// non-panicking matcher so the panic hook stays silent.
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
