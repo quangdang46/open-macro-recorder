@@ -6,6 +6,24 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2026-12-31 (merged head
+  c83ab5ca, targeted green `-j1` flock on merged head:
+  app play_detached_equals 1/0, ui if_dialogs blank
+  1/0; both fail-first): IF PROCESS EXISTS edit dialog
+  only trim-checked the name, so ".exe"/ignorable-only
+  names saved even though playback matches nothing for
+  them; save now rejects them via the shared blank
+  guard like WAIT FOR PROCESS, in both regex modes.
+  `--play =x.mcr` (space inside the documented
+  `--play=<file>` spelling) was taken as a file
+  literally named "=x.mcr"; detached `=value` after
+  `--play` is now a usage error naming the token,
+  `=`-leading files still play via `--play==x.mcr` or
+  `--play -- =x.mcr`. (The older detached-`=value`
+  compile-options residual was already fixed in
+  b7d0ae22.) Residuals: accessible-name row rendering
+  unaudited, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
 - Two more audit slices merged 2026-12-30 (merged head
   dd04ebc7, targeted green `-j1` flock on merged head:
   engine if_process 2/0, ui detail_columns bidi 1/0;
