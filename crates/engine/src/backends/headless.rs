@@ -135,12 +135,30 @@ fn read_prompt_line(prompt: &str, stdin: &mut dyn BufRead) -> Option<String> {
     read_prompt_line_to(prompt, stdin, &mut std::io::stderr().lock())
 }
 
+/// Most bytes one headless prompt answer may retain. Generous for
+/// a typed/pasted answer (yes/no, a REPEAT count, a clipboard
+/// string) and in line with the repo's other input caps (64 KiB
+/// single-instance request, 16 MiB settings store), while keeping
+/// a huge/hostile stdin line from being held whole in memory
+/// before the caller parses or clamps it.
+const MAX_PROMPT_LINE_BYTES: usize = 1024 * 1024;
+
 /// Split out with the prompt writer injected so tests can drive a
 /// failing stderr. The prompt write is lossy: `eprint!` panics on a
 /// broken/full stderr (`--play` in a terminal whose stderr was
 /// redirected to a closed pipe or `/dev/full`), which surfaced as
 /// "Error executing command …: unknown panic" and aborted the
 /// prompt command instead of just asking unseen.
+///
+/// The line read is bounded: at most [`MAX_PROMPT_LINE_BYTES`]
+/// bytes are retained and the remainder of an oversized line is
+/// drained/discarded, so the next prompt reads the next line, not
+/// the tail. Semantics otherwise match `BufRead::read_line`:
+/// only a `\n` (and a `\r` immediately before it) is stripped,
+/// EOF with no bytes and read errors yield `None`, a partial
+/// final line still answers, and invalid UTF-8 in the retained
+/// bytes yields `None` (a partial character cut by the cap is
+/// dropped instead; bytes past the cap are discarded unvalidated).
 fn read_prompt_line_to(
     prompt: &str,
     stdin: &mut dyn BufRead,
@@ -148,17 +166,54 @@ fn read_prompt_line_to(
 ) -> Option<String> {
     let _ = write!(out, "{prompt}");
     let _ = out.flush();
-    let mut line = String::new();
-    match stdin.read_line(&mut line) {
-        Ok(0) | Err(_) => None,
-        Ok(_) => {
-            if line.ends_with('\n') {
-                line.pop();
-                if line.ends_with('\r') {
-                    line.pop();
-                }
+    let mut retained: Vec<u8> = Vec::new();
+    let mut discarded = false;
+    let mut saw_lf = false;
+    loop {
+        let buf = match stdin.fill_buf() {
+            Ok(buf) => buf,
+            // `read_line`/`read_until` retry interrupted reads.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        if buf.is_empty() {
+            break; // EOF
+        }
+        let (content_len, lf) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (i, true),
+            None => (buf.len(), false),
+        };
+        let keep = (MAX_PROMPT_LINE_BYTES - retained.len()).min(content_len);
+        retained.extend_from_slice(&buf[..keep]);
+        discarded |= keep < content_len;
+        stdin.consume(content_len + usize::from(lf));
+        if lf {
+            saw_lf = true;
+            break;
+        }
+    }
+    if retained.is_empty() && !saw_lf {
+        return None; // EOF with no bytes
+    }
+    // Strip a CR only when it immediately preceded the LF in the
+    // stream: with bytes discarded between the retained tail and
+    // the LF, a trailing CR is answer content, not line ending.
+    if saw_lf && !discarded && retained.last() == Some(&b'\r') {
+        retained.pop();
+    }
+    match String::from_utf8(retained) {
+        Ok(line) => Some(line),
+        Err(e) => {
+            let err = e.utf8_error();
+            if discarded && err.error_len().is_none() {
+                // The cap cut a multi-byte character: keep the
+                // valid prefix instead of failing the answer.
+                let mut bytes = e.into_bytes();
+                bytes.truncate(err.valid_up_to());
+                String::from_utf8(bytes).ok()
+            } else {
+                None
             }
-            Some(line)
         }
     }
 }
@@ -3243,6 +3298,44 @@ mod tests {
             read_prompt_line("q? ", &mut input).as_deref(),
             Some("partial")
         );
+    }
+
+    /// Regression: `read_prompt_line` retained the whole stdin line
+    /// via `read_line` with no cap, so a huge/hostile line at a
+    /// headless prompt (MESSAGE BOX / IF MESSAGE / SET CLIPBOARD /
+    /// REPEAT) was held whole in memory before any caller parsing
+    /// or clamping. Retained bytes are now capped at 1 MiB and the
+    /// remainder of the line is drained, so the next prompt reads
+    /// the next line, not the tail of the oversized one.
+    #[test]
+    fn read_prompt_line_caps_oversized_line_and_drains_remainder() {
+        const CAP: usize = 1024 * 1024;
+        let mut data = vec![b'x'; 2 * CAP];
+        data.extend_from_slice(b"\nnext\n");
+        let mut input: &[u8] = &data;
+        let line = read_prompt_line("q? ", &mut input).expect("oversized line answers");
+        assert_eq!(line.len(), CAP, "retained bytes are capped");
+        assert!(line.bytes().all(|b| b == b'x'));
+        assert_eq!(
+            read_prompt_line("q? ", &mut input).as_deref(),
+            Some("next"),
+            "remainder of the oversized line is drained, not re-read"
+        );
+        // A CRLF ending just inside the cap still strips the CR.
+        let mut data = vec![b'x'; CAP - 1];
+        data.extend_from_slice(b"\r\ny\n");
+        let mut input: &[u8] = &data;
+        let line = read_prompt_line("q? ", &mut input).expect("line answers");
+        assert_eq!(line.len(), CAP - 1);
+        assert_eq!(read_prompt_line("q? ", &mut input).as_deref(), Some("y"));
+        // Truncation landing mid-character drops the partial char
+        // instead of failing the whole answer as invalid UTF-8.
+        let mut data = "€".repeat(CAP).into_bytes();
+        data.extend_from_slice(b"\nz\n");
+        let mut input: &[u8] = &data;
+        let line = read_prompt_line("q? ", &mut input).expect("line answers");
+        assert!(line.len() <= CAP && line.chars().all(|c| c == '€'));
+        assert_eq!(read_prompt_line("q? ", &mut input).as_deref(), Some("z"));
     }
 
     #[test]
