@@ -414,14 +414,48 @@ fn portal_backend_declares_file_chooser() -> bool {
 }
 
 fn portal_backend_declares_file_chooser_in(dirs: &[PathBuf]) -> bool {
-    dirs.iter().any(|dir| {
-        std::fs::read_dir(dir).is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                entry.path().extension().is_some_and(|e| e == "portal")
-                    && read_portal_backend_file(&entry.path())
-                        .is_some_and(|text| portal_file_declares_file_chooser(&text))
-            })
-        })
+    dirs.iter()
+        .any(|dir| portal_backend_dir_declares_file_chooser(dir))
+}
+
+/// Upper bound on entries examined in one portals directory.
+/// Real portals directories hold a handful of backend files (one
+/// per installed backend package); 128 is generous headroom.
+const PORTAL_BACKEND_DIR_MAX_ENTRIES: usize = 128;
+
+/// Whether one portals directory holds a backend declaring
+/// FileChooser. The scan runs synchronously on the first file
+/// prompt, so the directory size is bounded just like each file
+/// in it ([`read_portal_backend_file`]): a per-user portals dir
+/// stuffed with entries must not make that prompt enumerate —
+/// and, for `.portal` entries, read — all of them. A directory
+/// past the cap is skipped whole, rather than scanned up to the
+/// cap, so the verdict never depends on `read_dir` order; it
+/// counts as declaring nothing (the fallback prompt answers
+/// instead) and later directories are still checked. Error
+/// entries count toward the cap, so a directory yielding endless
+/// errors is bounded too.
+fn portal_backend_dir_declares_file_chooser(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut paths = Vec::new();
+    let mut seen = 0;
+    // One entry past the cap distinguishes "exactly cap" from
+    // "oversized" without enumerating the rest of the directory.
+    for entry in entries.take(PORTAL_BACKEND_DIR_MAX_ENTRIES + 1) {
+        seen += 1;
+        if seen > PORTAL_BACKEND_DIR_MAX_ENTRIES {
+            return false;
+        }
+        if let Ok(entry) = entry {
+            paths.push(entry.path());
+        }
+    }
+    paths.iter().any(|path| {
+        path.extension().is_some_and(|e| e == "portal")
+            && read_portal_backend_file(path)
+                .is_some_and(|text| portal_file_declares_file_chooser(&text))
     })
 }
 
@@ -1092,6 +1126,42 @@ mod tests {
             ));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The backend scan runs synchronously on the first file
+    /// prompt, so a portals directory with a huge number of
+    /// entries (the per-user dir is writable) must not be scanned
+    /// whole: past the entry cap the directory counts as declaring
+    /// nothing — the fallback prompt answers instead — while a
+    /// normal directory after it is still honoured.
+    #[test]
+    fn portal_backend_scan_skips_oversized_directory() {
+        let base = std::env::temp_dir().join(format!(
+            "openrecorder-portal-oversized-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let crowded = base.join("crowded");
+        let normal = base.join("normal");
+        std::fs::create_dir_all(&crowded).unwrap();
+        std::fs::create_dir_all(&normal).unwrap();
+        let declares = "[portal]\nInterfaces=org.freedesktop.impl.portal.FileChooser;\n";
+        std::fs::write(crowded.join("gtk.portal"), declares).unwrap();
+        for i in 0..PORTAL_BACKEND_DIR_MAX_ENTRIES - 1 {
+            std::fs::write(crowded.join(format!("junk{i}.portal")), "[portal]\n").unwrap();
+        }
+        assert!(
+            portal_backend_declares_file_chooser_in(std::slice::from_ref(&crowded)),
+            "a directory exactly at the entry cap is still scanned"
+        );
+        std::fs::write(crowded.join("one-too-many.portal"), "[portal]\n").unwrap();
+        assert!(
+            !portal_backend_declares_file_chooser_in(std::slice::from_ref(&crowded)),
+            "oversized portals directory is skipped whole, not scanned"
+        );
+        std::fs::write(normal.join("gtk.portal"), declares).unwrap();
+        assert!(portal_backend_declares_file_chooser_in(&[crowded, normal]));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Probe against a private bus: a fake portal answering the
