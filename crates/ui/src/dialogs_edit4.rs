@@ -2778,7 +2778,7 @@ impl UrlDraft {
                 })
             }
             let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
-            if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+            if authority.is_empty() {
                 return false;
             }
             // A blank-looking user name names nobody; a
@@ -2794,6 +2794,18 @@ impl UrlDraft {
                 }
             }
             let host_port = authority.rsplit('@').next().unwrap_or(authority);
+            // Whitespace names no host only in the host/port
+            // part: inside the userinfo a browser percent-encodes
+            // it (a user name or password carrying a literal
+            // space opens as shown, like its `%20` spelling), so
+            // refusing it there trapped a working address — the
+            // blank-user-name check above still refuses a user
+            // name that is only whitespace. A tab/newline never
+            // reaches here: the caller refuses control characters
+            // in the whole address, as playback does.
+            if host_port.chars().any(char::is_whitespace) {
+                return false;
+            }
             let port_ok = |port: Option<&str>| match port {
                 None | Some("") => true,
                 Some(port) => {
@@ -7631,6 +7643,23 @@ mod tests {
                 "https://user:%20@example.com/",
                 "https://user:%20@example.com/",
             ),
+            // Whitespace inside the userinfo is data a browser
+            // percent-encodes, not a broken host: a user name or
+            // password carrying a literal space (including the
+            // field separator spelling, which the raw last field
+            // re-joins on reload) opens exactly as shown, like
+            // the encoded `%20` spellings above. Only whitespace
+            // in the host/port part names no host (see the
+            // rejected list).
+            (
+                "https://user name:pass@example.com/",
+                "https://user name:pass@example.com/",
+            ),
+            (
+                "https://user:p : ss@example.com/",
+                "https://user:p : ss@example.com/",
+            ),
+            ("https://user: @example.com/", "https://user: @example.com/"),
             ("https://example.com\\a", "https://example.com\\a"),
             // Empty userinfo is a form browsers accept and
             // normalise (the bare `@`/`:@` drops away, `:pass@`
@@ -7700,6 +7729,14 @@ mod tests {
             "https://#frag",
             "https://:8080/path",
             "https://user@/path",
+            // Whitespace in the host/port part (unlike in the
+            // userinfo) names no host a browser can open, and a
+            // literal-space user name is the blank user name
+            // above in unencoded spelling.
+            "https://exam ple.com/",
+            "https://user:pass@exam ple.com/",
+            "https://example.com:80 80/",
+            "https:// :pass@example.com/",
             // A host (or one DNS label of it) made only of
             // blank-looking chars — the braille blank, a
             // zero-width space, a soft hyphen, a Hangul filler —
