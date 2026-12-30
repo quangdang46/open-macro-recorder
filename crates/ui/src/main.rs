@@ -782,10 +782,10 @@ fn main_inner() -> ExitCode {
     // "Segoe UI" is not a macOS face; register any copies found on disk
     // (Wine prefixes etc.) so the toolbar RECORD/PLAY labels match the
     // Windows build instead of falling back to an arbitrary font.
-    openrecorder_ui::fonts::register_segoe_ui();
     // Dialogs + command list request "Microsoft Sans Serif"; present the
     // Wine/Tahoma substitute under that family so text tracks the reference.
-    openrecorder_ui::fonts::register_ms_sans_serif();
+    // Both batches share one registration byte budget.
+    openrecorder_ui::fonts::register_startup_fonts();
 
     let settings = eng::load_settings();
     // Whole-window accessibility scale: must be exported before the
@@ -4333,11 +4333,7 @@ mod tests {
             .expect("run_ui call site");
         for (what, needle) in [
             ("chrome-theme probe", "init_chrome_dark();"),
-            ("Segoe UI font registration", "register_segoe_ui();"),
-            (
-                "MS Sans Serif font registration",
-                "register_ms_sans_serif();",
-            ),
+            ("startup font registration", "register_startup_fonts();"),
             ("settings load", "eng::load_settings()"),
             ("UI scale export", "apply_ui_scale(&settings)"),
         ] {

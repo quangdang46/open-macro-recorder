@@ -535,8 +535,7 @@ fn main_inner() -> ExitCode {
     // "Microsoft Sans Serif", which macOS/Linux lack — without a
     // metric-compatible substitute the fixed-layout captions clip
     // under the wider default fallback face.
-    openrecorder_ui::fonts::register_segoe_ui();
-    openrecorder_ui::fonts::register_ms_sans_serif();
+    openrecorder_ui::fonts::register_startup_fonts();
 
     // Whole-window accessibility scale, shared with the recorder:
     // export before the first window is created (see `ui_scale`).
@@ -4134,11 +4133,7 @@ mod tests {
             .expect("run_launcher call site");
         for (what, needle) in [
             ("chrome-theme probe", "init_chrome_dark();"),
-            ("Segoe UI font registration", "register_segoe_ui();"),
-            (
-                "MS Sans Serif font registration",
-                "register_ms_sans_serif();",
-            ),
+            ("startup font registration", "register_startup_fonts();"),
             (
                 "settings load / UI scale export",
                 "apply_ui_scale(&openrecorder_engine::load_settings())",
