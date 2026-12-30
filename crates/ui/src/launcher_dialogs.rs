@@ -1913,6 +1913,53 @@ fn apply_auto_start_heal(_restriction: Option<&AutostartDesktopRestriction>) -> 
     apply_auto_start_platform(true)
 }
 
+/// Upper bound on bytes read from an autostart entry (the Linux
+/// `.desktop` file, the macOS LaunchAgent plist). Real entries are
+/// a few KiB; 256 KiB is generous headroom (the same cap the
+/// GTK/KDE theme-file reader uses) while keeping a huge or
+/// corrupt entry from being loaded whole at launcher startup
+/// (the stale-entry heal) and when Settings opens.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const AUTOSTART_ENTRY_MAX_BYTES: usize = 256 * 1024;
+
+/// Read an autostart entry, bounded like the theme-file reader
+/// in `strips.rs` but preserving `read_to_string`'s verdicts for
+/// every caller: missing stays `NotFound` (not registered),
+/// while non-UTF-8, a directory, a FIFO/device squatting on the
+/// entry path (metadata follows symlinks without opening, so it
+/// rejects those before a blocking open), and an entry past the
+/// cap all read as unreadable-but-present — the probe then stays
+/// on so Settings OK never deletes the entry blind, and the
+/// registration reads default so the heal leaves it exactly as
+/// found. An oversized entry is rejected whole rather than
+/// parsed from a truncated prefix: duplicate keys are last-wins
+/// (`Hidden`, `Exec`), so a key past the cap could flip the
+/// verdict a prefix parse would reach.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_autostart_entry(path: &Path) -> io::Result<String> {
+    use std::io::Read as _;
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "autostart entry is not a regular file",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    // One byte past the cap distinguishes "exactly cap" from
+    // "oversized" without reading the rest of a huge entry (or
+    // one still growing after the metadata check).
+    file.take((AUTOSTART_ENTRY_MAX_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > AUTOSTART_ENTRY_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "autostart entry exceeds size limit",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 /// `Settings` static ctor: `_autoStart = RunKey.GetValue(
 /// "OpenMacroRecorder Hotkey Launcher", "") != ""` — the checkbox reflects
 /// the actual OS registration, probed once (plus the disabled-state
@@ -1936,7 +1983,7 @@ fn auto_start_probe() -> Option<bool> {
 #[cfg(target_os = "macos")]
 fn auto_start_probe() -> Option<bool> {
     let plist = launch_agent_plist_path()?;
-    let plist_disabled = match std::fs::read_to_string(&plist) {
+    let plist_disabled = match read_autostart_entry(&plist) {
         Ok(text) => launch_agent_plist_disabled(&text),
         // Missing plist: not registered. Unreadable-but-present:
         // don't claim disabled (OK would then delete a live entry
@@ -2029,7 +2076,7 @@ fn autostart_entry_enabled(text: &str) -> bool {
 fn auto_start_probe_in(dir: &Path) -> bool {
     // Checkbox reflects the real XDG autostart entry, like the
     // Run-key / LaunchAgents probes on Windows/macOS.
-    match std::fs::read_to_string(dir.join(AUTOSTART_DESKTOP_FILE)) {
+    match read_autostart_entry(&dir.join(AUTOSTART_DESKTOP_FILE)) {
         Ok(text) => autostart_entry_enabled(&text),
         // Missing entry: not registered. Unreadable-but-present:
         // don't claim disabled (OK would then delete a live entry
@@ -4035,7 +4082,7 @@ fn linux_autostart_registration(
 #[cfg(target_os = "linux")]
 fn linux_autostart_registration_in(dir: &Path, current_exe: &Path) -> AutostartRegistration {
     let entry_path = dir.join(AUTOSTART_DESKTOP_FILE);
-    match std::fs::read_to_string(&entry_path) {
+    match read_autostart_entry(&entry_path) {
         Ok(text) => {
             let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
             let desktops: Vec<&str> = desktops
@@ -4078,7 +4125,7 @@ fn registered_autostart(current_exe: &Path) -> AutostartRegistration {
 
 #[cfg(target_os = "macos")]
 fn registered_autostart(_current_exe: &Path) -> AutostartRegistration {
-    match launch_agent_plist_path().and_then(|path| std::fs::read_to_string(path).ok()) {
+    match launch_agent_plist_path().and_then(|path| read_autostart_entry(&path).ok()) {
         Some(text) => macos_autostart_registration(&text),
         None => AutostartRegistration::default(),
     }
@@ -8715,6 +8762,53 @@ mod tests {
             linux_autostart_registration_in(&dir, current),
             AutostartRegistration::default()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The autostart entry is read synchronously at launcher
+    /// startup (stale-entry heal) and when Settings opens. A
+    /// huge/corrupt entry must not be loaded whole, and a FIFO
+    /// squatting on the entry path must not block startup waiting
+    /// for a writer: both read as unreadable-but-present (probe
+    /// on, so OK never deletes them blind; registration default,
+    /// so the heal leaves them exactly as found), like a
+    /// directory or a non-UTF-8 entry already does. A truncated
+    /// prefix must never parse instead: duplicate keys are
+    /// last-wins, so a `Hidden=true` past the cap would flip the
+    /// verdict if only the head were read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn autostart_entry_read_bounded_oversized_and_fifo() {
+        let dir = temp_dir("autostart-bounded");
+        let current = Path::new("/opt/new/openrecorder-launcher");
+        let path = dir.join(AUTOSTART_DESKTOP_FILE);
+        let mut text = String::from("[Desktop Entry]\nType=Application\nExec=/opt/old/launcher\n");
+        text.push_str(&"#".repeat(300 * 1024));
+        text.push_str("\nHidden=true\n");
+        fs::write(&path, &text).unwrap();
+        assert!(
+            auto_start_probe_in(&dir),
+            "oversized entry probes unreadable-but-present, not disabled"
+        );
+        assert_eq!(
+            linux_autostart_registration_in(&dir, current),
+            AutostartRegistration::default(),
+            "oversized entry is never classified/healed from a prefix"
+        );
+        // A FIFO at the entry path reads the same way at once,
+        // instead of blocking on open.
+        fs::remove_file(&path).unwrap();
+        if std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert!(auto_start_probe_in(&dir), "FIFO entry probes present");
+            assert_eq!(
+                linux_autostart_registration_in(&dir, current),
+                AutostartRegistration::default()
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
