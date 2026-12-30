@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  e0273aad, targeted green `-j1` flock on merged head:
+  engine probe 2/0 + desktop scan 1/0; both slices
+  fail-first): the macOS copy of the OPEN FILE
+  shell-interpreter probe still opened the program
+  blocking with no file-type check, so a program
+  swapped for a FIFO/device between the failed spawn
+  and the ENOEXEC-retry probe hung playback forever;
+  it now opens non-blocking and requires a regular
+  file on the opened fd, like the Linux copy. The
+  desktop-file association scan capped recursion depth
+  but not breadth, collecting and sorting every entry
+  of every applications dir per candidate ID, so a
+  huge/hostile applications/ stalled OPEN unboundedly;
+  the whole lookup now shares a 16384-entry budget,
+  oversized directories are skipped whole (verdict
+  independent of read_dir order), and the direct-ID
+  stat is never budgeted away. Residuals: nested
+  lookup lost above the cap (falls back to xdg-open),
+  XDG_DATA_DIRS list length uncapped, budget not
+  shared across candidate IDs, real macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   8c9b21fb, targeted green `-j1` flock on merged head:
   engine shell-interpreter probe 1/0, ui handoff_verdict
   2/0 under Xvfb; engine slice fail-first runtime hang,
