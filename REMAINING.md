@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  eab7c549, targeted green `-j1` flock on merged head:
+  engine separator_text_not_truncated 5/0 +
+  raw_text_fields 1/0, ui csharp_load_apply 1/0 under
+  Xvfb; both slices fail-first): DELETE FILE, OPEN
+  WEBSITE and RASCONNECT read only the first split
+  field and COPY FILE only the first destination
+  field, so a raw last-field value containing " : "
+  (e.g. a Unix path) silently truncated on load —
+  DELETE could remove the truncated namesake; the
+  tail is now re-joined like GOTO/MESSAGE BOX. The
+  RUN CSHARP dialog rejected valid C# with a comment
+  between Main and its paren; comment trivia is now
+  skipped (paren inside a comment still does not
+  count). Residuals: UI dialogs still refuse " : "
+  in those fields, COPY source filename separator
+  unrepresentable, lexical Main scan false-accepts,
+  real dotnet/DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   dba2580c, targeted green `-j1` flock on merged head:
   ui ui_font_load 1/0 under Xvfb, app capture_argv_ 2/0;
   both slices fail-first): ui_font() read the strip
