@@ -457,7 +457,11 @@ export component CommandList inherits Rectangle {
             // in Slint, the nesting level rides in the name so a
             // screen reader does not announce nested and top-level
             // rows identically. Top-level rows keep the plain name.
-            accessible-label: row.indent > 0 ? row.name + ", nesting level " + row.indent : row.name;
+            // A command whose details are momentarily unavailable
+            // (running, or being edited) renders as a blank
+            // placeholder row; its accessible name must still say
+            // a command is there instead of announcing nothing.
+            accessible-label: (row.name == "" ? "Command (details unavailable)" : row.name) + (row.indent > 0 ? ", nesting level " + row.indent : "");
             accessible-description: row.col2 + " " + row.col3 + " " + row.col4;
             accessible-item-index: i;
             accessible-item-count: root.rows.length;
