@@ -10323,6 +10323,29 @@ evidence from the named platform before it is marked done.
   warning, real Windows/macOS/desktop DOC-20; maintainer
   decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-31 (merged head
+  edfd2365, targeted green `-j1` flock on merged head:
+  app compile-bin 48/0, ui if_cur_iter 4/0; both slices
+  fail-first): compile CLI stray-value guard after a bare
+  boolean/`--force` flag only judged detached tails with a
+  recognised boolean spelling, so `--licensed =maybe`
+  compiled a same-named file licensed (and `--force =maybe`
+  skipped the overwrite prompt) while the inline spelling
+  rejects it; a leading `=` after a bare bool/`--force`
+  now trips the existing stray-value error whatever follows,
+  genuine `=name` inputs still parse before the flag, after
+  `--`, and after the `=value` spelling. IF ITERATION
+  dialog used plain clamping, so typed 0/-5/0.5 silently
+  saved 1 (never-matching iteration became first-iteration
+  match); edited text below 1 now rejects with the existing
+  InvalidNumber style, untouched out-of-range stored values
+  still preserved, over-max still clamps. Residuals: mouse
+  wheel typed 0.5 truncates to 0 (C# cast parity, left),
+  out-of-range equivalent-spelling recognition differs
+  edit3 vs edit1/2/4, whitespace-inside-quotes compile
+  path variant, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
