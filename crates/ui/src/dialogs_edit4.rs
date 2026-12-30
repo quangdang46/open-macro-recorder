@@ -1830,6 +1830,12 @@ mod ras_pbk {
     /// ordered, case-insensitively unique section names.
     pub fn enum_sections(text: &str) -> Vec<String> {
         let mut sections: Vec<String> = Vec::new();
+        // ASCII-lowercased names already kept. `eq_ignore_ascii_case`
+        // against every kept section is quadratic on a stuffed
+        // phonebook (hundreds of thousands of tiny sections inside
+        // the read cap), stalling the dialog open; the set keeps
+        // the same first-spelling-wins verdict in linear time.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for raw in text.lines() {
             let line = raw.trim_start_matches([' ', '\t']);
             let Some(rest) = line.strip_prefix('[') else {
@@ -1841,19 +1847,67 @@ mod ras_pbk {
                 continue;
             }
             // Windows merges duplicate sections case-insensitively.
-            if !sections.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+            if seen.insert(name.to_ascii_lowercase()) {
                 sections.push(name.to_string());
             }
         }
         sections
     }
 
+    /// Most phonebook bytes [`enum_sections_file`] retains. A real
+    /// `rasphone.pbk` entry is a few KiB of key lines, so 4 MiB
+    /// covers well over a thousand connections; the cap only
+    /// bites a huge/corrupt/stuffed file, which must not be
+    /// loaded whole (or OOM the app) when `EditRasForm` opens.
+    pub const PBK_MAX_BYTES: usize = 4 * 1024 * 1024;
+
     /// `IniHelper.EnumSections(path)` — missing/unreadable file -> empty.
+    /// Bounded like the theme/autostart readers: only regular
+    /// files are read (a FIFO, device or socket at the phonebook
+    /// path, or symlinked there, would block on open or stream
+    /// without end, hanging the dialog; metadata follows symlinks
+    /// without opening, so it rejects those up front, with the
+    /// same empty verdict as a missing file). A file past the cap
+    /// keeps its prefix with the partial final line dropped, so
+    /// sections inside the cap still list and a truncated name
+    /// never parses as a complete one; the combo stays editable
+    /// for anything past the cap.
     pub fn enum_sections_file(path: &Path) -> Vec<String> {
-        match std::fs::read(path) {
-            Ok(bytes) => enum_sections(&decode_profile(&bytes)),
-            Err(_) => Vec::new(),
+        use std::io::Read as _;
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return Vec::new();
+        };
+        if !metadata.is_file() {
+            return Vec::new();
         }
+        let Ok(file) = std::fs::File::open(path) else {
+            return Vec::new();
+        };
+        let mut bytes = Vec::new();
+        // One byte past the cap distinguishes "exactly cap" from
+        // "truncated" without reading the rest of a huge file
+        // (or one still growing after the metadata check).
+        if file
+            .take((PBK_MAX_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let truncated = bytes.len() > PBK_MAX_BYTES;
+        if truncated {
+            bytes.truncate(PBK_MAX_BYTES);
+        }
+        let mut text = decode_profile(&bytes);
+        if truncated && !text.ends_with('\n') {
+            // Drop the partial final line at the cut (in text
+            // space, so UTF-16 profiles truncate the same way).
+            match text.rfind('\n') {
+                Some(last_newline) => text.truncate(last_newline + 1),
+                None => text.clear(),
+            }
+        }
+        enum_sections(&text)
     }
 
     /// An environment-rooted base directory, or `None` when the
@@ -1953,9 +2007,14 @@ pub fn ras_phonebook_connections() -> Vec<String> {
 /// listing (NetworkManager names are not unique), or in both
 /// sources, and the combo must not offer it twice.
 fn dedup_connection_names(names: Vec<String>) -> Vec<String> {
+    // Set-backed for the same reason as `ras_pbk::enum_sections`:
+    // pairwise `eq_ignore_ascii_case` is quadratic on a stuffed
+    // phonebook listing, stalling the dialog open.
     let mut unique: Vec<String> = Vec::with_capacity(names.len());
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(names.len());
     for name in names {
-        if !unique.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+        if seen.insert(name.to_ascii_lowercase()) {
             unique.push(name);
         }
     }
@@ -7943,6 +8002,49 @@ mod tests {
         // machine -> empty (locations may exist on dev boxes; only
         // assert the function doesn't panic and returns strings).
         let _ = ras_phonebook_connections();
+    }
+
+    #[test]
+    fn ras_pbk_oversized_file_reads_bounded_prefix() {
+        // A huge/corrupt phonebook (sync/backup mishap, stuffed
+        // file) must not be loaded whole when EditRasForm opens:
+        // sections inside the retained prefix still list, a
+        // section past the cap does not, and the partial final
+        // line at the cut is dropped rather than parsed as a
+        // truncated connection name.
+        let dir = csharp_size_test_dir("ras-pbk-oversized");
+        let path = dir.join("rasphone.pbk");
+        let mut body = String::from("[Early]\nPhoneNumber=1\n");
+        // Pad past any sane phonebook cap with comment lines,
+        // then a section that only an unbounded read would see.
+        while body.len() <= 4 * 1024 * 1024 {
+            body.push_str("; padding padding padding padding\n");
+        }
+        body.push_str("[Late]\nPhoneNumber=2\n");
+        std::fs::write(&path, body).unwrap();
+        assert_eq!(
+            ras_pbk::enum_sections_file(&path),
+            vec!["Early".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ras_pbk_fifo_is_empty_without_blocking() {
+        // A FIFO (or device/socket) squatting on the phonebook
+        // path reads as missing/unreadable at once instead of
+        // blocking the dialog open on a writer that never comes.
+        let dir = csharp_size_test_dir("ras-pbk-fifo");
+        let path = dir.join("rasphone.pbk");
+        if std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert!(ras_pbk::enum_sections_file(&path).is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

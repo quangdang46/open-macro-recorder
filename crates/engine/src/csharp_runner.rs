@@ -796,8 +796,20 @@ fn parse_stat_ppid_starttime(stat: &str) -> Option<(u32, u64)> {
 /// Pairs past the cap are drained and dropped, so a
 /// descendant listed only there falls back to the
 /// process-group and tracker nets, as with the snapshot cap.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const PS_PAIRS_MAX_RETAINED: usize = 1 << 20;
+
+/// Wall-clock bound on the whole macOS kill-time `ps` scan —
+/// reading its stdout to EOF *and* waiting for it to exit.
+/// `ps` normally answers in milliseconds; the bound only bites
+/// a hung or trickling `ps` (or a table so swollen the drain
+/// itself runs long), which previously blocked playback stop
+/// indefinitely on this path. On expiry the child is killed
+/// and the scan degrades to the empty result a failed scan
+/// returns, leaving the process-group and tracker nets to
+/// cover the tree.
+#[cfg(target_os = "macos")]
+const PS_SCAN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Longest `ps -axo pid=,ppid=` line retained for parsing.
 /// Two padded decimal pids need well under this; a longer
@@ -825,16 +837,74 @@ fn descendant_pids(root: u32) -> Vec<u32> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn();
-    let Ok(mut child) = spawned else {
+    let Ok(child) = spawned else {
         return Vec::new();
     };
+    collect_ps_descendants(child, root, PS_SCAN_TIMEOUT)
+}
+
+/// Collect descendants from a spawned `ps`-shaped child within
+/// `timeout` of wall clock, covering both draining stdout to
+/// EOF and waiting for exit. Every failure verdict matches the
+/// unbounded scan this replaced: a non-zero exit (or a wait
+/// error) discards whatever was printed, and a read error
+/// keeps the pairs parsed so far for the status check. Only
+/// the timeout is new: on expiry the child is killed (and
+/// reaped under a short second bound) and the result is the
+/// empty degrade, so a hung `ps` can no longer hold playback
+/// stop hostage.
+#[cfg(all(any(target_os = "macos", test), unix))]
+fn collect_ps_descendants(mut child: Child, root: u32, timeout: Duration) -> Vec<u32> {
+    let deadline = Instant::now() + timeout;
     let pairs = match child.stdout.take() {
-        Some(mut stdout) => read_ps_pairs(&mut stdout, PS_PAIRS_MAX_RETAINED),
+        Some(stdout) => match read_ps_pairs_bounded(stdout, PS_PAIRS_MAX_RETAINED, deadline) {
+            Some(pairs) => pairs,
+            None => {
+                kill_and_reap_bounded(&mut child);
+                return Vec::new();
+            }
+        },
         None => Vec::new(),
     };
-    match child.wait() {
-        Ok(status) if status.success() => descendants_from_pairs(root, &pairs),
-        _ => Vec::new(),
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                return descendants_from_pairs(root, &pairs);
+            }
+            Ok(Some(_)) | Err(_) => return Vec::new(),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_and_reap_bounded(&mut child);
+                    return Vec::new();
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
+            }
+        }
+    }
+}
+
+/// Kill `child` and reap it under a short bound. SIGKILL
+/// normally reaps at once; the bound keeps even an
+/// uninterruptible child from reintroducing the hang this
+/// path exists to remove — past it the `Child` is dropped
+/// unreaped (a zombie at worst, until this process exits)
+/// rather than waited on.
+#[cfg(all(any(target_os = "macos", test), unix))]
+fn kill_and_reap_bounded(child: &mut Child) {
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return;
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
+            }
+        }
     }
 }
 
@@ -867,39 +937,124 @@ fn parse_ps_pairs(text: &str) -> Vec<(u32, u32)> {
 /// caller still checks the exit status before trusting it.
 #[cfg(any(target_os = "macos", test))]
 fn read_ps_pairs(reader: &mut impl std::io::Read, max_pairs: usize) -> Vec<(u32, u32)> {
-    let mut pairs = Vec::new();
-    let mut line: Vec<u8> = Vec::new();
-    let mut line_overlong = false;
-    let finish_line = |line: &mut Vec<u8>, overlong: &mut bool, pairs: &mut Vec<(u32, u32)>| {
-        if !*overlong && pairs.len() < max_pairs {
-            if let Some(pair) = parse_ps_line(line) {
-                pairs.push(pair);
-            }
-        }
-        line.clear();
-        *overlong = false;
-    };
+    let mut parser = PsPairParser::new(max_pairs);
     let mut chunk = [0u8; 8192];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
-            Ok(n) => {
-                for &byte in &chunk[..n] {
-                    if byte == b'\n' {
-                        finish_line(&mut line, &mut line_overlong, &mut pairs);
-                    } else if line.len() < PS_LINE_MAX_RETAINED_BYTES {
-                        line.push(byte);
-                    } else {
-                        line_overlong = true;
-                    }
-                }
+            Ok(n) => parser.feed(&chunk[..n]),
+        }
+    }
+    parser.finish()
+}
+
+/// [`read_ps_pairs`] under a wall-clock `deadline`: `poll(2)`
+/// gates every read, so a `ps` that holds stdout open without
+/// writing (or trickles forever) cannot block the caller past
+/// the deadline. Returns `None` only on deadline expiry; EOF
+/// and read errors end the scan with the pairs parsed so far,
+/// exactly as the unbounded reader does, for the caller's
+/// exit-status check.
+#[cfg(all(any(target_os = "macos", test), unix))]
+fn read_ps_pairs_bounded(
+    mut stdout: std::process::ChildStdout,
+    max_pairs: usize,
+    deadline: Instant,
+) -> Option<Vec<(u32, u32)>> {
+    use std::io::Read as _;
+    use std::os::unix::io::AsRawFd as _;
+
+    let mut parser = PsPairParser::new(max_pairs);
+    let mut chunk = [0u8; 8192];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        // Round up so a sub-millisecond remainder still polls
+        // briefly instead of busy-spinning on a 0 timeout.
+        let wait_ms = ((deadline - now).as_nanos().div_ceil(1_000_000) as i32).max(1);
+        let mut pfd = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd over the child's stdout pipe,
+        // owned by `stdout` for the whole call.
+        let ready = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        if ready == 0 {
+            continue; // Deadline re-checked at the loop top.
+        }
+        if ready < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        // Readable, hung up, or errored: the read itself
+        // reports which (data, EOF, or error) without blocking
+        // — this thread is the pipe's only reader.
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => parser.feed(&chunk[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    Some(parser.finish())
+}
+
+/// Incremental `ps -axo pid=,ppid=` stream parser shared by
+/// the blocking and deadline-bounded readers: at most
+/// `max_pairs` pairs retained, an over-long line dropped
+/// whole, draining never stops early.
+#[cfg(any(target_os = "macos", test))]
+struct PsPairParser {
+    pairs: Vec<(u32, u32)>,
+    line: Vec<u8>,
+    line_overlong: bool,
+    max_pairs: usize,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PsPairParser {
+    fn new(max_pairs: usize) -> Self {
+        Self {
+            pairs: Vec::new(),
+            line: Vec::new(),
+            line_overlong: false,
+            max_pairs,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if byte == b'\n' {
+                self.finish_line();
+            } else if self.line.len() < PS_LINE_MAX_RETAINED_BYTES {
+                self.line.push(byte);
+            } else {
+                self.line_overlong = true;
             }
         }
     }
-    if !line.is_empty() || line_overlong {
-        finish_line(&mut line, &mut line_overlong, &mut pairs);
+
+    fn finish_line(&mut self) {
+        if !self.line_overlong && self.pairs.len() < self.max_pairs {
+            if let Some(pair) = parse_ps_line(&self.line) {
+                self.pairs.push(pair);
+            }
+        }
+        self.line.clear();
+        self.line_overlong = false;
     }
-    pairs
+
+    fn finish(mut self) -> Vec<(u32, u32)> {
+        if !self.line.is_empty() || self.line_overlong {
+            self.finish_line();
+        }
+        self.pairs
+    }
 }
 
 #[cfg(windows)]
@@ -3511,6 +3666,81 @@ mod tests {
         // A final line without a newline still parses.
         let mut cursor = std::io::Cursor::new(b"  10     1\n  11    10".to_vec());
         assert_eq!(read_ps_pairs(&mut cursor, 8), vec![(10, 1), (11, 10)]);
+    }
+
+    /// Spawn a fake `ps` (a shell script) with piped stdout, the
+    /// shape the macOS kill-time scan collects from.
+    #[cfg(unix)]
+    fn fake_ps(script: &str) -> Child {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn fake ps")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ps_scan_hung_with_stdout_open_times_out_to_empty() {
+        // Regression: the macOS kill-time `ps` scan read stdout
+        // to EOF and then waited with no wall-clock bound, so a
+        // hung `ps` (holding its stdout open) blocked playback
+        // stop indefinitely. The scan must give up at its
+        // deadline, kill the child, and degrade to the same
+        // empty result a failed scan returns.
+        let started = Instant::now();
+        let found = collect_ps_descendants(
+            fake_ps("printf '  11    10\\n'; exec sleep 30"),
+            10,
+            Duration::from_millis(300),
+        );
+        assert!(found.is_empty(), "timed-out scan must degrade: {found:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hung ps held the scan for {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ps_scan_hung_after_closing_stdout_times_out_to_empty() {
+        // Same bound on the wait phase: EOF alone is not exit —
+        // a `ps` that closes stdout and then hangs must not
+        // block the stop path in `wait()` either.
+        let started = Instant::now();
+        let found = collect_ps_descendants(
+            fake_ps("printf '  11    10\\n'; exec 1>&-; exec sleep 30"),
+            10,
+            Duration::from_millis(300),
+        );
+        assert!(found.is_empty(), "timed-out scan must degrade: {found:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hung ps held the scan for {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ps_scan_success_and_failure_verdicts_preserved() {
+        // A prompt, successful scan still yields the descendants;
+        // a non-zero exit still discards whatever it printed.
+        let found = collect_ps_descendants(
+            fake_ps("printf '  11    10\\n  12    11\\n  13     1\\n'"),
+            10,
+            Duration::from_secs(5),
+        );
+        assert_eq!(found, vec![11, 12]);
+        let found = collect_ps_descendants(
+            fake_ps("printf '  11    10\\n'; exit 3"),
+            10,
+            Duration::from_secs(5),
+        );
+        assert!(found.is_empty(), "failed ps must degrade: {found:?}");
     }
 
     #[test]
