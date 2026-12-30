@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  851f63f9, targeted green `-j1` flock on merged head:
+  engine linux_xdg_mime_query 1/0, ui url_test_launch
+  3/0 under Xvfb; both slices fail-first): OPEN URL
+  Test launch bypassed the OK line-break rejection and
+  launched the mangled address (LF to space, lone CR
+  stripped); it now resolves like OK without applying,
+  refusing a newly entered break and judging an
+  untouched stored target verbatim. The Linux xdg-mime
+  association query read stdout only after exit, so a
+  helper whose grandchild held stdout hung playback
+  past its deadline unabortably; stdout is now drained
+  concurrently (8 KiB retained) with a bounded
+  post-exit grace. Residuals: drain thread may linger
+  until the grandchild exits, real-desktop xdg-mime
+  behaviour DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   f8b77169, targeted green `-j1` flock on merged head:
   engine file_exists 15/0, ui line_break 7/0 under
   Xvfb; both slices fail-first): the remaining
