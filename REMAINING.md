@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  eb70ce7c, targeted green `-j1` flock on merged head:
+  engine mimeapps budget 1/0, ui file_watch windows
+  file-type 2/0 under Xvfb; both slices fail-first,
+  windows-gnu ui check green): OPEN FILE desktop
+  association lookup probed up to ~2210 mimeapps.list
+  files each bounded only individually at 1 MB with no
+  shared total or dedupe (~2.2 GB worst case before
+  xdg-open fallback); reads now share a 4 MB total
+  budget in precedence order, over-budget lists are
+  skipped whole, later fitting lists still contribute,
+  duplicate paths read once. UI file_watch snapshot
+  reads trusted Windows metadata is_file() (true for
+  named pipes/devices), so a watched path swapped for
+  a pipe/device parked the notify/UI thread; opened
+  handles are now judged by GetFileType (disk only,
+  network shares included) in snapshot, delegated-write
+  verify and in-place write paths. Residuals: mimeapps
+  probe count bounded only by dir/prefix caps, .desktop
+  entry reads not under shared budget, unix
+  metadata-to-open swap in file_watch, real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   95a6aa1d, targeted green `-j1` flock on merged head:
   engine desktop-budget + windows-file-type 2/0, app
   windows-file-type/capped-reads 3/0; desktop slice
