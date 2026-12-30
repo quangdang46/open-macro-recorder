@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  8b7da372, targeted green `-j1` flock on merged head:
+  ui portal_ 9/0 under Xvfb, app launchd 14/0;
+  both slices fail-first): the xdg-desktop-portal
+  backend scan on the first file prompt read every
+  .portal file whole with no regular-file check, so a
+  huge/corrupt backend file loaded whole and a
+  FIFO/device in the per-user portals dir could block
+  that prompt indefinitely; reads are now bounded
+  regular-file (256 KiB, rejected whole, entry skipped
+  with fallback semantics unchanged). The scheduler
+  store itself was already bounded, but the macOS
+  LaunchAgent plist was still read whole at startup
+  heal, the legacy OneTime probe and before rewrite
+  (the 4 MiB probe cap was checked only after the
+  full read), so a huge plist loaded whole and a
+  FIFO/device at the agent path could block startup
+  or the Schedule dialog; reads are now bounded
+  regular-file at the existing 4 MiB cap, rejected
+  whole, with missing/oversized/non-regular verdicts
+  preserved. Residuals: metadata-to-open swap race
+  (shared with the other bounded readers), portal
+  directory entry count unbounded, real
+  desktop/macOS DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   1a1cfb93, targeted green `-j1` flock on merged head:
   engine nmcli_ 4/0, ui autostart 34/0 under Xvfb;
   both slices fail-first): the autostart entry (Linux
