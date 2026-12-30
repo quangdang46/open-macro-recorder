@@ -5,9 +5,9 @@
 //! save→load silently rewrote the command. Those are now FIXED and
 //! pinned as round-trip regressions below. F4 (trailing `" :"` strip)
 //! is fixed by the sacrificial-suffix writer for last fields. The
-//! DELAY dormant tail and an interior `" : "` in a raw last field
-//! whose loader does not re-join the tail remain documented format
-//! losses (the edit dialogs refuse creating the latter).
+//! DELAY dormant tail remains a documented format loss; an interior
+//! `" : "` in a raw last field now re-joins on load instead of
+//! truncating (see `raw_field_separator_rejoins_on_load`).
 
 use openrecorder_engine::command::{EditDialogFields, SharedCommand};
 use openrecorder_engine::commands::input::TypeTextCommand;
@@ -176,29 +176,17 @@ fn delay_dormant_randomize_tail_dropped_on_save_like_csharp() {
     assert_eq!(delay_fields(&reloaded), (5, true, 999));
 }
 
-/// Interior `" : "` in a raw last field whose loader does not
-/// re-join the tail (`DELETE FILE`, `COPY FILE` destination,
-/// `OPEN WEBSITE`, `RASCONNECT`) is format-inherent and deliberately
-/// NOT encoded. Every candidate encoding breaks a compatibility
-/// side: escaping to `" :: "` (or any novel marker spelling) would
-/// change the meaning of existing files that store that spelling
-/// literally (fixture 35-escapes-raw-fields: a file named
-/// `a :: b.txt` would load as `a : b.txt`), and re-joining the tail
-/// on load would change existing extra-fields-ignored lines
-/// (fixtures 36/42) while a file written that way would truncate to
-/// the prefix under an older parser — deleting, overwriting, opening
-/// or dialling the prefix target instead of the named one. There is
-/// no version header in the format to gate a new spelling on. The
-/// edit dialogs therefore refuse an interior `" : "` in exactly
-/// these four fields (pinned in the UI draft tests); a hand-edited
-/// or pasted line truncates at parse time, visibly and stably, as
-/// pinned below. Re-joined last fields (GOTO, PLAY MACRO,
-/// IF FILE EXISTS, TYPE DATE/ENVIRONMENT, SET CLIPBOARD prompt,
-/// RUN CSHARP, the escaped TYPE TEXT/MESSAGE BOX/IF MESSAGE) and
-/// the LABEL/COMMENT prefix fields carry the interior separator
-/// exactly and are not refused.
+/// Interior `" : "` in a raw last field (`DELETE FILE`,
+/// `COPY FILE` destination, `OPEN WEBSITE`, `RASCONNECT`) re-joins
+/// on load: the writer emits the value raw as the last field, so
+/// reading only the first split field truncated a hand-edited or
+/// pasted value at the separator — `DELETE FILE` deleted the
+/// truncated namesake and `COPY FILE` wrote to the truncated
+/// destination. The literal `" :: "` spelling still survives
+/// verbatim (no escape is introduced), and plain/trailing-colon
+/// forms parse exactly as before.
 #[test]
-fn raw_field_separator_loss_is_format_inherent() {
+fn raw_field_separator_rejoins_on_load() {
     // Literal " :: " survives verbatim in every raw field — the
     // spelling an escape would have to steal.
     for line in [
@@ -222,35 +210,26 @@ fn raw_field_separator_loss_is_format_inherent() {
         let cmd = parse_one(line);
         assert_eq!(cmd.lock().unwrap().to_line(), line, "{line:?}");
     }
-    // The four non-re-joined last fields truncate at the interior
-    // separator on load, and the truncated value is then stable
-    // across save/reload (no second, silent loss).
-    for (line, truncated) in [
-        ("DELETE FILE : a : b.txt", "DELETE FILE : a"),
-        (
-            "COPY FILE : src.txt : dst : extra.txt",
-            "COPY FILE : src.txt : dst",
-        ),
-        (
-            "OPEN WEBSITE : https://example.com/?q=a : b",
-            "OPEN WEBSITE : https://example.com/?q=a",
-        ),
-        ("RASCONNECT : VPN : Office", "RASCONNECT : VPN"),
+    // The four raw last fields re-join an interior separator on
+    // load and are then stable across save/reload.
+    for line in [
+        "DELETE FILE : a : b.txt",
+        "COPY FILE : src.txt : dst : extra.txt",
+        "OPEN WEBSITE : https://example.com/?q=a : b",
+        "RASCONNECT : VPN : Office",
     ] {
         let cmd = parse_one(line);
-        assert_eq!(cmd.lock().unwrap().to_line(), truncated, "{line:?}");
+        assert_eq!(cmd.lock().unwrap().to_line(), line, "{line:?}");
         let reloaded = roundtrip(line);
-        assert_eq!(reloaded.lock().unwrap().to_line(), truncated, "{line:?}");
+        assert_eq!(reloaded.lock().unwrap().to_line(), line, "{line:?}");
     }
 }
 
 /// Lone-":" raw values and the paste/import paths.
 ///
 /// Paste and import/open both feed text through the same parser as
-/// file load, so no in-memory command can carry a raw interior
-/// " : " the dialogs would reject: the separator truncates at parse
-/// time (visible in the row immediately), and serialize -> re-parse
-/// is then stable. A raw LAST field of exactly ":" (or ending in
+/// file load: a raw interior " : " re-joins at parse time, and
+/// serialize -> re-parse is then stable. A raw LAST field of exactly ":" (or ending in
 /// " :") is stored with the writer's sacrificial " :" suffix and
 /// reloads exactly; only a hand-written line without the suffix
 /// still vanishes, as pinned below. A lone ":" in a MIDDLE field
@@ -263,7 +242,7 @@ fn lone_colon_raw_field_and_paste_import_parse_stability() {
         assert_eq!(cmds.len(), 0, "{line:?} must parse to no command");
     }
     // The canonical sacrificial-suffix spelling of a lone ":" /
-    // trailing " :" in each non-re-joined last field round-trips.
+    // trailing " :" in each raw last field round-trips.
     for line in [
         "DELETE FILE : : :",
         "COPY FILE : a.txt : : :",
@@ -278,13 +257,16 @@ fn lone_colon_raw_field_and_paste_import_parse_stability() {
     assert_eq!(reloaded.lock().unwrap().to_line(), "COPY FILE : : : c.txt");
     let reloaded = roundtrip("OPEN FILE : : : : : 0");
     assert_eq!(reloaded.lock().unwrap().to_line(), "OPEN FILE : : : : : 0");
-    // Paste/import text with a raw separator truncates at parse;
+    // Paste/import text with a raw separator re-joins at parse;
     // what lands in the collection then survives save/reload
-    // unchanged (no second, silent loss).
+    // unchanged.
     let cmd = parse_one("DELETE FILE : a : b.txt");
-    assert_eq!(cmd.lock().unwrap().to_line(), "DELETE FILE : a");
+    assert_eq!(cmd.lock().unwrap().to_line(), "DELETE FILE : a : b.txt");
     let reloaded = roundtrip("DELETE FILE : a : b.txt");
-    assert_eq!(reloaded.lock().unwrap().to_line(), "DELETE FILE : a");
+    assert_eq!(
+        reloaded.lock().unwrap().to_line(),
+        "DELETE FILE : a : b.txt"
+    );
     // LABEL/COMMENT are prefix fields: separator and lone colon
     // both survive parse -> serialize -> re-parse.
     let reloaded = roundtrip("LABEL : a : b");
