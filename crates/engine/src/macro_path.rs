@@ -541,7 +541,7 @@ pub(crate) fn expand_open_file_path(path: &str) -> Cow<'_, str> {
     if url_scheme(path).is_some() {
         return candidate;
     }
-    match expand_spellings(path, Tilde::LeadingOnly, &env_lookup) {
+    match expand_spellings(path, Tilde::LeadingOnly, &env_expansion_lookup()) {
         Cow::Borrowed(_) => candidate,
         Cow::Owned(expanded) => Cow::Owned(expanded),
     }
@@ -613,7 +613,7 @@ pub(crate) fn url_scheme(target: &str) -> Option<&str> {
 /// contains a price or a regex (`$5`, `100%`) is untouched.
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn expand_open_file_arguments(arguments: &str) -> Cow<'_, str> {
-    expand_spellings(arguments, Tilde::WordLeading, &env_lookup)
+    expand_spellings(arguments, Tilde::WordLeading, &env_expansion_lookup())
 }
 
 /// Expand the environment spellings in an `OPEN WEBSITE` target
@@ -823,23 +823,76 @@ enum Tilde {
 /// included. A non-UTF-8 value does not expand (the literal
 /// spelling is kept rather than lossy-mangled, and no alias is
 /// substituted for it).
+#[cfg_attr(not(test), allow(dead_code))]
 fn env_lookup(name: &str, percent: bool) -> Option<String> {
-    lookup_in(name, percent, &|key| std::env::var(key), &|| {
-        std::env::vars_os()
-            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok())))
-            .collect()
+    lookup_in_snapshot(name, percent, &|key| std::env::var(key), &|| {
+        std::rc::Rc::new(env_snapshot())
     })
+}
+
+/// The defined environment as `(case-folded name, name, value)`
+/// triples, folded once when the snapshot is taken. A `%VAR%`
+/// lookup that misses the exact name matches case-insensitively
+/// against these; collecting and folding the whole environment
+/// per lookup made an arguments/path string carrying many
+/// distinct undefined spellings stall playback inside the
+/// expansion (past the stop checks) — measured ~12 µs per
+/// spelling against a 57-variable environment, so a megabyte of
+/// `%name%` text cost seconds and a larger one minutes.
+type EnvSnapshot = Vec<(String, String, Option<String>)>;
+
+fn env_snapshot() -> EnvSnapshot {
+    std::env::vars_os()
+        .filter_map(|(key, value)| {
+            let key = key.into_string().ok()?;
+            Some((key.to_lowercase(), key, value.into_string().ok()))
+        })
+        .collect()
+}
+
+/// The lookup one spelling expansion resolves through: the
+/// environment snapshot is taken lazily on the first `%VAR%`
+/// exact-name miss and reused for every later spelling in the
+/// same expansion, instead of re-collecting it per spelling.
+/// Exact `$VAR`/`%VAR%` hits never take the snapshot.
+fn env_expansion_lookup() -> impl Fn(&str, bool) -> Option<String> {
+    let snapshot: std::cell::OnceCell<std::rc::Rc<EnvSnapshot>> = std::cell::OnceCell::new();
+    move |name, percent| {
+        lookup_in_snapshot(name, percent, &|key| std::env::var(key), &|| {
+            std::rc::Rc::clone(snapshot.get_or_init(|| std::rc::Rc::new(env_snapshot())))
+        })
+    }
 }
 
 /// [`env_lookup`] against an injected environment, so the
 /// unusable-`HOME`/`TMPDIR` rules are testable without mutating the
 /// process environment (which parallel tests read, `TMPDIR`
 /// included via `temp_dir`).
+#[cfg_attr(not(test), allow(dead_code))]
 fn lookup_in(
     name: &str,
     percent: bool,
     get: &dyn Fn(&str) -> Result<String, std::env::VarError>,
     vars: &dyn Fn() -> Vec<(String, Option<String>)>,
+) -> Option<String> {
+    lookup_in_snapshot(name, percent, get, &|| {
+        std::rc::Rc::new(
+            vars()
+                .into_iter()
+                .map(|(key, value)| (key.to_lowercase(), key, value))
+                .collect(),
+        )
+    })
+}
+
+/// [`lookup_in`] against a snapshot provider, invoked only when a
+/// `%VAR%` spelling misses its exact name and needs the
+/// case-insensitive scan (see [`EnvSnapshot`]).
+fn lookup_in_snapshot(
+    name: &str,
+    percent: bool,
+    get: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+    snapshot: &dyn Fn() -> std::rc::Rc<EnvSnapshot>,
 ) -> Option<String> {
     // A base-directory spelling declines unless its value is an
     // absolute directory (see `env_lookup`); every other variable
@@ -879,18 +932,19 @@ fn lookup_in(
     // Windows); prefer the upper-case form, then the first in
     // sorted order, so the choice is deterministic.
     let folded = name.to_lowercase();
-    let mut matches: Vec<(String, Option<String>)> = vars()
-        .into_iter()
-        .filter(|(key, _)| key.to_lowercase() == folded)
+    let snapshot = snapshot();
+    let mut matches: Vec<&(String, String, Option<String>)> = snapshot
+        .iter()
+        .filter(|(folded_key, _, _)| *folded_key == folded)
         .collect();
     if !matches.is_empty() {
-        matches.sort_by(|a, b| a.0.cmp(&b.0));
+        matches.sort_by(|a, b| a.1.cmp(&b.1));
         let upper = name.to_uppercase();
         let chosen = matches
             .iter()
-            .find(|(key, _)| *key == upper)
+            .find(|(_, key, _)| *key == upper)
             .unwrap_or(&matches[0]);
-        return chosen.1.clone().and_then(|value| usable(name, value));
+        return chosen.2.clone().and_then(|value| usable(name, value));
     }
     match name.to_ascii_uppercase().as_str() {
         "USERPROFILE" => get("HOME").ok().and_then(|home| usable("HOME", home)),
@@ -916,6 +970,23 @@ fn expand_spellings<'a>(
     let mut copied = 0usize;
     let mut in_quotes = false;
     let mut i = 0usize;
+    // Each distinct (name, spelling form) resolves once per
+    // expansion and repeats reuse the answer: the environment
+    // cannot change mid-expansion, and re-resolving every
+    // occurrence made a string repeating spellings (megabytes of
+    // them in a hand-edited macro) stall playback inside the
+    // expansion, past the stop checks. Distinct names are
+    // bounded by the lookup's own snapshot (see `EnvSnapshot`).
+    let mut resolved: std::collections::HashMap<(String, bool), Option<String>> =
+        std::collections::HashMap::new();
+    macro_rules! resolve {
+        ($name:expr, $percent:expr) => {
+            resolved
+                .entry(($name.to_string(), $percent))
+                .or_insert_with(|| lookup($name, $percent))
+                .clone()
+        };
+    }
     // Append the literal run before `at`, then `replacement`.
     macro_rules! emit {
         ($at:expr, $replacement:expr) => {{
@@ -949,7 +1020,7 @@ fn expand_spellings<'a>(
                     || matches!(bytes[i + 1], b'/' | b'\\')
                     || (tilde == Tilde::WordLeading && matches!(bytes[i + 1], b' ' | b'\t'))) =>
             {
-                match lookup("HOME", false) {
+                match resolve!("HOME", false) {
                     Some(home) if !home.is_empty() => {
                         emit!(i, &home);
                         i += 1;
@@ -987,7 +1058,7 @@ fn expand_spellings<'a>(
                         (None, i + 1)
                     }
                 };
-                match name.and_then(|name| lookup(name, false).map(|value| (value, end))) {
+                match name.and_then(|name| resolve!(name, false).map(|value| (value, end))) {
                     Some((value, end)) => {
                         emit!(i, &value);
                         i = end;
@@ -1018,7 +1089,7 @@ fn expand_spellings<'a>(
                     j += 1;
                 }
                 let value = if j > start && bytes.get(j) == Some(&b'%') {
-                    lookup(&input[start..j], true)
+                    resolve!(&input[start..j], true)
                 } else {
                     None
                 };
@@ -1853,6 +1924,56 @@ mod expand_tests {
         assert_eq!(args("a\u{c}~/x"), "a\u{c}~/x");
         assert_eq!(args("a\u{a0}~/x"), "a\u{a0}~/x");
         assert_eq!(args("a\t~/x"), "a\t/home/u/x");
+    }
+
+    #[test]
+    fn expand_spellings_looks_up_each_name_once() {
+        // Regression: every spelling occurrence re-ran the lookup,
+        // and a `%VAR%` lookup that misses the exact name collects
+        // and case-folds the whole environment. An arguments/path
+        // string repeating spellings (a hand-edited macro can carry
+        // megabytes of them) therefore stalled playback — inside
+        // the expansion, past the stop checks — for seconds to
+        // minutes. One expansion must resolve each distinct
+        // (name, spelling form) once and reuse the answer.
+        let calls = std::cell::Cell::new(0usize);
+        let counting = |name: &str, percent: bool| {
+            calls.set(calls.get() + 1);
+            lookup(name, percent)
+        };
+        let out = expand_spellings(
+            "~/a ~/b $HOME $HOME %HOME% %HOME% %nope% %nope%",
+            Tilde::WordLeading,
+            &counting,
+        )
+        .into_owned();
+        assert_eq!(
+            out,
+            "/home/u/a /home/u/b /home/u /home/u /home/u /home/u %nope% %nope%"
+        );
+        // HOME as $/tilde, HOME as %, nope as %, plus the " "
+        // candidate the undefined-`%nope%` rescan forms between
+        // its closing `%` and the next spelling: four distinct
+        // resolutions for eight occurrences (nine lookups before
+        // the cache).
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expansion_snapshot_resolves_mixed_case_and_undefined_spellings() {
+        // The real per-expansion lookup: distinct undefined
+        // `%name%` spellings stay literal and a mixed-case
+        // definition still resolves by any-case reference through
+        // the shared environment snapshot.
+        let name = "OpenrecSnapshotXYZ";
+        std::env::set_var(name, "/snapshot-real");
+        let out = expand_open_file_arguments(
+            "%openrecsnapshotxyz% %nope-one% %nope-two% %OPENRECSNAPSHOTXYZ%",
+        )
+        .into_owned();
+        std::env::remove_var(name);
+        assert_eq!(out, "/snapshot-real %nope-one% %nope-two% /snapshot-real");
     }
 
     #[cfg(unix)]
