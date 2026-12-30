@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  ae601516, targeted green `-j1` flock on merged head:
+  ui ras 1/0 Xvfb, engine vpn 1/0,
+  mcr_roundtrip_losses 15/0; both fail-first): the
+  RASCONNECT dialog gated blank names with trim only,
+  so a name of zero-width/bidi/blank-placeholder chars
+  saved as an apparently empty field and playback
+  handed it to the dial helpers; dialog and playback
+  now reject blank-looking names via the shared blank
+  gate, real names incl. internal spaces/non-ASCII
+  unchanged. Dormant-field round-trip audit found no
+  new unpinned loss (REPEAT resolved count and SET
+  CLIPBOARD prompt text remain pinned spec-faithful);
+  two stale round-trip pins that still asserted raw
+  last-field truncation (failing at HEAD since the
+  parser rejoin) now pin the rejoin behaviour.
+  Residuals: UI dialogs still refuse interior " : "
+  in the four raw fields the parser now re-joins,
+  REPEAT resolved-count preservation maintainer call,
+  other IDNA-mapped host forms, real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   faa8bd00, targeted green `-j1` flock on merged head:
   ui mouse_ 19/0 Xvfb, engine wait_for_user 29/0;
   both fail-first): the mouse dialog saved Wheel/
