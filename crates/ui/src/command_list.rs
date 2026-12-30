@@ -588,25 +588,74 @@ pub(crate) fn indent_apply_insert_rule(
 /// (pasted from a web page or PDF, or loaded from a macro file)
 /// painted its tail over the row below exactly like a raw newline
 /// — and Find already reads them as the space the row should show.
-/// Everything else (long text, wide/combining unicode) passes
-/// through untouched; horizontal clipping is the list's
-/// `overflow: clip`, exactly like a single-line list item.
+/// Invisible format chars escape as `\u{...}` instead of passing
+/// through: the list is where a user inspects a shared macro
+/// before playing it, and a bidi override in a detail column
+/// visually reorders the payload (a path or text reads as a
+/// different name than it carries) while a zero-width char hides
+/// inside it — the same spoofing the launcher row, Recent labels,
+/// window title and notices already escape, via the shared
+/// classification. A ZWJ/ZWNJ in joining context (emoji sequence,
+/// complex-script word), a well-formed flag tag sequence, and
+/// ordinary RTL letters render as written. Everything else (long
+/// text, wide/combining unicode) passes through untouched;
+/// horizontal clipping is the list's `overflow: clip`, exactly
+/// like a single-line list item.
 pub(crate) fn single_line_detail(text: String) -> SharedString {
+    use openrecorder_engine::display_text::{escapes_in_context, flag_tag_keep_mask};
     let flattens = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
-    if !text.chars().any(flattens) {
-        return text.into();
+    // Fast path: nothing to flatten or escape (the common row).
+    // The scan judges escapes with their original neighbours, so
+    // a joining ZWJ or script-context blank does not force a
+    // rebuild that would only reproduce the text.
+    {
+        let mut chars = text.chars().peekable();
+        let mut prev = None;
+        let mut clean = true;
+        while let Some(c) = chars.next() {
+            if flattens(c) || escapes_in_context(c, prev, chars.peek().copied(), true) {
+                clean = false;
+                break;
+            }
+            prev = Some(c);
+        }
+        if clean {
+            return text.into();
+        }
     }
+    // Tag chars escape unless they form a subdivision-flag
+    // sequence; that judgement needs the collected chars, but
+    // only when a flag base is present at all.
+    let keep_tag = if text.contains('\u{1f3f4}') {
+        let chars: Vec<char> = text.chars().collect();
+        flag_tag_keep_mask(&chars)
+    } else {
+        Vec::new()
+    };
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
+    let mut prev = None;
+    let mut index = 0usize;
     while let Some(c) = chars.next() {
         if c == '\r' && chars.peek() == Some(&'\n') {
             chars.next();
+            index += 1;
             out.push(' ');
+            prev = Some('\n');
         } else if flattens(c) {
             out.push(' ');
+            prev = Some(c);
+        } else if keep_tag.get(index).copied().unwrap_or(false) {
+            out.push(c);
+            prev = Some(c);
+        } else if escapes_in_context(c, prev, chars.peek().copied(), true) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            prev = Some(c);
         } else {
             out.push(c);
+            prev = Some(c);
         }
+        index += 1;
     }
     out.into()
 }
@@ -2166,6 +2215,45 @@ mod tests {
             assert!(!row.col2.chars().any(char::is_control));
             assert!(!row.col2.contains(['\u{2028}', '\u{2029}']));
         }
+    }
+
+    #[test]
+    fn detail_columns_escape_bidi_and_invisible_chars() {
+        // The command list is where a user inspects a shared macro
+        // before playing it: a bidi override in a detail column
+        // visually reorders the payload (a path/text can read as a
+        // different name than it carries), and a zero-width char
+        // hides inside it. Every other display surface (launcher
+        // row, Recent, window title, notices) escapes these; the
+        // detail columns must too. Joining ZWJ (emoji sequence)
+        // and ordinary RTL letters render as written.
+        let mut coll = MacroCommandsCollection::new();
+        add(
+            &mut coll,
+            CommentCommand {
+                text: "safe\u{202e}txt.exe".into(),
+            },
+        );
+        add(
+            &mut coll,
+            CommentCommand {
+                text: "a\u{200b}b\u{2066}c".into(),
+            },
+        );
+        add(
+            &mut coll,
+            CommentCommand {
+                text: "family \u{1f468}\u{200d}\u{1f469} \u{05e9}\u{05dc}\u{05d5}\u{05dd}".into(),
+            },
+        );
+
+        let rows = rows_from_collection(&coll);
+        assert_eq!(rows[0].col2, "safe\\u{202e}txt.exe");
+        assert_eq!(rows[1].col2, "a\\u{200b}b\\u{2066}c");
+        assert_eq!(
+            rows[2].col2,
+            "family \u{1f468}\u{200d}\u{1f469} \u{05e9}\u{05dc}\u{05d5}\u{05dd}"
+        );
     }
 
     #[test]
