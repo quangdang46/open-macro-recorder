@@ -105,12 +105,11 @@ use crate::dialogs_edit1::{
     process_combo_refresh_index, process_names_for_dialog, raw_trailing_colon_preservable,
     reject_caption_line_break, reject_caption_nul, reject_caption_unrepresentable,
     reject_escaped_last_field_unrepresentable, reject_field_line_break, reject_field_separator,
-    reject_last_field_separator, reject_open_file_arguments_unrepresentable,
-    reject_path_line_break, reject_process_name_line_break,
-    reject_set_clipboard_text_unrepresentable, reject_unmatchable_regex, single_line_text,
-    text_has_line_break, window_combo_index_for_text, window_combo_refresh_index,
-    window_titles_for_dialog, CaptionTail, DialogReject, EditDialogHooks, FocusField,
-    NotifyRequest,
+    reject_open_file_arguments_unrepresentable, reject_path_line_break,
+    reject_process_name_line_break, reject_set_clipboard_text_unrepresentable,
+    reject_unmatchable_regex, single_line_text, text_has_line_break, window_combo_index_for_text,
+    window_combo_refresh_index, window_titles_for_dialog, CaptionTail, DialogReject,
+    EditDialogHooks, FocusField, NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -660,8 +659,12 @@ impl CopyFileDraft {
         }
         if to.needs_representability_check() {
             reject_path_line_break(&self.to_text, "to")?;
-            reject_last_field_separator(&to.stored)?;
         }
+        // No separator check on the destination: it is the raw
+        // last field and its loader re-joins the tail, so a
+        // destination path containing " : " reloads exactly
+        // (the source above is a middle field and still
+        // rejects it).
         // A NUL in either path round-trips (the source is a
         // middle field, an interior NUL in the destination
         // survives the last-field writer) but no filesystem
@@ -737,8 +740,10 @@ impl DelFileDraft {
         }
         if path.needs_representability_check() {
             reject_path_line_break(&self.path_text, "path")?;
-            reject_last_field_separator(&path.stored)?;
         }
+        // No separator check: DELETE FILE is a raw last field
+        // whose loader re-joins the tail, so a path containing
+        // " : " reloads exactly.
         // An interior NUL round-trips in this raw last field but
         // no filesystem allows one in a file name, so the delete
         // could only error at playback. Refuse any NUL here like
@@ -3173,10 +3178,15 @@ mod tests {
     #[test]
     fn raw_fields_reject_field_separator() {
         // Raw `.mcr` fields store " :: " literally, so a typed
-        // " : " would re-split on save/reload and truncate/shift.
-        // Every batch-2 raw-field draft rejects it and leaves the
-        // command untouched; literal " :: " stays accepted. (OPEN
-        // FILE arguments are the exception now: they anchor on
+        // " : " re-splits on save/reload wherever the loader does
+        // not re-join the tail: the OPEN FILE filename and the
+        // COPY FILE source (both middle fields) reject it and
+        // leave the command untouched. The COPY FILE destination
+        // and DELETE FILE path are raw LAST fields whose loader
+        // re-joins the tail, so an interior " : " is exact there
+        // and must be accepted (a Unix path such as
+        // `/tmp/report : final.txt`); literal " :: " stays
+        // accepted everywhere raw. (OPEN FILE arguments anchor on
         // the admin flag — see
         // `caption_and_open_file_separator_accepted_when_engine_exact`.)
         let cmd = shared(FileOpenCommand {
@@ -3214,27 +3224,30 @@ mod tests {
             to_text: "c.txt".into(),
         };
         assert!(draft.commit(&cmd).is_err());
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "COPY FILE : a : b");
         let draft = CopyFileDraft {
             from_text: "a.txt".into(),
-            to_text: "c : d.txt".into(),
+            to_text: "/tmp/report : final.txt".into(),
         };
-        assert!(draft.commit(&cmd).is_err());
-        assert_eq!(lock_command(&cmd).unwrap().to_line(), "COPY FILE : a : b");
+        draft.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        assert_eq!(line, "COPY FILE : a.txt : /tmp/report : final.txt");
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
 
         let cmd = shared(DeleteFileCommand {
             filename: "orig".into(),
         });
         let draft = DelFileDraft {
-            path_text: "a : b.txt".into(),
+            path_text: "/tmp/report : final.txt".into(),
         };
-        assert!(draft.commit(&cmd).is_err());
-        assert!(matches!(
-            fields(&cmd),
-            EditDialogFields::FilePath(ref f) if f.filename == "orig"
-        ));
-        // IF FILE EXISTS shares the FilePath payload but NOT the
-        // check: its loader re-joins the tail, so an interior
-        // " : " is exact there (unlike DELETE FILE above).
+        draft.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        assert_eq!(line, "DELETE FILE : /tmp/report : final.txt");
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
+        // IF FILE EXISTS shares the FilePath payload and the same
+        // re-joined-tail rule.
         let cmd = shared(IfFileExistsCommand {
             filename: "orig".into(),
         });

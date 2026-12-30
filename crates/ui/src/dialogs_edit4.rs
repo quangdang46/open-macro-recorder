@@ -104,7 +104,7 @@ use crate::dialogs_edit1::{
     arm_prevent_form_close, multiline_text, notify_reject_focus, path_field_text,
     preserved_path_field, preserved_single_line_field, preserved_text_field,
     preserved_trimmed_field, reject_escaped_last_field_unrepresentable, reject_field_line_break,
-    reject_if_clipboard_text_unrepresentable, reject_last_field_separator, reject_path_line_break,
+    reject_if_clipboard_text_unrepresentable, reject_path_line_break,
     reject_repeat_prompt_unrepresentable, reject_trailing_nul, text_has_line_break, DialogOutcome,
     DialogReject, EditDialogHooks, FocusField, NotifyRequest,
 };
@@ -1693,8 +1693,10 @@ impl RasDraft {
                 "This connection name contains a line break, which the macro file format cannot store — the name would change when the macro is saved and reloaded, dialing a different connection. Please remove the line break or choose a different connection.",
                 "connection",
             )?;
-            reject_last_field_separator(&name.stored)?;
         }
+        // No separator check: RASCONNECT is a raw last field
+        // whose loader re-joins the tail, so a connection name
+        // containing " : " reloads exactly.
         // A NUL anywhere in the name is refused: it round-trips
         // in the file (the writer shields even a trailing one),
         // but no connection can carry one in its name, so the
@@ -2177,12 +2179,12 @@ impl UrlDraft {
             rest.is_some_and(authority_names_a_host) && !url.chars().any(char::is_control);
         // The preserved-target arm still refuses what playback
         // itself refuses (a NUL, a control character inside a
-        // URL-shaped target) and what the macro file cannot
-        // represent (the field separator), and a blank stored
-        // target stays rejected like a blank typed one.
+        // URL-shaped target), and a blank stored target stays
+        // rejected like a blank typed one. A stored target
+        // containing " : " is representable: OPEN WEBSITE is a
+        // raw last field whose loader re-joins the tail.
         let preserved_playback_target = field.preserved
             && !url.is_empty()
-            && !url.contains(" : ")
             && openrecorder_engine::open_url_control_char_error(&field.stored).is_none();
         if !web_address && !preserved_playback_target {
             return Err(DialogReject::MessageFocused {
@@ -2196,8 +2198,10 @@ impl UrlDraft {
                 "This address contains a line break, which the macro file format cannot store — the address would change when the macro is saved and reloaded, opening a different address. Please remove the line break.",
                 "url",
             )?;
-            reject_last_field_separator(&field.stored)?;
         }
+        // No separator check: see the preserved-target note
+        // above — an address carrying " : " in its path/query
+        // reloads exactly.
         cmd.apply_edit_dialog_fields(&EditDialogFields::Url(UrlDialogFields {
             url: field.stored,
         }));
@@ -3730,11 +3734,12 @@ mod tests {
 
     #[test]
     fn raw_fields_reject_field_separator() {
-        // Raw `.mcr` fields store " :: " literally. An interior
-        // " : " re-splits on save/reload only where the loader
-        // does not re-join the tail (RASCONNECT, OPEN WEBSITE);
-        // those drafts reject it and leave the command untouched.
-        // Re-joined last fields (GOTO, PLAY MACRO), the LABEL
+        // Raw `.mcr` fields store " :: " literally. RASCONNECT
+        // and OPEN WEBSITE are raw last fields whose loader
+        // re-joins the tail, so an interior " : " (a connection
+        // named "VPN : Office", a query carrying " : ") is exact
+        // there and must be accepted. Re-joined last fields
+        // (GOTO, PLAY MACRO), the LABEL
         // prefix field and the anchored REPEAT prompt carry it
         // exactly and must accept it; literal " :: " stays
         // accepted everywhere raw.
@@ -3799,8 +3804,11 @@ mod tests {
             connection_name: "VPN : Office".into(),
             connection_index: -1,
         };
-        assert!(draft.commit(&cmd).is_err());
-        assert_eq!(lock_command(&cmd).unwrap().to_line(), "RASCONNECT : orig");
+        draft.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        assert_eq!(line, "RASCONNECT : VPN : Office");
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
 
         let cmd = shared(UrlCommand {
             url: "https://example.com".into(),
@@ -3808,11 +3816,11 @@ mod tests {
         let draft = UrlDraft {
             url: "https://example.com/?q=a : b".into(),
         };
-        assert!(draft.commit(&cmd).is_err());
-        assert_eq!(
-            lock_command(&cmd).unwrap().to_line(),
-            "OPEN WEBSITE : https://example.com"
-        );
+        draft.commit(&cmd).unwrap();
+        let line = lock_command(&cmd).unwrap().to_line();
+        assert_eq!(line, "OPEN WEBSITE : https://example.com/?q=a : b");
+        let back = mcr::parse_commands(&format!("{line}\n")).unwrap();
+        assert_eq!(lock_command(&back[0]).unwrap().to_line(), line);
 
         // REPEAT prompt text is a raw middle field whose loader
         // anchors the random flag/upper limit to the last two
@@ -6869,8 +6877,9 @@ mod tests {
         // into rewriting a working target or cancelling. The
         // untouched stored value now survives OK verbatim; the
         // same text typed over a different stored value still
-        // rejects, as do blank, control-carrying and
-        // separator-carrying stored targets.
+        // rejects, as do blank and control-carrying stored
+        // targets. A separator-carrying stored target survives:
+        // the loader re-joins this raw last field's tail.
         for stored in [
             "mailto:someone@example.com",
             "~/page.html",
@@ -6878,6 +6887,7 @@ mod tests {
             "$SITE_URL",
             "HTTP://example.com",
             "ftp://example.com/file",
+            "mailto:a : b@example.com",
             // Padded/quoted spellings playback unwraps stay
             // verbatim, like the other path dialogs.
             "  \"mailto:someone@example.com\"  ",
@@ -6920,7 +6930,6 @@ mod tests {
             "   ",
             "https://good.example\t@evil.example",
             "mailto:someone@example.com\u{1}",
-            "mailto:a : b@example.com",
         ] {
             let cmd = shared(UrlCommand {
                 url: stored.into(),
