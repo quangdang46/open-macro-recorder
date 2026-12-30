@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  445ce294, targeted green `-j1` flock on merged head:
+  engine dotnet PATH-bound, ui autostart TryExec
+  PATH-bound; both slices fail-first): RUN CSHARP
+  dotnet lookup scanned PATH unbounded with no dedup,
+  stat'ing every entry per resolution; it now probes
+  at most 256 unique dirs / 4096 entries scanned,
+  duplicates dropped, order and empty/relative
+  entries preserved, past-cap reads as not-found with
+  the standard-location fallback intact. Launcher
+  autostart TryExec candidates materialised the whole
+  PATH before the size check and duplicates consumed
+  the budget, so a duplicate-flooded PATH made a
+  resolvable guard undecidable; collection is now a
+  lazy bounded scan with the same caps, past-cap
+  still undecidable (None) rather than truncated.
+  Residuals: macOS program search PATH scan
+  (backends/mod.rs), fallback_prompt helper-side
+  stdin read, desktop budget not shared across
+  candidate IDs, non-unix named-pipe macro open,
+  real Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   dcc785f3, targeted green `-j1` flock on merged head:
   engine PATH-bound 1/0, app file_assoc 37/0; both
   slices fail-first): OPEN FILE program resolution
