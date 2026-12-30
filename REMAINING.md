@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  58facdde, targeted green `-j1` flock on merged head:
+  engine ps_scan 3/0, ui ras_ 20/0 under Xvfb; both
+  slices fail-first): the macOS `ps` scan on the RUN
+  CSHARP stop/timeout kill path had bounded retained
+  output but no wall-clock bound, so a hung/trickling
+  `ps` could block playback stop indefinitely; the
+  whole scan (drain + wait) now has a 5s deadline,
+  expiry kills/reaps bounded and degrades to the
+  existing failed-scan empty result (cross-checked
+  aarch64-apple-darwin). The EditRasForm phonebook
+  read loaded `rasphone.pbk` whole synchronously on
+  dialog open, so a huge file loaded whole, a
+  FIFO/device at the path could block the dialog, and
+  section dedup was quadratic; reads are now bounded
+  regular-file (4 MiB prefix, partial final line
+  dropped, verdicts preserved) with HashSet dedup.
+  Residuals: fonts.rs breadth-unbounded font walk and
+  /Applications scan, launchctl print-disabled
+  unbounded output/timeout, fallback helper wait,
+  real desktop/macOS DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   e6aa7320, targeted green `-j1` flock on merged head:
   ui fallback_prompt 23/0 under Xvfb, engine
   sweep_orphan 6/0; both slices fail-first): the zenity
