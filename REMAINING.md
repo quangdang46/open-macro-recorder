@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  e6aa7320, targeted green `-j1` flock on merged head:
+  ui fallback_prompt 23/0 under Xvfb, engine
+  sweep_orphan 6/0; both slices fail-first): the zenity
+  PATH probe on the first prompt stat'ed every PATH
+  entry (twice) with no bound on count or duplicates,
+  so a huge/duplicate-flooded PATH could stall that
+  prompt; at most 256 unique dirs / 4096 entries are
+  now probed, one metadata call each, past-cap reads
+  as zenity-absent with the fallback prompt answering.
+  The orphan-tmp sweep collected every directory entry
+  before examining any candidate (plus an unbounded
+  symlink-target Vec scanned per candidate), so a
+  stuffed config/user directory could stall startup,
+  save, COPY FILE or compile; past 4096 entries the
+  sweep is now skipped whole (nothing deleted on a
+  partial view), at/under the cap deletion semantics
+  are unchanged and symlink targets are a HashSet.
+  Residuals: single stat on a dead mount can still
+  block, orphans in >4096-entry dirs wait until the
+  dir shrinks, ps scan has no wall-clock timeout,
+  real desktop/macOS DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   c30a7de4, targeted green `-j1` flock on merged head:
   ui portal_ 11/0, engine ps_pairs 2/0; both slices
   fail-first): the portal probe honoured every absolute
