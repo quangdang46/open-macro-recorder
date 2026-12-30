@@ -358,10 +358,74 @@ fn reject_non_regular_except_fifo(path: &Path, what: &str) -> std::io::Result<()
     Ok(())
 }
 
+/// Win32 `FILE_TYPE_*` classification for the CLI byte readers:
+/// a disk file reads, and so does a named pipe — the Windows
+/// twin of the FIFO allowance above, a piped macro bounded by
+/// the same caps. A character device (`FILE_TYPE_CHAR`, 2:
+/// `CON`, `COM1`, `NUL`, ...) would park the read on
+/// terminal/serial input or stream without end, and
+/// `FILE_TYPE_UNKNOWN` (0, also `GetFileType`'s failure report)
+/// is not waved through. The `FILE_TYPE_REMOTE` bit (0x8000)
+/// is masked off so a macro on a network share still loads.
+/// Pure (raw `u32`, no Win32 types) so the table is testable
+/// on any platform.
+#[cfg(any(windows, test))]
+fn windows_file_type_is_disk_or_pipe(file_type: u32) -> bool {
+    const FILE_TYPE_DISK: u32 = 0x0001;
+    const FILE_TYPE_PIPE: u32 = 0x0003;
+    const FILE_TYPE_REMOTE: u32 = 0x8000;
+    matches!(
+        file_type & !FILE_TYPE_REMOTE,
+        FILE_TYPE_DISK | FILE_TYPE_PIPE
+    )
+}
+
+/// Fail fast when an opened CLI input is a Windows character
+/// device or of unknown type (see
+/// [`windows_file_type_is_disk_or_pipe`]): the path-metadata
+/// probe in [`reject_non_regular_except_fifo`] cannot see the
+/// difference, since `std` calls devices `is_file()` there.
+/// Opening a device/pipe itself does not park (a busy pipe
+/// fails the open), so judging the handle before the first
+/// read is in time. A no-op off Windows, where the probe plus
+/// the opened-file metadata already judge the kind.
+fn ensure_opened_disk_or_pipe(
+    file: &std::fs::File,
+    path: &Path,
+    what: &str,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        // SAFETY: `file` owns a live handle for the call's
+        // duration; `GetFileType` only queries it.
+        let file_type = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetFileType(
+                file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE
+            )
+        };
+        if !windows_file_type_is_disk_or_pipe(file_type) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{what} is not a regular file: {}", bounded_path_line(path)),
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (file, path, what);
+    }
+    Ok(())
+}
+
 /// Read `path` whole, but never more than `cap` bytes into RAM: a
 /// regular file already known to exceed the cap fails from its
 /// metadata without being read, and a FIFO or a file still growing
 /// is cut off after `cap + 1` bytes and reported as too large.
+/// On Windows the metadata probe cannot tell a character device
+/// from a regular file (`std` calls both `is_file()`), so the
+/// opened handle is judged by `GetFileType` before the read (see
+/// [`ensure_opened_disk_or_pipe`]).
 /// Oversize input is an error, never a silent truncation — playing or
 /// compiling only the head of a macro would run the wrong commands.
 /// Devices, sockets and directories fail fast before the open (see
@@ -370,6 +434,7 @@ fn read_bytes_capped(path: &Path, what: &str, cap: u64) -> std::io::Result<Vec<u
     use std::io::Read as _;
     reject_non_regular_except_fifo(path, what)?;
     let file = std::fs::File::open(path)?;
+    ensure_opened_disk_or_pipe(&file, path, what)?;
     if let Ok(meta) = file.metadata() {
         if meta.is_file() && meta.len() > cap {
             return Err(file_too_large(path, what, cap, Some(meta.len())));
@@ -429,6 +494,7 @@ fn read_payload_bytes_capped(
     // all; a FIFO macro still streams under the caps below.
     reject_non_regular_except_fifo(path, "macro file")?;
     let mut file = std::fs::File::open(path)?;
+    ensure_opened_disk_or_pipe(&file, path, "macro file")?;
     // Sniff the executable magic first so the applicable cap is known
     // before the body is read (a regular file over its cap then fails
     // from metadata, unread). A short read at EOF just means a file
@@ -5404,6 +5470,28 @@ mod tests {
         writer.join().unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows twin of the FIFO allowance above: `std` metadata
+    /// calls a named pipe and a character device `is_file()`
+    /// there, so the CLI readers judge the opened handle's
+    /// `GetFileType` — disk and pipe (the piped-macro stream,
+    /// bounded by the caps) read, character devices (`CON`,
+    /// `COM1`, `NUL`, ...) and unknown types fail fast instead
+    /// of parking the read on terminal/serial input. Pure so
+    /// the table runs on Linux; values are the Win32
+    /// `FILE_TYPE_*` constants, `FILE_TYPE_REMOTE` masked off.
+    #[test]
+    fn windows_file_type_disk_or_pipe_reads_device_rejected() {
+        assert!(windows_file_type_is_disk_or_pipe(0x0001)); // DISK
+        assert!(windows_file_type_is_disk_or_pipe(0x8001)); // REMOTE|DISK
+        assert!(windows_file_type_is_disk_or_pipe(0x0003)); // PIPE
+        assert!(windows_file_type_is_disk_or_pipe(0x8003)); // REMOTE|PIPE
+        assert!(!windows_file_type_is_disk_or_pipe(0x0000)); // UNKNOWN
+        assert!(!windows_file_type_is_disk_or_pipe(0x0002)); // CHAR
+        assert!(!windows_file_type_is_disk_or_pipe(0x8002)); // REMOTE|CHAR
+        assert!(!windows_file_type_is_disk_or_pipe(0x8000)); // REMOTE alone
+        assert!(!windows_file_type_is_disk_or_pipe(0x0004)); // unassigned
     }
 
     /// Minimal PE32 image buffer of `len` bytes: `MZ` at 0, `e_lfanew`

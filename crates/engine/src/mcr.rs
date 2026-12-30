@@ -680,8 +680,10 @@ pub fn read_text_csharp_path(path: &std::path::Path) -> std::io::Result<String> 
 /// cleanup racing an open — so on unix the open itself is
 /// non-blocking (a swapped-in FIFO/device cannot park it) and the
 /// opened file is judged regular and within the cap before any byte
-/// is read. The size is checked again on the bytes actually read,
-/// so a file that grows after the check still fails with a clear
+/// is read; on Windows the opened handle's `GetFileType` is judged
+/// the same way, since `std` metadata there calls named pipes and
+/// character devices regular files. The size is checked again
+/// on the bytes actually read, so a file that grows after the check still fails with a clear
 /// error instead of being loaded whole. A missing path fails at the
 /// open, so its error stays the OS "not found".
 fn read_text_csharp_capped(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
@@ -702,6 +704,22 @@ fn read_text_csharp_capped(path: &std::path::Path, cap: u64) -> std::io::Result<
         opts.custom_flags(libc::O_NONBLOCK);
     }
     let file = opts.open(path)?;
+    // Windows: `std` metadata calls a named pipe and a character
+    // device `is_file()` (only directories and symlinks are not),
+    // so the `is_file` judge below would wave `\\.\pipe\...`,
+    // `CON` or `COM1` through to a read that parks until the pipe
+    // writer closes or terminal/serial input arrives — the GUI
+    // hang the unix probe + non-blocking open closed. Judge the
+    // opened handle's `GetFileType` instead, before any byte is
+    // read; opening a pipe/device itself does not park (a busy
+    // pipe fails the open), so the post-open judge is in time.
+    #[cfg(windows)]
+    if !opened_file_is_regular_disk(&file) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
@@ -719,6 +737,34 @@ fn read_text_csharp_capped(path: &std::path::Path, cap: u64) -> std::io::Result<
         return Err(too_large(bytes.len() as u64));
     }
     Ok(decode_stream_reader(&bytes))
+}
+
+/// Win32 `FILE_TYPE_*` classification for the macro loader: only
+/// a disk file is a regular macro. `FILE_TYPE_PIPE` (3, a named
+/// pipe) and `FILE_TYPE_CHAR` (2, `CON`/`COM1`/`NUL`/...) would
+/// park or stream the read; `FILE_TYPE_UNKNOWN` (0) is also how
+/// `GetFileType` reports failure, so it is not waved through.
+/// The `FILE_TYPE_REMOTE` bit (0x8000) is masked off so a macro
+/// on a network share still loads. Pure (raw `u32`, no Win32
+/// types) so the table is testable on any platform.
+#[cfg(any(windows, test))]
+fn windows_file_type_is_regular_disk(file_type: u32) -> bool {
+    const FILE_TYPE_DISK: u32 = 0x0001;
+    const FILE_TYPE_REMOTE: u32 = 0x8000;
+    file_type & !FILE_TYPE_REMOTE == FILE_TYPE_DISK
+}
+
+/// [`windows_file_type_is_regular_disk`] on an opened file's
+/// handle.
+#[cfg(windows)]
+fn opened_file_is_regular_disk(file: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::GetFileType;
+    // SAFETY: `file` owns a live handle for the call's duration;
+    // `GetFileType` only queries it.
+    let file_type = unsafe { GetFileType(HANDLE(file.as_raw_handle())) };
+    windows_file_type_is_regular_disk(file_type.0)
 }
 
 /// `StreamReader` decode for in-memory bytes — same BOM sniff + rescues
@@ -2098,6 +2144,27 @@ mod tests {
             .expect_err("device must be rejected, not read");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    /// Windows has no FIFO nodes, but a named pipe
+    /// (`\\.\pipe\...`) or character device (`CON`, `COM1`, ...)
+    /// named as a macro is the same hang: `std` metadata calls
+    /// both `is_file()` there (only directories and symlinks are
+    /// not), so the opened-file judge must classify the handle's
+    /// `GetFileType` itself. Pure so the table runs on Linux;
+    /// values are the Win32 `FILE_TYPE_*` constants, with the
+    /// `FILE_TYPE_REMOTE` bit masked off a remote disk.
+    #[test]
+    fn windows_file_type_only_disk_is_regular() {
+        assert!(windows_file_type_is_regular_disk(0x0001)); // DISK
+        assert!(windows_file_type_is_regular_disk(0x8001)); // REMOTE|DISK
+        assert!(!windows_file_type_is_regular_disk(0x0000)); // UNKNOWN
+        assert!(!windows_file_type_is_regular_disk(0x0002)); // CHAR (CON/COM/NUL)
+        assert!(!windows_file_type_is_regular_disk(0x0003)); // PIPE (named pipe)
+        assert!(!windows_file_type_is_regular_disk(0x8002)); // REMOTE|CHAR
+        assert!(!windows_file_type_is_regular_disk(0x8003)); // REMOTE|PIPE
+        assert!(!windows_file_type_is_regular_disk(0x8000)); // REMOTE alone
+        assert!(!windows_file_type_is_regular_disk(0x0004)); // unassigned
     }
 
     #[test]
