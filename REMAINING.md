@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  2a373fcc, targeted green `-j1` flock on merged head:
+  engine subdir-alias 1/0, app plist FIFO-swap 1/0;
+  both fail-first): symlinked subdirectories inside
+  applications/ were recursed per alias, re-charging
+  the shared 16384-entry desktop scan budget until
+  scan-only entries in later distinct dirs fell back
+  to xdg-open losing macro arguments; a per-lookup
+  (dev,inode) listing cache now re-walks aliases
+  under their own derived-ID prefix without
+  re-charging the scan budget (separate repeat
+  allowance bounds alias floods/cycles). LaunchAgent
+  plist and probe-rotation sidecar reads statted
+  then blocking-opened by name, so a FIFO swapped in
+  after the check hung startup/dialog and a swapped
+  device read as oversized; both now open
+  O_NONBLOCK on Unix and judge the opened fd.
+  Residuals: late-alias-only matches can drop once
+  the repeat allowance is spent, per-ID association
+  re-scan by design, macOS/Windows compile of new
+  scheduler cfg arms unverified, real
+  Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   7ed0ccf4, targeted green `-j1` flock on merged head:
   engine xdg-alias 2/0, ui fonts 16/0; both fail-first,
   windows-gnu ui check green in slice): XDG dirs deduped
