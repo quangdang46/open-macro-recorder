@@ -654,6 +654,51 @@ enum OpenFilePlan {
     XdgOpen(std::path::PathBuf),
 }
 
+/// Upper bound on unique `PATH` directories probed by one
+/// program search. Real values hold a handful of entries (a few
+/// dozen with every toolchain manager installed); 256 is
+/// generous headroom, matching the zenity probe budget in the
+/// UI crate.
+#[cfg(target_os = "linux")]
+const PATH_SEARCH_MAX_DIRS: usize = 256;
+
+/// Upper bound on total `PATH` entries scanned (duplicates
+/// included) while collecting the probed directories, so a
+/// duplicate flood cannot stall the scan itself.
+#[cfg(target_os = "linux")]
+const PATH_SEARCH_MAX_ENTRIES: usize = 4096;
+
+/// The `PATH` directories one program search probes, in `PATH`
+/// order. Every directory returned is stat'ed synchronously
+/// during OPEN FILE playback — once for a bare program name,
+/// again for the associated `Exec=` program (and the program
+/// behind an `env` prefix), and again for the `TryExec=` guard
+/// — so the probed dirs are bounded
+/// ([`PATH_SEARCH_MAX_DIRS`] unique, [`PATH_SEARCH_MAX_ENTRIES`]
+/// scanned), like the XDG association dirs: a huge `PATH` must
+/// not stall playback probing dir after dir. Entries past the
+/// caps are dropped (the program simply is not found there,
+/// the same verdict as it being absent — never a different
+/// program); duplicate entries — real `PATH` values repeat
+/// dirs — never change a first-match verdict, so they are
+/// dropped without consuming the unique budget. Relative and
+/// empty entries keep their `PATH` meaning (relative to / the
+/// current directory), exactly as the shell resolves them;
+/// callers absolutise a relative match against the cwd.
+#[cfg(target_os = "linux")]
+fn bounded_path_dirs(path_var: &std::ffi::OsStr) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for dir in std::env::split_paths(path_var).take(PATH_SEARCH_MAX_ENTRIES) {
+        if dirs.len() >= PATH_SEARCH_MAX_DIRS {
+            break;
+        }
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
 /// Decide the launch for `path` the way a shell would resolve it:
 /// a bare name first matches a file in the working directory (a
 /// document sitting next to the macro must not be looked up only in
@@ -701,7 +746,8 @@ fn open_file_plan(
     } else if cwd.join(p).exists() {
         cwd.join(p)
     } else if let Some(found) = path_var.and_then(|v| {
-        std::env::split_paths(v)
+        bounded_path_dirs(v)
+            .into_iter()
             .map(|dir| dir.join(p))
             .find(|candidate| is_executable_file(candidate))
     }) {
@@ -1172,7 +1218,8 @@ fn resolve_associated_program(
         cwd.join(program)
     } else {
         path_var.and_then(|v| {
-            std::env::split_paths(v)
+            bounded_path_dirs(v)
+                .into_iter()
                 .map(|dir| dir.join(program))
                 .find(|candidate| is_executable_file(candidate))
         })?
@@ -2048,7 +2095,7 @@ fn try_exec_found(
         return false;
     }
     path_var.is_some_and(|v| {
-        std::env::split_paths(v).any(|dir| {
+        bounded_path_dirs(v).into_iter().any(|dir| {
             let candidate = dir.join(guard);
             let candidate = if candidate.is_absolute() {
                 candidate
@@ -5746,6 +5793,114 @@ mod tests {
                 std::path::PathBuf::from("/usr/share"),
             ]
         );
+    }
+
+    /// Regression: the `PATH` searches behind OPEN FILE (bare
+    /// program name, associated `Exec=` program, `TryExec=`
+    /// guard) stat'ed every entry without bound, so a huge or
+    /// duplicate-flooded `PATH` stalled playback probing dir
+    /// after dir — repeatedly, once per resolution. The honoured
+    /// entries are capped (256 unique dirs, 4096 entries scanned,
+    /// matching the zenity probe in the UI crate): a program
+    /// only reachable past the caps reads as not found, the same
+    /// verdict as it being absent, while normal values keep
+    /// first-match order, the empty-entry-means-cwd rule, and
+    /// duplicates not consuming the unique budget.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_path_searches_are_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("openrecorder-path-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cwd = dir.join("cwd");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(bin.join("sub")).unwrap();
+        let write_exec = |p: &std::path::Path| {
+            std::fs::write(p, "x").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_exec(&bin.join("tool"));
+        write_exec(&bin.join("sub/guard-bin"));
+        let bin = bin.display().to_string();
+
+        // Past the unique-dir cap the program is not found, in
+        // all three searches.
+        let mut entries: Vec<String> = (0..PATH_SEARCH_MAX_DIRS + 44)
+            .map(|i| format!("/nonexistent-omr-{i}"))
+            .collect();
+        entries.push(bin.clone());
+        let flooded = std::ffi::OsString::from(entries.join(":"));
+        assert_eq!(
+            open_file_plan("tool", &cwd, Some(&flooded)),
+            OpenFilePlan::XdgOpen(cwd.join("tool")),
+            "OPEN FILE PATH search unbounded"
+        );
+        assert_eq!(
+            resolve_associated_program(std::path::Path::new("tool"), &cwd, Some(&flooded)),
+            None,
+            "associated-program PATH search unbounded"
+        );
+        assert!(
+            !try_exec_found(std::path::Path::new("sub/guard-bin"), &cwd, Some(&flooded)),
+            "TryExec PATH search unbounded"
+        );
+        // A duplicate flood cannot consume the scan either: the
+        // real dir after thousands of repeats is past the
+        // scanned-entries bound and is not honoured.
+        let mut entries = vec!["/nonexistent-omr-dup".to_string(); PATH_SEARCH_MAX_ENTRIES + 904];
+        entries.push(bin.clone());
+        let flooded = std::ffi::OsString::from(entries.join(":"));
+        assert_eq!(
+            resolve_associated_program(std::path::Path::new("tool"), &cwd, Some(&flooded)),
+            None,
+            "duplicate PATH flood unbounded"
+        );
+
+        // Duplicates within the scanned bound do not consume the
+        // unique budget, and a normal search still resolves.
+        let mut entries = vec!["/nonexistent-omr-dup".to_string(); PATH_SEARCH_MAX_DIRS + 44];
+        entries.push(bin.clone());
+        let path_var = std::ffi::OsString::from(entries.join(":"));
+        assert_eq!(
+            resolve_associated_program(std::path::Path::new("tool"), &cwd, Some(&path_var)),
+            Some(std::ffi::OsString::from(format!("{bin}/tool")))
+        );
+        assert!(try_exec_found(
+            std::path::Path::new("sub/guard-bin"),
+            &cwd,
+            Some(&path_var)
+        ));
+        // First match wins; a non-executable earlier entry does
+        // not shadow an executable later one.
+        let first = dir.join("first");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(first.join("tool"), "x").unwrap();
+        let path_var = std::ffi::OsString::from(format!("{}:{bin}", first.display()));
+        assert_eq!(
+            resolve_associated_program(std::path::Path::new("tool"), &cwd, Some(&path_var)),
+            Some(std::ffi::OsString::from(format!("{bin}/tool")))
+        );
+        write_exec(&first.join("tool"));
+        assert_eq!(
+            resolve_associated_program(std::path::Path::new("tool"), &cwd, Some(&path_var)),
+            Some(first.join("tool").into_os_string())
+        );
+        // Empty and relative entries keep their `PATH` meaning
+        // and order (the empty entry is the cwd, probed as the
+        // bare name and absolutised by the callers); only exact
+        // duplicates are dropped.
+        let path_var = std::ffi::OsString::from(":/opt/bin:relative:/opt/bin::");
+        assert_eq!(
+            bounded_path_dirs(&path_var),
+            vec![
+                std::path::PathBuf::from(""),
+                std::path::PathBuf::from("/opt/bin"),
+                std::path::PathBuf::from("relative"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Regression, same lookup: `$XDG_CURRENT_DESKTOP` prefixes
