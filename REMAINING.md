@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  c30a7de4, targeted green `-j1` flock on merged head:
+  ui portal_ 11/0, engine ps_pairs 2/0; both slices
+  fail-first): the portal probe honoured every absolute
+  XDG_DATA_DIRS entry, probing each synchronously on
+  the first file prompt, so a huge list could stall
+  that prompt; at most 64 unique dirs are now honoured
+  (duplicates dropped free, per-user dir always kept,
+  past-cap falls through to the fallback prompt). The
+  macOS ps scan on the RUN CSHARP stop/timeout kill
+  path retained all stdout/stderr unbounded; it now
+  stream-parses with capped pair/line retention while
+  draining to EOF, over-long lines dropped whole,
+  failure verdicts preserved (cross-checked for
+  aarch64-apple-darwin). Residuals: zenity PATH scan,
+  orphan-tmp sweep entry collection, ps scan has no
+  wall-clock timeout, real desktop/macOS DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   76136f09, targeted green `-j1` flock on merged head:
   ui portal_backend_scan 3/0 under Xvfb, engine
   system_command 5/0; both slices fail-first): the
