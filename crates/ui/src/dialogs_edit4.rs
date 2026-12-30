@@ -2716,7 +2716,12 @@ impl UrlDraft {
         // stay accepted, as do real userinfo, empty userinfo
         // (browsers normalise the bare `@` away and keep a
         // `:pass@` password, so nothing is hidden or lost), an
-        // empty port and a bracketed IPv6 host.
+        // empty port and a bracketed IPv6 host. A bracketed
+        // host is judged as a browser judges it: handed
+        // straight to the IPv6 parser, with no percent-decoding
+        // first and no zone identifier or IPvFuture form, so a
+        // bracketed domain/IPv4 address or a malformed IPv6
+        // address rejects here instead of at playback.
         fn authority_names_a_host(rest: &str) -> bool {
             // Strict percent-decoding: a malformed escape or
             // non-UTF-8 bytes name no host in a browser. Real
@@ -2754,18 +2759,17 @@ impl UrlDraft {
             // fullwidth and small forms IDNA maps onto it.
             // Punctuation browsers do allow in a host
             // (underscore, braces, backtick, …) is not listed.
-            // A bracketed host keeps its IPv6 colon; the mapped
-            // colon forms are still forbidden there.
-            fn has_forbidden_host_punctuation(host: &str, bracketed: bool) -> bool {
+            // Bracketed hosts never reach this check: they are
+            // IPv6 literals, judged by the IPv6 parser below.
+            fn has_forbidden_host_punctuation(host: &str) -> bool {
                 host.chars().any(|c| match c {
-                    ':' if bracketed => false,
-                    '#' | '%' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']'
-                    | '^' | '|' => true,
-                    '\u{FF03}' | '\u{FF05}' | '\u{FF0F}' | '\u{FF1A}' | '\u{FF1C}'
-                    | '\u{FF1E}' | '\u{FF1F}' | '\u{FF20}' | '\u{FF3B}' | '\u{FF3C}'
-                    | '\u{FF3D}' | '\u{FF3E}' | '\u{FF5C}' => true,
-                    '\u{FE55}' | '\u{FE56}' | '\u{FE5F}' | '\u{FE64}' | '\u{FE65}'
-                    | '\u{FE67}' | '\u{FE68}' | '\u{FE6A}' | '\u{FE6B}' => true,
+                    '#' | '%' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^'
+                    | '|' => true,
+                    '\u{FF03}' | '\u{FF05}' | '\u{FF0F}' | '\u{FF1A}' | '\u{FF1C}' | '\u{FF1E}'
+                    | '\u{FF1F}' | '\u{FF20}' | '\u{FF3B}' | '\u{FF3C}' | '\u{FF3D}'
+                    | '\u{FF3E}' | '\u{FF5C}' => true,
+                    '\u{FE55}' | '\u{FE56}' | '\u{FE5F}' | '\u{FE64}' | '\u{FE65}' | '\u{FE67}'
+                    | '\u{FE68}' | '\u{FE6A}' | '\u{FE6B}' => true,
                     _ => false,
                 })
             }
@@ -2797,14 +2801,13 @@ impl UrlDraft {
                 let Some((host, after)) = bracketed.split_once(']') else {
                     return false;
                 };
-                let Some(host) = percent_decode(host) else {
-                    return false;
-                };
-                if host.is_empty()
-                    || names_nothing(&host)
-                    || has_forbidden_host_punctuation(&host, true)
-                    || host.chars().any(|c| c.is_whitespace() || c.is_control())
-                {
+                // WHATWG host parsing hands a bracketed host
+                // straight to the IPv6 parser: no
+                // percent-decoding, no zone identifier, no
+                // IPvFuture. `Ipv6Addr`'s parser matches that
+                // grammar, including the IPv4 tail's range and
+                // leading-zero rules.
+                if host.parse::<std::net::Ipv6Addr>().is_err() {
                     return false;
                 }
                 return match after {
@@ -2834,7 +2837,7 @@ impl UrlDraft {
                 .any(|label| !label.is_empty() && window_caption_is_blank(label));
             !host.is_empty()
                 && !blank_label
-                && !has_forbidden_host_punctuation(&host, false)
+                && !has_forbidden_host_punctuation(&host)
                 && !host.chars().any(|c| c.is_whitespace() || c.is_control())
                 && port_ok(port)
         }
@@ -7556,6 +7559,14 @@ mod tests {
             ),
             ("https://example.com:/a", "https://example.com:/a"),
             ("https://[::1]:8080/a", "https://[::1]:8080/a"),
+            // Bracketed hosts a browser's IPv6 parser accepts:
+            // the unspecified/loopback forms, a compressed and
+            // a full address, upper-case hex, and an IPv4 tail.
+            ("https://[::]/", "https://[::]/"),
+            ("https://[2001:db8::1]/", "https://[2001:db8::1]/"),
+            ("https://[0:0:0:0:0:0:0:1]/", "https://[0:0:0:0:0:0:0:1]/"),
+            ("https://[FE80::ABCD]/", "https://[FE80::ABCD]/"),
+            ("https://[::ffff:127.0.0.1]/", "https://[::ffff:127.0.0.1]/"),
             // Percent-encoded real host chars are the host a
             // browser opens after decoding (an ASCII letter, an
             // IDN label, the ZWNJ inside a real label, an encoded
@@ -7707,8 +7718,8 @@ mod tests {
             // though they look like an ordinary named host in
             // the field. The fullwidth/small forms IDNA maps
             // onto the same punctuation fail the same way.
-            // Bracketed hosts are judged the same, the IPv6
-            // colon aside.
+            // Bracketed hosts reject the same punctuation via
+            // the IPv6 parser (see the bracketed cases below).
             "https://exa<mple.com/",
             "https://exa>mple.com/",
             "https://exa^mple.com/",
@@ -7731,6 +7742,33 @@ mod tests {
             "https://example\u{FE64}host.com/",
             "https://[exa<mple]/",
             "https://[exa%3Emple]/",
+            // A bracketed host is not a name in brackets: a
+            // browser hands it straight to its IPv6 parser (no
+            // percent-decoding first, zone identifiers
+            // intentionally unsupported, no IPvFuture), so a
+            // bracketed domain/IPv4 address, a malformed or
+            // out-of-range IPv6 address, a zone id, an
+            // IPvFuture literal and a percent-encoded IPv6
+            // spelling all fail there. They used to save here
+            // and only fail at playback.
+            "https://[example.com]/",
+            "https://[127.0.0.1]/",
+            "https://[999.1.1.1]/",
+            "https://[]/",
+            "https://[::ffff:999.1.1.1]/",
+            "https://[::ffff:127.0.0.01]/",
+            "https://[::ffff:127.1]/",
+            "https://[fe80::1%25eth0]/",
+            "https://[fe80::1%eth0]/",
+            "https://[v1.fe80::a+en1]/",
+            "https://[::1::2]/",
+            "https://[12345::]/",
+            "https://[g::1]/",
+            "https://[1:2:3:4:5:6:7:8:9]/",
+            "https://[1:2:3:4:5:6:7]/",
+            "https://[:]/",
+            "https://[%3A%3A1]/",
+            "https://[::%31]/",
             "https://exa mple.com/path",
             "https://example.com:abc/path",
             "https://example.com:99999/path",
