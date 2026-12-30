@@ -795,20 +795,94 @@ fn gsettings_prefers_dark() -> bool {
 
 /// One bounded `gsettings get <schema> <key>` read. Bounded wait —
 /// a wedged dconf service must not hang startup or a theme
-/// refresh tick.
+/// refresh tick. Stdout is drained on a thread from spawn and
+/// collected incrementally: reading it only after exit held the
+/// probe open until EOF, which a grandchild inheriting stdout (a
+/// backgrounded process in a wrapper script) could delay without
+/// limit past the deadline, and a chatty helper could block on a
+/// full pipe until the deadline killed it and its already-printed
+/// answer was lost. Only one short line is ever used, so
+/// retention is capped and the rest is drained and discarded;
+/// collecting after exit is bounded by a short grace, after which
+/// whatever arrived stands.
 #[cfg(target_os = "linux")]
 fn gsettings_get(schema: &str, key: &str) -> Option<String> {
-    use std::io::Read;
-    let mut child = std::process::Command::new("gsettings")
+    gsettings_get_with("gsettings", schema, key)
+}
+
+#[cfg(target_os = "linux")]
+fn gsettings_get_with(program: &str, schema: &str, key: &str) -> Option<String> {
+    let mut child = std::process::Command::new(program)
         .args(["get", schema, key])
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    const RETAIN: usize = 4096;
+    let stdout_rx = child.stdout.take().map(|mut stdout| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut retained = 0usize;
+            let mut buf = [0u8; 1024];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if retained < RETAIN {
+                            let keep = n.min(RETAIN - retained);
+                            retained += keep;
+                            if tx.send(buf[..keep].to_vec()).is_err() {
+                                // Receiver gone (probe abandoned):
+                                // keep draining silently so the
+                                // helper never blocks on us.
+                                retained = RETAIN;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        rx
+    });
+    let mut out: Vec<u8> = Vec::new();
+    let mut collect = |out: &mut Vec<u8>| {
+        if let Some(rx) = &stdout_rx {
+            while let Ok(chunk) = rx.try_recv() {
+                out.extend_from_slice(&chunk);
+            }
+        }
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
     loop {
+        collect(&mut out);
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => {
+                // Bounded grace for output still in flight: a
+                // complete line needs no wait, EOF ends it at
+                // once, and a grandchild holding the pipe open
+                // cannot stretch it past the grace.
+                let grace_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(100);
+                loop {
+                    collect(&mut out);
+                    if out.contains(&b'\n') {
+                        break;
+                    }
+                    let Some(rx) = &stdout_rx else { break };
+                    match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                        Ok(chunk) => out.extend_from_slice(&chunk),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if std::time::Instant::now() >= grace_deadline {
+                                break;
+                            }
+                        }
+                    }
+                }
+                return Some(String::from_utf8_lossy(&out).into_owned());
+            }
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -819,11 +893,6 @@ fn gsettings_get(schema: &str, key: &str) -> Option<String> {
             }
         }
     }
-    let mut out = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut out);
-    }
-    Some(out)
 }
 
 /// Linux high-contrast theme, mirroring `linux_dark_mode`'s
@@ -4103,6 +4172,78 @@ mod tests {
         assert!(!gsettings_color_scheme_is_dark("'prefer-light'\n"));
         assert!(!gsettings_color_scheme_is_dark("'default'\n"));
         assert!(!gsettings_color_scheme_is_dark(""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gsettings_grandchild_holding_stdout_does_not_hang_theme_probe() {
+        // A `gsettings` wrapper that prints its answer, backgrounds
+        // a sleeper inheriting stdout, and exits 0: reading stdout
+        // to EOF after the exit blocks until the sleeper ends
+        // (here 8s), far past the probe's 300ms bound — freezing
+        // startup / a theme-refresh tick on the UI thread. The
+        // answer already printed must come back promptly.
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-gsettings-grandchild-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("gsettings");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho \"'prefer-dark'\"\nsleep 8 &\nexit 0\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let got = gsettings_get_with(
+            script.to_str().unwrap(),
+            "org.gnome.desktop.interface",
+            "color-scheme",
+        );
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.as_deref(), Some("'prefer-dark'\n"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "probe took {elapsed:?}"
+        );
+
+        // A chatty helper whose output exceeds the pipe buffer
+        // must not block on it until the deadline kills it and
+        // the already-printed answer is lost: stdout is drained
+        // from spawn, retaining only the first bytes.
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-gsettings-chatty-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("gsettings");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho \"'prefer-dark'\"\nyes padding | head -c 200000\nexit 0\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let got = gsettings_get_with(
+            script.to_str().unwrap(),
+            "org.gnome.desktop.interface",
+            "color-scheme",
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            got.as_deref()
+                .is_some_and(|out| out.starts_with("'prefer-dark'\n")),
+            "{got:?}"
+        );
     }
 
     #[test]

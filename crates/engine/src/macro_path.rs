@@ -277,79 +277,101 @@ pub(crate) fn windows_file_name_components(path: &[u8]) -> &[u8] {
     fn skip_server_share(s: &[u8]) -> &[u8] {
         split_first(split_first(s).1).1
     }
-    /// Remainder inside the DosDevices directory (the `\\.\` /
-    /// `\\?\` namespace itself, or a `GLOBALROOT` alias of it):
-    /// a drive or UNC spelling sheds its prefix, an alias
-    /// component (`??`, `DosDevices`, `Global??`, `Global`,
-    /// `GLOBALROOT`) is followed, and anything else is a
-    /// device/volume name that stays checked.
-    fn dos_devices_components(s: &[u8]) -> &[u8] {
-        if drive_prefix(s) {
-            return &s[2..];
-        }
-        let (head, after_head) = split_first(s);
-        if head.eq_ignore_ascii_case(b"UNC") {
-            skip_server_share(after_head)
-        } else if head.eq_ignore_ascii_case(b"GLOBALROOT") {
-            globalroot_components(after_head)
-        } else if head == b"??"
+    fn is_dos_devices_alias(head: &[u8]) -> bool {
+        head == b"??"
             || head.eq_ignore_ascii_case(b"DosDevices")
             || head.eq_ignore_ascii_case(b"Global??")
             || head.eq_ignore_ascii_case(b"Global")
-        {
-            dos_devices_components(after_head)
-        } else {
-            s
-        }
     }
-    /// Remainder under `GLOBALROOT\` (the NT object root): only
+    /// Remainder inside a namespace prefix: the DosDevices
+    /// directory (the `\\.\` / `\\?\` namespace itself, or a
+    /// `GLOBALROOT` alias of it), where a drive or UNC spelling
+    /// sheds its prefix, an alias component (`??`, `DosDevices`,
+    /// `Global??`, `Global`, `GLOBALROOT`) is followed, and
+    /// anything else is a device/volume name that stays checked;
+    /// or under `GLOBALROOT\` (the NT object root), where only
     /// the redirector devices and the DosDevices aliases shed a
-    /// prefix; everything else stays checked whole.
-    fn globalroot_components(s: &[u8]) -> &[u8] {
-        let (head, after_head) = split_first(s);
-        if head.eq_ignore_ascii_case(b"Device") {
-            let (device, after_device) = split_first(after_head);
-            if device.eq_ignore_ascii_case(b"Mup")
-                || device.eq_ignore_ascii_case(b"LanmanRedirector")
-                || device.eq_ignore_ascii_case(b"WebDavRedirector")
-            {
-                // An optional `;provider` / `;session` selector
-                // sits between the redirector and the
-                // server/share it then names.
-                let (selector, after_selector) = split_first(after_device);
-                let server_share = if selector.starts_with(b";") {
-                    after_selector
-                } else {
-                    after_device
-                };
-                return skip_server_share(server_share);
+    /// prefix and everything else stays checked whole.
+    ///
+    /// Iterative, not recursive: a hand-edited macro target can
+    /// repeat an alias component (`??\`, `GLOBALROOT\??\`,
+    /// ...) arbitrarily many times, and recursing per component
+    /// overflowed the playback thread's stack and aborted the
+    /// whole process instead of returning a verdict.
+    fn namespace_components(mut s: &[u8]) -> &[u8] {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Namespace {
+            DosDevices,
+            GlobalRoot,
+        }
+        let mut namespace = Namespace::DosDevices;
+        loop {
+            match namespace {
+                Namespace::DosDevices => {
+                    if drive_prefix(s) {
+                        return &s[2..];
+                    }
+                    let (head, after_head) = split_first(s);
+                    if head.eq_ignore_ascii_case(b"UNC") {
+                        return skip_server_share(after_head);
+                    } else if head.eq_ignore_ascii_case(b"GLOBALROOT") {
+                        s = after_head;
+                        namespace = Namespace::GlobalRoot;
+                    } else if is_dos_devices_alias(head) {
+                        s = after_head;
+                    } else {
+                        return s;
+                    }
+                }
+                Namespace::GlobalRoot => {
+                    let (head, after_head) = split_first(s);
+                    if head.eq_ignore_ascii_case(b"Device") {
+                        let (device, after_device) = split_first(after_head);
+                        if device.eq_ignore_ascii_case(b"Mup")
+                            || device.eq_ignore_ascii_case(b"LanmanRedirector")
+                            || device.eq_ignore_ascii_case(b"WebDavRedirector")
+                        {
+                            // An optional `;provider` / `;session`
+                            // selector sits between the redirector
+                            // and the server/share it then names.
+                            let (selector, after_selector) = split_first(after_device);
+                            let server_share = if selector.starts_with(b";") {
+                                after_selector
+                            } else {
+                                after_device
+                            };
+                            return skip_server_share(server_share);
+                        }
+                        return s;
+                    }
+                    if head.eq_ignore_ascii_case(b"Sessions") {
+                        // `Sessions\<session>\DosDevices\<logon>\...`
+                        // is that logon session's DosDevices
+                        // directory.
+                        let (_session, after_session) = split_first(after_head);
+                        let (dos_devices, after_dos_devices) = split_first(after_session);
+                        if dos_devices.eq_ignore_ascii_case(b"DosDevices") {
+                            let (_logon, after_logon) = split_first(after_dos_devices);
+                            s = after_logon;
+                            namespace = Namespace::DosDevices;
+                            continue;
+                        }
+                        return s;
+                    }
+                    if is_dos_devices_alias(head) {
+                        s = after_head;
+                        namespace = Namespace::DosDevices;
+                    } else {
+                        return s;
+                    }
+                }
             }
-            return s;
         }
-        if head.eq_ignore_ascii_case(b"Sessions") {
-            // `Sessions\<session>\DosDevices\<logon>\...` is
-            // that logon session's DosDevices directory.
-            let (_session, after_session) = split_first(after_head);
-            let (dos_devices, after_dos_devices) = split_first(after_session);
-            if dos_devices.eq_ignore_ascii_case(b"DosDevices") {
-                let (_logon, after_logon) = split_first(after_dos_devices);
-                return dos_devices_components(after_logon);
-            }
-            return s;
-        }
-        if head == b"??"
-            || head.eq_ignore_ascii_case(b"DosDevices")
-            || head.eq_ignore_ascii_case(b"Global??")
-            || head.eq_ignore_ascii_case(b"Global")
-        {
-            return dos_devices_components(after_head);
-        }
-        s
     }
     if path.len() >= 2 && matches!(path[0], b'\\' | b'/') && matches!(path[1], b'\\' | b'/') {
         let (first, remainder) = split_first(&path[2..]);
         if first == b"." || first == b"?" {
-            dos_devices_components(remainder)
+            namespace_components(remainder)
         } else {
             // UNC: skip the share; `first` was the server.
             split_first(remainder).1
@@ -2020,5 +2042,29 @@ mod expand_tests {
         ] {
             assert_eq!(windows_mangled_write_path(good), None, "{good:?} must pass");
         }
+    }
+    #[test]
+    fn windows_mangled_write_path_deep_alias_chain_does_not_overflow_stack() {
+        // A hand-edited macro can carry a COPY/DELETE FILE target
+        // whose device-namespace prefix repeats an alias component
+        // (`??\`, `GLOBALROOT\??\`, ...) tens of thousands of
+        // times. The prefix parse must walk those components
+        // iteratively: recursing per component overflowed the
+        // playback thread's stack and aborted the whole process
+        // instead of flagging (or passing) the target. Run on a
+        // small-stack thread so the depth bound is the algorithm,
+        // not the test harness's stack size.
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let deep_alias = format!("\\\\.\\{}C:\\nul", "??\\".repeat(50_000));
+                assert!(windows_mangled_write_path(&deep_alias).is_some());
+                let deep_globalroot = format!("\\\\?\\{}nul", "GLOBALROOT\\??\\".repeat(25_000));
+                assert!(windows_mangled_write_path(&deep_globalroot).is_some());
+                let deep_ordinary = format!("\\\\.\\{}C:\\data\\out.txt", "??\\".repeat(50_000));
+                assert_eq!(windows_mangled_write_path(&deep_ordinary), None);
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }
