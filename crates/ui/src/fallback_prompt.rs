@@ -849,6 +849,79 @@ fn reap_failed_helper(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Retention caps for the helper's captured output. The legitimate
+/// answer is two short lines (a result tag and, for the file entry,
+/// one escaped path), so 1 MiB of stdout is far beyond any real
+/// path; stderr only ever contributes a 500-grapheme log detail,
+/// so 64 KiB of head is plenty. Without caps, a backend/library
+/// spewing to stderr (or a broken helper) while the prompt waits
+/// on the user would be retained unbounded by `wait_with_output`
+/// and could OOM the GUI session.
+const HELPER_STDOUT_CAP: usize = 1024 * 1024;
+const HELPER_STDERR_CAP: usize = 64 * 1024;
+
+/// Output drained from one helper pipe: the retained head (at most
+/// the cap) and whether anything arrived past it.
+struct DrainedOutput {
+    retained: Vec<u8>,
+    over_cap: bool,
+}
+
+/// Drain `reader` to EOF, retaining only the first `cap` bytes.
+/// Draining continues past the cap — discarding — so the helper
+/// never blocks on a full pipe just because retention stopped.
+fn drain_capped<R: Read>(mut reader: R, cap: usize) -> std::io::Result<DrainedOutput> {
+    let mut retained = Vec::new();
+    let mut over_cap = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let room = cap.saturating_sub(retained.len());
+        if n > room {
+            over_cap = true;
+        }
+        retained.extend_from_slice(&buf[..n.min(room)]);
+    }
+    Ok(DrainedOutput { retained, over_cap })
+}
+
+/// Start draining one helper pipe on its own thread. Both pipes
+/// drain concurrently with the request write and the wait: a
+/// helper spewing stderr before/while reading stdin (or while the
+/// prompt is up) must neither fill its pipe and deadlock against
+/// the parent's write nor grow the parent's memory.
+fn spawn_drain<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    cap: usize,
+) -> std::io::Result<Option<std::thread::JoinHandle<std::io::Result<DrainedOutput>>>> {
+    match pipe {
+        Some(pipe) => std::thread::Builder::new()
+            .name("fallback-prompt-drain".to_string())
+            .spawn(move || drain_capped(pipe, cap))
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+fn join_drain(
+    handle: Option<std::thread::JoinHandle<std::io::Result<DrainedOutput>>>,
+) -> std::io::Result<DrainedOutput> {
+    match handle {
+        Some(handle) => handle.join().unwrap_or_else(|_| {
+            Err(std::io::Error::other(
+                "fallback prompt output drain thread panicked",
+            ))
+        }),
+        None => Ok(DrainedOutput {
+            retained: Vec::new(),
+            over_cap: false,
+        }),
+    }
+}
+
 fn run_helper_inner(req: &HelperRequest) -> Result<String, String> {
     let exe =
         std::env::current_exe().map_err(|e| format!("cannot resolve own executable path: {e}"))?;
@@ -862,6 +935,22 @@ fn run_helper_inner(req: &HelperRequest) -> Result<String, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot spawn fallback prompt helper: {e}"))?;
+    // Drains start before the request write (see `spawn_drain`).
+    let stdout_drain = match spawn_drain(child.stdout.take(), HELPER_STDOUT_CAP) {
+        Ok(drain) => drain,
+        Err(e) => {
+            reap_failed_helper(&mut child);
+            return Err(format!("cannot drain fallback prompt helper output: {e}"));
+        }
+    };
+    let stderr_drain = match spawn_drain(child.stderr.take(), HELPER_STDERR_CAP) {
+        Ok(drain) => drain,
+        Err(e) => {
+            reap_failed_helper(&mut child);
+            let _ = join_drain(stdout_drain);
+            return Err(format!("cannot drain fallback prompt helper output: {e}"));
+        }
+    };
     // A failed request write (helper died before reading, broken
     // pipe) must still reap the child: dropping a `Child` neither
     // kills nor waits it, so the dead helper would linger as a
@@ -875,28 +964,47 @@ fn run_helper_inner(req: &HelperRequest) -> Result<String, String> {
     };
     if let Err(reason) = write_result {
         reap_failed_helper(&mut child);
+        let _ = join_drain(stdout_drain);
+        let _ = join_drain(stderr_drain);
         return Err(reason);
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("cannot wait for fallback prompt helper: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    // No timeout: the prompt legitimately waits for the user
+    // indefinitely, exactly as the native dialog it replaces.
+    let status_result = child.wait();
+    let stdout_result = join_drain(stdout_drain);
+    let stderr_result = join_drain(stderr_drain);
+    let status =
+        status_result.map_err(|e| format!("cannot wait for fallback prompt helper: {e}"))?;
+    if !status.success() {
+        // The retained stderr head still yields the failure detail
+        // even when the helper spewed past the cap.
+        let stderr = stderr_result
+            .map(|drained| String::from_utf8_lossy(&drained.retained).into_owned())
+            .unwrap_or_default();
         let detail = stderr.trim();
         return Err(if detail.is_empty() {
-            format!("fallback prompt helper exited with {}", output.status)
+            format!("fallback prompt helper exited with {status}")
         } else {
             // Bound the record: the helper's note is one line, but
             // a backend dump must not bloat the log. Grapheme-safe
             // head: a cluster straddling the cap drops whole.
             let detail = openrecorder_app::grapheme_safe_head(detail, 500);
-            format!(
-                "fallback prompt helper exited with {}: {detail}",
-                output.status
-            )
+            format!("fallback prompt helper exited with {status}: {detail}")
         });
     }
-    String::from_utf8(output.stdout)
+    let stdout =
+        stdout_result.map_err(|e| format!("cannot read fallback prompt helper answer: {e}"))?;
+    if stdout.over_cap {
+        return Err(format!(
+            "fallback prompt helper answer exceeds {HELPER_STDOUT_CAP} bytes"
+        ));
+    }
+    // A stderr read failure on an otherwise successful run is
+    // still a helper failure, as it was under `wait_with_output`;
+    // spewing past the stderr cap is not — the head was retained
+    // and discarded, and the answer stands.
+    stderr_result.map_err(|e| format!("cannot read fallback prompt helper stderr: {e}"))?;
+    String::from_utf8(stdout.retained)
         .map_err(|e| format!("fallback prompt helper answer is not UTF-8: {e}"))
 }
 
@@ -1868,5 +1976,74 @@ mod tests {
         record_answer(&answer, 3);
         record_answer(&answer, 1);
         assert_eq!(answer.get(), Some(3));
+    }
+
+    /// Reader that spews `remaining` bytes and records how many
+    /// were actually consumed, so a test can prove the drain ran
+    /// to EOF instead of stopping at the retention cap (stopping
+    /// would leave the helper blocked on a full pipe).
+    struct SpewReader {
+        remaining: usize,
+        consumed: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Read for SpewReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.remaining);
+            buf[..n].fill(b'x');
+            self.remaining -= n;
+            self.consumed.set(self.consumed.get() + n);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn drain_capped_under_cap_is_unchanged() {
+        let consumed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let drained = drain_capped(
+            SpewReader {
+                remaining: 10,
+                consumed: consumed.clone(),
+            },
+            16,
+        )
+        .unwrap();
+        assert_eq!(drained.retained, vec![b'x'; 10]);
+        assert!(!drained.over_cap);
+        assert_eq!(consumed.get(), 10);
+    }
+
+    #[test]
+    fn drain_capped_at_cap_is_not_over() {
+        let consumed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let drained = drain_capped(
+            SpewReader {
+                remaining: 16,
+                consumed: consumed.clone(),
+            },
+            16,
+        )
+        .unwrap();
+        assert_eq!(drained.retained, vec![b'x'; 16]);
+        assert!(!drained.over_cap);
+        assert_eq!(consumed.get(), 16);
+    }
+
+    #[test]
+    fn drain_capped_over_cap_retains_head_and_drains_to_eof() {
+        let consumed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let drained = drain_capped(
+            SpewReader {
+                remaining: 1_000_000,
+                consumed: consumed.clone(),
+            },
+            16,
+        )
+        .unwrap();
+        assert_eq!(drained.retained, vec![b'x'; 16]);
+        assert!(drained.over_cap);
+        // Every byte was consumed: the writer never blocks on a
+        // full pipe just because retention stopped.
+        assert_eq!(consumed.get(), 1_000_000);
     }
 }
