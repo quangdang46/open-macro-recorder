@@ -458,20 +458,40 @@ fn dir_id(path: &Path) -> Option<(u64, u64)> {
 /// byte is read — disk only, the GUI macro loader's rule, as
 /// a snapshot/comparison read has no piped-macro allowance.
 /// Opening a pipe/device itself does not park (a busy pipe
-/// fails the open), so the post-open judge is in time. A path
-/// swapped between the metadata probe and the open is covered
-/// by that judge on Windows; on unix it is not (the same
-/// residual the engine/store readers carry); the
-/// `take(cap + 1)` still bounds that read's size.
+/// fails the open), so the post-open judge is in time. On
+/// unix the open itself is non-blocking and the opened file
+/// is judged regular and within the cap before any byte is
+/// read, so a path swapped for a FIFO/device between the
+/// metadata probe and the open cannot park the caller either;
+/// the `take(cap + 1)` still bounds a file that grows after
+/// that judge.
 pub fn read_macro_bytes_bounded(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    read_macro_bytes_bounded_with_hook(path, cap, &mut || {})
+}
+
+/// [`read_macro_bytes_bounded`] with a seam invoked between the
+/// metadata probe and the open, so a test can swap the path in
+/// exactly that window.
+fn read_macro_bytes_bounded_with_hook(
+    path: &Path,
+    cap: u64,
+    before_open: &mut dyn FnMut(),
+) -> Option<Vec<u8>> {
     use std::io::Read as _;
     let md = std::fs::metadata(path).ok()?;
     if !md.is_file() || md.len() > cap {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
+    before_open();
+    let file = open_file_nonblocking(path, false).ok()?;
     #[cfg(windows)]
     if !opened_file_is_regular_disk(&file) {
+        return None;
+    }
+    // Judge the opened file, not just the probed path: the
+    // path may have been swapped after the probe above.
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > cap {
         return None;
     }
     let mut bytes = Vec::new();
@@ -479,6 +499,29 @@ pub fn read_macro_bytes_bounded(path: &Path, cap: u64) -> Option<Vec<u8>> {
         .read_to_end(&mut bytes)
         .ok()?;
     (bytes.len() as u64 <= cap).then_some(bytes)
+}
+
+/// Open `path` for reading (or reading and writing) without
+/// ever parking in the open itself: on unix `O_NONBLOCK`
+/// makes opening a swapped-in FIFO/device return at once so
+/// the caller can judge the opened file and refuse it, where
+/// a plain blocking open of a writer-less FIFO would hang
+/// the notify/UI thread forever. The flag is inert on the
+/// regular files callers proceed with. On Windows opening a
+/// pipe/device does not park, and callers judge the handle
+/// with `GetFileType` instead.
+fn open_file_nonblocking(path: &Path, read_write: bool) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    if read_write {
+        opts.write(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    opts.open(path)
 }
 
 /// Win32 `FILE_TYPE_*` classification for the snapshot/
@@ -873,13 +916,18 @@ fn verify_delegated_write(
     // Content where readable: a write-only destination cannot
     // be read back, and its identity + length above are the
     // only post-check available.
-    if let Ok(mut file) = std::fs::File::open(effective) {
+    if let Ok(mut file) = open_file_nonblocking(effective, false) {
         // Windows: the metadata above calls a pipe/device
         // `is_file()` with length 0, so an empty write's
         // post-check would park reading it — judge the handle
-        // like `read_macro_bytes_bounded` does.
+        // like `read_macro_bytes_bounded` does. On unix the
+        // non-blocking open plus the opened-file judge cover
+        // a FIFO/device swapped in after the metadata above.
         #[cfg(windows)]
         if !opened_file_is_regular_disk(&file) {
+            return Err(external_change_error(path));
+        }
+        if !file.metadata().is_ok_and(|md| md.is_file()) {
             return Err(external_change_error(path));
         }
         use std::io::Read as _;
@@ -943,10 +991,11 @@ fn write_in_place_verified(
         // Caller routes snapshot-less shapes to the engine.
         return write_delegated(path, effective, bytes, before);
     };
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(effective)?;
+    // Non-blocking on unix so a FIFO/device swapped in for
+    // the snapshot file cannot park (or be written to) here;
+    // the opened-file judge below refuses it before any
+    // chunk is read or written.
+    let mut file = open_file_nonblocking(effective, true)?;
     let md = file.metadata()?;
     // Windows: `is_file()` also holds for a pipe/device, so
     // judge the opened handle before any chunk is read from
@@ -2386,6 +2435,45 @@ mod tests {
             .set_len(openrecorder_engine::mcr::MAX_MACRO_FILE_BYTES + 1)
             .unwrap();
         assert_eq!(read_macro_bytes_capped(&huge), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The metadata probe alone cannot close the swap window: a
+    /// regular macro replaced by a writer-less FIFO between the
+    /// probe and the open must still fail fast (None), not park
+    /// the notify/UI thread in `open` forever. The read runs on
+    /// a side thread with a deadline so a regression fails this
+    /// test instead of hanging the suite.
+    #[cfg(unix)]
+    #[test]
+    fn bounded_macro_read_survives_fifo_swap_after_probe() {
+        let dir = std::env::temp_dir().join(format!("orw-bounded-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("swap.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_file = file.clone();
+        std::thread::spawn(move || {
+            let mut swapped = false;
+            let result = read_macro_bytes_bounded_with_hook(&worker_file, 1024, &mut || {
+                if swapped {
+                    return;
+                }
+                swapped = true;
+                std::fs::remove_file(&worker_file).unwrap();
+                assert!(std::process::Command::new("mkfifo")
+                    .arg(&worker_file)
+                    .status()
+                    .unwrap()
+                    .success());
+            });
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("bounded read parked on a FIFO swapped in after the probe");
+        assert_eq!(result, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

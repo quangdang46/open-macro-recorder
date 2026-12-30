@@ -32,6 +32,13 @@ ab_glyph = "0.2.32"
 # lockfile via Slint, so no new crates enter the tree.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 
+[target.'cfg(unix)'.dependencies]
+# `O_NONBLOCK` for the file_watch snapshot/verify opens, so a
+# watched macro swapped for a FIFO/device cannot park the UI
+# thread in `open` (file_watch::open_file_nonblocking).
+# Already in the workspace lockfile via the engine.
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Portal liveness probe for the fallback-prompt detection
 # (fallback_prompt.rs). Pure-Rust D-Bus; already in the workspace

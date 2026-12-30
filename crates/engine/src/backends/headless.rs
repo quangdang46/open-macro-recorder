@@ -1151,7 +1151,16 @@ fn desktop_candidate_paths(
 /// The first candidate entry that launches faithfully, with
 /// its program absolutised and confirmed executable; `None`
 /// when every candidate declines (stale program, `TryExec=`
-/// guard, `Terminal=true`, …).
+/// guard, `Terminal=true`, …). The candidate entry reads
+/// share one total byte budget
+/// ([`DESKTOP_ENTRY_MAX_TOTAL_BYTES`]) in candidate order,
+/// like the `mimeapps.list` reads: an entry that no longer
+/// fits the remaining budget is skipped whole — never parsed
+/// as a truncated prefix — and a later entry that does fit
+/// still launches. The same path reached via two IDs (the
+/// exact derived ID and the basename fallback can name one
+/// entry) is read once; a repeat could only decline again,
+/// or it would already have launched.
 #[cfg(target_os = "linux")]
 fn first_usable_associated_launch(
     desktop_paths: &[std::path::PathBuf],
@@ -1160,8 +1169,20 @@ fn first_usable_associated_launch(
     cwd: &std::path::Path,
     path_var: Option<&std::ffi::OsStr>,
 ) -> Option<AssociatedLaunch> {
+    let mut remaining = DESKTOP_ENTRY_MAX_TOTAL_BYTES;
+    let mut seen: std::collections::HashSet<&std::path::Path> = std::collections::HashSet::new();
     desktop_paths.iter().find_map(|desktop_path| {
-        associated_launch_from_entry(desktop_path, associated_target, extra, cwd, path_var)
+        if !seen.insert(desktop_path.as_path()) {
+            return None;
+        }
+        associated_launch_from_entry(
+            desktop_path,
+            associated_target,
+            extra,
+            cwd,
+            path_var,
+            &mut remaining,
+        )
     })
 }
 
@@ -1172,11 +1193,19 @@ fn associated_launch_from_entry(
     extra: &[String],
     cwd: &std::path::Path,
     path_var: Option<&std::ffi::OsStr>,
+    entry_budget: &mut usize,
 ) -> Option<AssociatedLaunch> {
     let AssociatedLaunch {
         mut argv,
         working_dir,
-    } = desktop_entry_launch(desktop_path, associated_target, extra, cwd, path_var)?;
+    } = desktop_entry_launch_with_budget(
+        desktop_path,
+        associated_target,
+        extra,
+        cwd,
+        path_var,
+        entry_budget,
+    )?;
     argv[0] = resolve_associated_program(std::path::Path::new(&argv[0]), cwd, path_var)?;
     // `Exec=env VAR=… app %f`: the real program sits behind the
     // assignments. Absolutise it too — left bare, `env` resolves
@@ -1686,6 +1715,19 @@ fn read_desktop_association_text_capped(
 #[cfg(target_os = "linux")]
 const MIMEAPPS_LIST_MAX_TOTAL_BYTES: usize = 4_000_000;
 
+/// Upper bound on total `.desktop` entry bytes read by one
+/// OPEN FILE association resolution, shared across every
+/// candidate entry it tries in order (see
+/// [`first_usable_associated_launch`]). One resolution tries
+/// up to 16 `[Added Associations]` candidates, so the
+/// per-file cap alone allowed ~16 MB of reading/parsing per
+/// open from just-under-cap entries that each decline. Real
+/// entries are kilobytes and a resolution normally reads one;
+/// 4 MB is generous headroom (four per-file-maximum entries),
+/// matching the `mimeapps.list` total.
+#[cfg(target_os = "linux")]
+const DESKTOP_ENTRY_MAX_TOTAL_BYTES: usize = 4_000_000;
+
 /// Desktop-file IDs associated with `mime` under
 /// `[Added Associations]`, in file precedence then listed
 /// order, duplicates and path-shaped IDs dropped. Bounded:
@@ -1950,8 +1992,43 @@ fn desktop_entry_launch(
     cwd: &std::path::Path,
     path_var: Option<&std::ffi::OsStr>,
 ) -> Option<AssociatedLaunch> {
-    use std::ffi::OsString;
     let contents = read_desktop_association_text(desktop_path)?;
+    desktop_entry_launch_from_contents(&contents, desktop_path, target, extra, cwd, path_var)
+}
+
+/// [`desktop_entry_launch`] against a caller-owned remaining
+/// byte budget shared across one resolution's candidates
+/// (see [`first_usable_associated_launch`]): the entry read
+/// is capped at what remains, charged by bytes actually
+/// read, and an entry that no longer fits declines whole
+/// before any byte is read, so a later, smaller candidate
+/// can still be tried.
+#[cfg(target_os = "linux")]
+fn desktop_entry_launch_with_budget(
+    desktop_path: &std::path::Path,
+    target: Option<&AssociatedTarget>,
+    extra: &[String],
+    cwd: &std::path::Path,
+    path_var: Option<&std::ffi::OsStr>,
+    remaining: &mut usize,
+) -> Option<AssociatedLaunch> {
+    let cap = (DESKTOP_ASSOCIATION_MAX_FILE_BYTES as usize).min(*remaining) as u64;
+    let (contents, charged) = read_desktop_association_text_capped(desktop_path, cap);
+    *remaining = remaining.saturating_sub(charged);
+    let contents = contents?;
+    desktop_entry_launch_from_contents(&contents, desktop_path, target, extra, cwd, path_var)
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_entry_launch_from_contents(
+    contents: &str,
+    desktop_path: &std::path::Path,
+    target: Option<&AssociatedTarget>,
+    extra: &[String],
+    cwd: &std::path::Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<AssociatedLaunch> {
+    use std::ffi::OsString;
     let mut in_entry = false;
     let (mut exec, mut name, mut icon) = (None, None, None);
     let (mut try_exec, mut path) = (None, None);
@@ -5125,8 +5202,14 @@ mod tests {
         let launch = |name: &str, exec: &str| {
             let path = dir.join(name);
             std::fs::write(&path, format!("[Desktop Entry]\nExec={exec}\n")).unwrap();
-            desktop_entry_launch(&path, Some(&target), &extra, std::path::Path::new("/"), None)
-                .map(|launch| launch.argv)
+            desktop_entry_launch(
+                &path,
+                Some(&target),
+                &extra,
+                std::path::Path::new("/"),
+                None,
+            )
+            .map(|launch| launch.argv)
         };
         // Separator before the URI code: options land before it.
         assert_eq!(
@@ -5556,6 +5639,107 @@ mod tests {
             added_association_ids("application/x-test", &[small]),
             vec!["small.desktop".to_string()]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: each candidate `.desktop` entry was bounded
+    /// only on its own (1 MB), while one OPEN FILE resolution
+    /// tries up to 16 `[Added Associations]` candidates in
+    /// order, so a run of just-under-cap entries that each
+    /// decline (hidden, stale, …) made playback read and parse
+    /// up to ~16 MB before reaching a usable entry or the
+    /// `xdg-open` fallback — and the same entry reached via
+    /// two IDs (exact derived ID and basename) was read again.
+    /// The entry reads now share one total budget in candidate
+    /// order, like the `mimeapps.list` reads: an entry that no
+    /// longer fits the remaining budget is skipped whole, a
+    /// later entry that does fit still launches, and the same
+    /// path tried twice is read once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_entry_reads_share_one_budget() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-desktop-entry-budget-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_exe = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let large_bin = write_exe("large-editor");
+        let small_bin = write_exe("small-editor");
+        // Entries of exactly 900_000 bytes (under the per-file
+        // cap): four fit the shared 4_000_000-byte budget, a
+        // fifth does not fit what remains.
+        let write_large_entry = |name: &str, program: &std::path::Path, hidden: bool| {
+            let mut body = format!(
+                "[Desktop Entry]\nType=Application\nExec={} %f\nHidden={hidden}\n#",
+                program.display()
+            );
+            body.push_str(&"x".repeat(900_000 - body.len() - 1));
+            body.push('\n');
+            assert_eq!(body.len(), 900_000);
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+        let declining: Vec<_> = (0..4)
+            .map(|i| write_large_entry(&format!("declining-{i}.desktop"), &large_bin, true))
+            .collect();
+        let large_good = write_large_entry("large-good.desktop", &large_bin, false);
+        let small_good = dir.join("small-good.desktop");
+        std::fs::write(
+            &small_good,
+            format!(
+                "[Desktop Entry]\nType=Application\nExec={} %f\n",
+                small_bin.display()
+            ),
+        )
+        .unwrap();
+        let target = AssociatedTarget {
+            file: OsString::from("/home/u/notes.txt"),
+            uri: file_uri(std::path::Path::new("/home/u/notes.txt")),
+        };
+        let extra = vec!["--line".to_string()];
+        let launch_program = |paths: &[std::path::PathBuf]| {
+            first_usable_associated_launch(paths, Some(&target), &extra, &dir, None)
+                .map(|launch| launch.argv[0].clone())
+        };
+        // A lone large-but-legitimate entry still resolves, and
+        // so does one behind a single declining entry.
+        assert_eq!(
+            launch_program(std::slice::from_ref(&large_good)),
+            Some(large_bin.clone().into_os_string())
+        );
+        assert_eq!(
+            launch_program(&[declining[0].clone(), large_good.clone()]),
+            Some(large_bin.clone().into_os_string())
+        );
+        // Four declining entries spend most of the budget: the
+        // large usable entry behind them no longer fits and is
+        // skipped whole, while the small usable entry after it
+        // still fits the remainder and launches.
+        let mut paths = declining.clone();
+        paths.push(large_good.clone());
+        paths.push(small_good);
+        assert_eq!(launch_program(&paths), Some(small_bin.into_os_string()));
+        // The same declining path reached via several IDs is
+        // read once, so it cannot spend the budget by itself:
+        // the large usable entry behind the repeats resolves.
+        let repeated = vec![
+            declining[0].clone(),
+            declining[0].clone(),
+            declining[0].clone(),
+            declining[0].clone(),
+            large_good,
+        ];
+        assert_eq!(launch_program(&repeated), Some(large_bin.into_os_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
