@@ -1491,6 +1491,17 @@ fn added_association_ids(mime: &str, files: &[std::path::PathBuf]) -> Vec<String
     ids
 }
 
+/// Upper bound on directory entries examined by one
+/// [`find_desktop_file`] lookup, shared across every root and
+/// subdirectory it recurses into. Real applications directories
+/// hold at most a few thousand entries in total (system, flatpak
+/// exports and per-user combined); 16384 is generous headroom
+/// while keeping a huge or hostile directory — millions of
+/// entries, or a slow filesystem — from stalling OPEN playback
+/// enumerating, sorting and stat-ing all of them.
+#[cfg(target_os = "linux")]
+const DESKTOP_FILE_SCAN_MAX_ENTRIES: usize = 16384;
+
 /// Locate desktop file `id` under `<data-dir>/applications/`
 /// (then the legacy `<data-dir>/applnk/`, which `xdg-mime`
 /// still validates a default association against), honouring
@@ -1502,12 +1513,19 @@ fn added_association_ids(mime: &str, files: &[std::path::PathBuf]) -> Vec<String
 /// subdirectory is therefore accepted too, after any exact ID
 /// match in the same directory. The id comes from `xdg-mime`
 /// or `mimeapps.list`; anything path-shaped is rejected
-/// rather than followed outside the applications dirs.
+/// rather than followed outside the applications dirs. The
+/// recursive scan is bounded by
+/// [`DESKTOP_FILE_SCAN_MAX_ENTRIES`] (see
+/// [`find_desktop_file_in`]); the direct-ID check in each root
+/// is a single stat and is never budgeted away, so the common
+/// association still resolves however large a sibling
+/// directory grows.
 #[cfg(target_os = "linux")]
 fn find_desktop_file(id: &str, data_dirs: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
     if !id.ends_with(".desktop") || id.contains('/') || id.contains('\\') {
         return None;
     }
+    let mut budget = DESKTOP_FILE_SCAN_MAX_ENTRIES;
     for dir in data_dirs {
         for subdir in ["applications", "applnk"] {
             let root = dir.join(subdir);
@@ -1516,7 +1534,9 @@ fn find_desktop_file(id: &str, data_dirs: &[std::path::PathBuf]) -> Option<std::
                 return Some(direct);
             }
             let mut basename_match = None;
-            if let Some(found) = find_desktop_file_in(&root, &root, id, 0, &mut basename_match) {
+            if let Some(found) =
+                find_desktop_file_in(&root, &root, id, 0, &mut basename_match, &mut budget)
+            {
                 return Some(found);
             }
             if let Some(found) = basename_match {
@@ -1532,6 +1552,19 @@ fn find_desktop_file(id: &str, data_dirs: &[std::path::PathBuf]) -> Option<std::
 /// order, like the shell glob `xdg-open` recurses with)
 /// subdirectory basename match in `basename_match` for the
 /// caller to use only when no exact match exists.
+///
+/// `budget` is the lookup's remaining entry allowance, shared
+/// across the whole recursion and every root the caller tries,
+/// so breadth cannot multiply past the cap one subdirectory at
+/// a time. A directory whose entries exceed the remaining
+/// budget is skipped whole — rather than scanned up to the
+/// budget — so the verdict never depends on `read_dir` order,
+/// and the budget is spent: later roots still get their
+/// direct-ID check, but no further scan. Error entries count
+/// toward the budget, so a directory yielding endless errors
+/// is bounded too. Entries already collected from an ancestor
+/// directory are still examined after a subdirectory exhausts
+/// the budget.
 #[cfg(target_os = "linux")]
 fn find_desktop_file_in(
     root: &std::path::Path,
@@ -1539,8 +1572,9 @@ fn find_desktop_file_in(
     id: &str,
     depth: usize,
     basename_match: &mut Option<std::path::PathBuf>,
+    budget: &mut usize,
 ) -> Option<std::path::PathBuf> {
-    if depth > 4 {
+    if depth > 4 || *budget == 0 {
         return None;
     }
     // One unreadable subdirectory must not abort the whole
@@ -1550,11 +1584,28 @@ fn find_desktop_file_in(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return None;
     };
-    let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut seen = 0;
+    // One entry past the remaining budget distinguishes
+    // "exactly budget" from "oversized" without enumerating
+    // the rest of the directory.
+    for entry in entries.take(*budget + 1) {
+        seen += 1;
+        if seen > *budget {
+            *budget = 0;
+            return None;
+        }
+        if let Ok(entry) = entry {
+            paths.push(entry.path());
+        }
+    }
+    *budget -= seen;
     paths.sort();
     for path in paths {
         if path.is_dir() {
-            if let Some(found) = find_desktop_file_in(root, &path, id, depth + 1, basename_match) {
+            if let Some(found) =
+                find_desktop_file_in(root, &path, id, depth + 1, basename_match, budget)
+            {
                 return Some(found);
             }
         } else if path.extension().is_some_and(|e| e == "desktop") {
@@ -4971,6 +5022,92 @@ mod tests {
             first_usable_associated_launch(&[stale], Some(&target), &extra, &dir, None),
             None
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: the recursive desktop-file scan enumerated,
+    /// collected and sorted every entry of an applications
+    /// directory (and recursed into every subdirectory), so a
+    /// huge or hostile `applications/` — millions of entries, or
+    /// a slow filesystem — stalled OPEN playback unboundedly
+    /// while resolving the association. The scan is now bounded
+    /// by a shared entry budget: an oversized directory is
+    /// skipped whole (never a `read_dir`-order-dependent
+    /// prefix), while the direct-ID check in every root and
+    /// normal-sized nested lookups keep working.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_file_scan_is_bounded() {
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-desktop-scan-bound-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let huge_apps = dir.join("huge/share/applications");
+        std::fs::create_dir_all(huge_apps.join("aaa")).unwrap();
+        std::fs::write(huge_apps.join("aaa/bar.desktop"), b"[Desktop Entry]\n").unwrap();
+        // Comfortably past the scan budget: the nested entry must
+        // not be reached by enumerating all of these.
+        for i in 0..20_000 {
+            std::fs::File::create(huge_apps.join(format!("filler-{i}"))).unwrap();
+        }
+        let huge = vec![dir.join("huge/share")];
+        assert_eq!(find_desktop_file("aaa-bar.desktop", &huge), None);
+        assert_eq!(find_desktop_file("bar.desktop", &huge), None);
+        // The direct-ID check is not part of the scan budget, in
+        // the oversized root or in a later root.
+        let direct = huge_apps.join("direct.desktop");
+        std::fs::write(&direct, b"[Desktop Entry]\n").unwrap();
+        assert_eq!(find_desktop_file("direct.desktop", &huge), Some(direct));
+        let other_apps = dir.join("other/share/applications");
+        std::fs::create_dir_all(&other_apps).unwrap();
+        let other = other_apps.join("bar.desktop");
+        std::fs::write(&other, b"[Desktop Entry]\n").unwrap();
+        assert_eq!(
+            find_desktop_file(
+                "bar.desktop",
+                &[dir.join("huge/share"), dir.join("other/share")]
+            ),
+            Some(other)
+        );
+        // A normal-sized nested lookup is unchanged.
+        let small_apps = dir.join("small/share/applications");
+        std::fs::create_dir_all(small_apps.join("foo")).unwrap();
+        let nested = small_apps.join("foo/bar.desktop");
+        std::fs::write(&nested, b"[Desktop Entry]\n").unwrap();
+        assert_eq!(
+            find_desktop_file("foo-bar.desktop", &[dir.join("small/share")]),
+            Some(nested)
+        );
+        // The budget is shared across subdirectories, not reset
+        // per directory: root (a, b) + a (2 fillers) + b
+        // (bar.desktop) is exactly 5 entries, so a budget of 5
+        // reaches the entry and anything less does not, however
+        // the shortfall falls.
+        let tree = dir.join("tree/applications");
+        std::fs::create_dir_all(tree.join("a")).unwrap();
+        std::fs::create_dir_all(tree.join("b")).unwrap();
+        std::fs::write(tree.join("a/filler-1"), b"").unwrap();
+        std::fs::write(tree.join("a/filler-2"), b"").unwrap();
+        let tree_entry = tree.join("b/bar.desktop");
+        std::fs::write(&tree_entry, b"[Desktop Entry]\n").unwrap();
+        for (budget, expected) in [(5, Some(tree_entry.clone())), (4, None), (3, None)] {
+            let mut remaining = budget;
+            let mut basename_match = None;
+            assert_eq!(
+                find_desktop_file_in(
+                    &tree,
+                    &tree,
+                    "b-bar.desktop",
+                    0,
+                    &mut basename_match,
+                    &mut remaining
+                ),
+                expected,
+                "budget {budget}"
+            );
+            assert_eq!(basename_match, None, "budget {budget}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
