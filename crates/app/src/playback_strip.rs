@@ -310,7 +310,21 @@ pub(crate) fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
     (ok != 0).then_some((rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+/// EWMH `_NET_WORKAREA` on X11 (physical px, top-left origin),
+/// root geometry as fallback; `None` on Wayland-native/headless.
+/// Mirrors the recorder strip's Linux arm in `crates/ui`
+/// (`strips.rs`): without it the compiled runner's strip pinned
+/// to the raw screen corner — under a top panel/dock the
+/// recorder strip already avoids — and runner prompt dialogs
+/// never centred on Linux, even though
+/// `strip_position_pixels_pub` and the prompt centering already
+/// treat Linux/X11 working-area units as physical.
+#[cfg(target_os = "linux")]
+pub(crate) fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
+    eng::backends::linux_x11_primary_working_area()
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
     None
 }
@@ -1566,6 +1580,24 @@ mod tests {
                 finished_before,
                 "restarted run emitted a second Finished (stop_first={stop_first})"
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_working_area_matches_engine_x11() {
+        // The recorder strip/dialogs read the X11 `_NET_WORKAREA`
+        // (panels/docks excluded) via the engine helper; the
+        // compiled runner's strip placement and prompt centering
+        // share this module's `primary_working_area`, so on Linux
+        // it must report the same rect instead of `None` (which
+        // pinned the runner strip to the raw screen corner, under
+        // a top panel, and left prompt dialogs uncentred). Only
+        // judged when a usable X11 display is present (e.g. under
+        // Xvfb): headless/Wayland-native runs have no working
+        // area to compare and keep the fallback.
+        if let Some(expected) = eng::backends::linux_x11_primary_working_area() {
+            assert_eq!(primary_working_area(), Some(expected));
         }
     }
 
