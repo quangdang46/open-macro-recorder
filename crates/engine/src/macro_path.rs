@@ -839,15 +839,41 @@ fn env_lookup(name: &str, percent: bool) -> Option<String> {
 /// expansion (past the stop checks) — measured ~12 µs per
 /// spelling against a 57-variable environment, so a megabyte of
 /// `%name%` text cost seconds and a larger one minutes.
-type EnvSnapshot = Vec<(String, String, Option<String>)>;
+struct EnvSnapshot {
+    entries: Vec<(String, String, Option<String>)>,
+    /// Folded name -> indices into `entries`, each group sorted
+    /// by the defined name, so a case-insensitive lookup is a
+    /// hash probe instead of a scan of every defined name:
+    /// distinct undefined spellings are not bounded by the
+    /// environment, and scanning it per distinct spelling made
+    /// a hand-edited line carrying many of them stall playback
+    /// inside the expansion, past the stop checks.
+    by_folded: std::collections::HashMap<String, Vec<usize>>,
+}
+
+impl EnvSnapshot {
+    fn new(entries: Vec<(String, String, Option<String>)>) -> Self {
+        let mut by_folded: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (index, (folded, _, _)) in entries.iter().enumerate() {
+            by_folded.entry(folded.clone()).or_default().push(index);
+        }
+        for group in by_folded.values_mut() {
+            group.sort_by(|a, b| entries[*a].1.cmp(&entries[*b].1));
+        }
+        Self { entries, by_folded }
+    }
+}
 
 fn env_snapshot() -> EnvSnapshot {
-    std::env::vars_os()
-        .filter_map(|(key, value)| {
-            let key = key.into_string().ok()?;
-            Some((key.to_lowercase(), key, value.into_string().ok()))
-        })
-        .collect()
+    EnvSnapshot::new(
+        std::env::vars_os()
+            .filter_map(|(key, value)| {
+                let key = key.into_string().ok()?;
+                Some((key.to_lowercase(), key, value.into_string().ok()))
+            })
+            .collect(),
+    )
 }
 
 /// The lookup one spelling expansion resolves through: the
@@ -876,12 +902,12 @@ fn lookup_in(
     vars: &dyn Fn() -> Vec<(String, Option<String>)>,
 ) -> Option<String> {
     lookup_in_snapshot(name, percent, get, &|| {
-        std::rc::Rc::new(
+        std::rc::Rc::new(EnvSnapshot::new(
             vars()
                 .into_iter()
                 .map(|(key, value)| (key.to_lowercase(), key, value))
                 .collect(),
-        )
+        ))
     })
 }
 
@@ -907,10 +933,9 @@ fn lookup_in_snapshot(
     // call this, and a Windows drive spelling names nothing there.
     let usable = |name: &str, value: String| {
         let base_directory = if percent {
-            matches!(
-                name.to_ascii_uppercase().as_str(),
-                "HOME" | "TMPDIR" | "USERPROFILE" | "TEMP" | "TMP"
-            )
+            ["HOME", "TMPDIR", "USERPROFILE", "TEMP", "TMP"]
+                .iter()
+                .any(|base| name.eq_ignore_ascii_case(base))
         } else {
             matches!(name, "HOME" | "TMPDIR")
         };
@@ -931,32 +956,40 @@ fn lookup_in_snapshot(
     // several names that differ only in case (impossible on
     // Windows); prefer the upper-case form, then the first in
     // sorted order, so the choice is deterministic.
-    let folded = name.to_lowercase();
+    // An already-lowercase ASCII name folds to itself; borrowing
+    // it keeps the common undefined-spelling probe
+    // allocation-free.
+    let folded: Cow<'_, str> = if name.is_ascii() && !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(name.to_lowercase())
+    };
     let snapshot = snapshot();
-    let mut matches: Vec<&(String, String, Option<String>)> = snapshot
-        .iter()
-        .filter(|(folded_key, _, _)| *folded_key == folded)
-        .collect();
-    if !matches.is_empty() {
-        matches.sort_by(|a, b| a.1.cmp(&b.1));
+    if let Some(group) = snapshot.by_folded.get(folded.as_ref()) {
+        // Groups are pre-sorted by defined name (see
+        // `EnvSnapshot::new`), so the first entry is the sorted
+        // fallback and only the upper-case preference remains.
         let upper = name.to_uppercase();
-        let chosen = matches
+        let chosen = group
             .iter()
+            .map(|index| &snapshot.entries[*index])
             .find(|(_, key, _)| *key == upper)
-            .unwrap_or(&matches[0]);
+            .unwrap_or(&snapshot.entries[group[0]]);
         return chosen.2.clone().and_then(|value| usable(name, value));
     }
-    match name.to_ascii_uppercase().as_str() {
-        "USERPROFILE" => get("HOME").ok().and_then(|home| usable("HOME", home)),
-        "TEMP" | "TMP" => match get("TMPDIR") {
+    if name.eq_ignore_ascii_case("USERPROFILE") {
+        get("HOME").ok().and_then(|home| usable("HOME", home))
+    } else if name.eq_ignore_ascii_case("TEMP") || name.eq_ignore_ascii_case("TMP") {
+        match get("TMPDIR") {
             Ok(value) if value.starts_with('/') => Some(value),
             // Empty or relative is as unusable as unset: the same
             // `/tmp` fallback, never the root-relative `\x` or a
             // working-directory-relative temp folder.
             Ok(_) | Err(std::env::VarError::NotPresent) => Some("/tmp".to_string()),
             Err(std::env::VarError::NotUnicode(_)) => None,
-        },
-        _ => None,
+        }
+    } else {
+        None
     }
 }
 
@@ -975,17 +1008,32 @@ fn expand_spellings<'a>(
     // cannot change mid-expansion, and re-resolving every
     // occurrence made a string repeating spellings (megabytes of
     // them in a hand-edited macro) stall playback inside the
-    // expansion, past the stop checks. Distinct names are
-    // bounded by the lookup's own snapshot (see `EnvSnapshot`).
-    let mut resolved: std::collections::HashMap<(String, bool), Option<String>> =
+    // expansion, past the stop checks. One map per spelling
+    // form, probed by borrowed name, with the answer shared
+    // behind an `Rc`: a repeat occurrence allocates neither a
+    // probe key nor a value clone, so allocation tracks the
+    // distinct spellings, not the occurrences.
+    let mut resolved_percent: std::collections::HashMap<String, Option<std::rc::Rc<String>>> =
+        std::collections::HashMap::new();
+    let mut resolved_dollar: std::collections::HashMap<String, Option<std::rc::Rc<String>>> =
         std::collections::HashMap::new();
     macro_rules! resolve {
-        ($name:expr, $percent:expr) => {
-            resolved
-                .entry(($name.to_string(), $percent))
-                .or_insert_with(|| lookup($name, $percent))
-                .clone()
-        };
+        ($name:expr, $percent:expr) => {{
+            let name: &str = $name;
+            let resolved = if $percent {
+                &mut resolved_percent
+            } else {
+                &mut resolved_dollar
+            };
+            match resolved.get(name) {
+                Some(answer) => answer.clone(),
+                None => {
+                    let answer = lookup(name, $percent).map(std::rc::Rc::new);
+                    resolved.insert(name.to_string(), answer.clone());
+                    answer
+                }
+            }
+        }};
     }
     // Append the literal run before `at`, then `replacement`.
     macro_rules! emit {
@@ -1326,6 +1374,84 @@ mod tests {
     }
 }
 
+/// Allocation counter for the repeated-spelling regression test:
+/// counts allocations on the calling thread only while armed, so
+/// parallel tests cannot pollute a measurement. Test-only;
+/// production keeps the system allocator untouched.
+#[cfg(test)]
+mod expand_alloc_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    thread_local! {
+        static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Fast path so unarmed allocations (every other test) pay
+    /// one relaxed atomic load, not a TLS access.
+    static ARMED: AtomicBool = AtomicBool::new(false);
+
+    pub struct CountingAllocator;
+
+    // SAFETY: every operation forwards unchanged to `System`;
+    // the only addition is a thread-local counter bump that
+    // cannot allocate or panic (`try_with` + `Cell`).
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if ARMED.load(Ordering::Relaxed) {
+                let _ = COUNT.try_with(|c| {
+                    if let Some(n) = c.get() {
+                        c.set(Some(n + 1));
+                    }
+                });
+            }
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            if ARMED.load(Ordering::Relaxed) {
+                let _ = COUNT.try_with(|c| {
+                    if let Some(n) = c.get() {
+                        c.set(Some(n + 1));
+                    }
+                });
+            }
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            if ARMED.load(Ordering::Relaxed) {
+                let _ = COUNT.try_with(|c| {
+                    if let Some(n) = c.get() {
+                        c.set(Some(n + 1));
+                    }
+                });
+            }
+            unsafe { System.alloc_zeroed(layout) }
+        }
+    }
+
+    pub fn start() {
+        COUNT.with(|c| c.set(Some(0)));
+        ARMED.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take() -> usize {
+        ARMED.store(false, Ordering::Relaxed);
+        COUNT.with(|c| c.take().unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static EXPAND_COUNTING_ALLOCATOR: expand_alloc_count::CountingAllocator =
+    expand_alloc_count::CountingAllocator;
+
 #[cfg(test)]
 mod expand_tests {
     use super::*;
@@ -1379,6 +1505,28 @@ mod expand_tests {
 
     fn args(input: &str) -> String {
         expand_spellings(input, Tilde::WordLeading, &lookup).into_owned()
+    }
+
+    #[test]
+    fn repeated_spellings_do_not_allocate_per_occurrence() {
+        // Regression: resolutions were memoized per expansion,
+        // but every occurrence still allocated a fresh
+        // `(name, form)` map key to probe the memo and cloned
+        // the resolved value string, so a hand-edited OPEN FILE
+        // line repeating spellings thousands of times paid two
+        // allocations per occurrence inside playback, past the
+        // stop checks. A memo hit must allocate nothing: total
+        // allocations stay bounded by the distinct spellings
+        // plus output-buffer growth, however often they repeat.
+        let input = "%HOME% $HOME %NOPE% ".repeat(2_000);
+        expand_alloc_count::start();
+        let expanded = expand_spellings(&input, Tilde::WordLeading, &lookup);
+        let allocations = expand_alloc_count::take();
+        assert_eq!(expanded.as_ref(), "/home/u /home/u %NOPE% ".repeat(2_000));
+        assert!(
+            allocations < 64,
+            "repeated spellings allocated {allocations} times for 6000 occurrences"
+        );
     }
 
     #[test]
@@ -1728,6 +1876,36 @@ mod expand_tests {
         assert_eq!(env_lookup(lower, false), None);
         std::env::remove_var(name);
         assert_eq!(env_lookup(upper, true), None);
+    }
+
+    #[test]
+    fn percent_lookup_prefers_upper_case_variant_then_sorted_first() {
+        // A Unix environment can hold several names differing
+        // only in case: the `%VAR%` scan prefers the upper-case
+        // form, then the first in sorted order, deterministically
+        // (the snapshot index pre-sorts each folded group).
+        let get = |key: &str| match key {
+            "MixedCase" => Ok("/mixed".to_string()),
+            "MIXEDCASE" => Ok("/upper".to_string()),
+            "mixedcase" => Ok("/lower".to_string()),
+            "bVar" => Ok("/bvar".to_string()),
+            "Bvar" => Ok("/Bvar".to_string()),
+            _ => Err(std::env::VarError::NotPresent),
+        };
+        let vars = || {
+            vec![
+                ("MixedCase".to_string(), Some("/mixed".to_string())),
+                ("MIXEDCASE".to_string(), Some("/upper".to_string())),
+                ("mixedcase".to_string(), Some("/lower".to_string())),
+                ("bVar".to_string(), Some("/bvar".to_string())),
+                ("Bvar".to_string(), Some("/Bvar".to_string())),
+            ]
+        };
+        let lookup = |name: &str, percent: bool| lookup_in(name, percent, &get, &vars);
+        assert_eq!(lookup("MiXeDcAsE", true).as_deref(), Some("/upper"));
+        // No upper-case form defined: sorted first ("Bvar" < "bVar").
+        assert_eq!(lookup("BVAR", true).as_deref(), Some("/Bvar"));
+        assert_eq!(lookup("bvar", true).as_deref(), Some("/Bvar"));
     }
 
     #[test]
