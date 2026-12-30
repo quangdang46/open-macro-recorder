@@ -470,48 +470,258 @@ pub struct CSharpDraft {
     pub code: String,
 }
 
-/// Entry-point check for `SaveCommand`: a `Main` identifier followed
-/// by optional trivia (whitespace and comments, which C# treats
-/// alike there) and `(`. The literal-substring check this
-/// replaces rejected the standard `Main(string[] args)` (and
-/// `Main ()`) even though the runner executes both fine — valid
-/// code the dialog refused to save; a comment between the name
-/// and the paren (`Main /* entry */ ()`) is the same shape.
-/// Identifier boundary matters: `DoMain(` is not an entry point.
-fn has_main_entry(code: &str) -> bool {
-    let bytes = code.as_bytes();
-    let mut from = 0;
-    while let Some(rel) = code[from..].find("Main") {
-        let at = from + rel;
-        let boundary_before =
-            at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
-        let mut rest = &code[at + 4..];
-        loop {
-            rest = rest.trim_start();
-            if let Some(after) = rest.strip_prefix("//") {
-                // Line comment: trivia up to (not including) the
-                // newline, which the whitespace trim then eats.
-                rest = after.find(['\r', '\n']).map_or("", |end| &after[end..]);
-            } else if let Some(after) = rest.strip_prefix("/*") {
-                // Block comments do not nest in C#; an unterminated
-                // one swallows the rest (the code is invalid anyway).
-                match after.find("*/") {
-                    Some(end) => rest = &after[end + 2..],
-                    None => {
-                        rest = "";
-                        break;
-                    }
-                }
-            } else {
-                break;
+/// Blank out C# comments and string/char literals (same byte
+/// length, newlines kept), leaving only code. Interpolated-string
+/// holes stay code — a nested literal inside a hole is blanked by
+/// the same scan — so a `Main(` that exists only inside a comment
+/// or a literal cannot masquerade as an entry point, and a quote
+/// or brace inside a literal cannot hide a real one after it.
+/// Unterminated constructs blank to end of input/line, matching
+/// how the compiler would swallow them (the code is invalid then
+/// anyway; the dialog only needs to not invent an entry point).
+fn mask_csharp_literals(code: &str) -> String {
+    #[derive(Clone, Copy)]
+    enum Frame {
+        /// Ordinary code. `hole` > 0 inside an interpolation hole
+        /// opened by that many braces; `depth` counts `{` opened
+        /// inside the hole.
+        Code { depth: usize, hole: usize },
+        Str { verbatim: bool, dollars: usize, raw_quotes: usize },
+    }
+    let src = code.as_bytes();
+    let mut out = src.to_vec();
+    let mut blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for b in &mut out[from..to] {
+            if *b != b'\n' && *b != b'\r' {
+                *b = b' ';
             }
         }
-        if boundary_before && rest.starts_with('(') {
+    };
+    let run = |mut i: usize, byte: u8| {
+        let start = i;
+        while i < src.len() && src[i] == byte {
+            i += 1;
+        }
+        i - start
+    };
+    let mut stack = vec![Frame::Code { depth: 0, hole: 0 }];
+    let mut i = 0;
+    while i < src.len() {
+        match *stack.last().unwrap() {
+            Frame::Code { depth, hole } => {
+                if src[i..].starts_with(b"//") {
+                    let end = src[i..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(src.len(), |p| i + p);
+                    blank(&mut out, i, end);
+                    i = end;
+                } else if src[i..].starts_with(b"/*") {
+                    let end = src[i + 2..]
+                        .windows(2)
+                        .position(|w| w == b"*/")
+                        .map_or(src.len(), |p| i + 2 + p + 2);
+                    blank(&mut out, i, end);
+                    i = end;
+                } else if src[i] == b'\'' {
+                    // Char literal, if it closes on this line.
+                    let mut j = i + 1;
+                    let mut closed = false;
+                    while j < src.len() && src[j] != b'\n' {
+                        match src[j] {
+                            b'\\' => j += 1,
+                            b'\'' => {
+                                closed = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if closed {
+                        blank(&mut out, i, j + 1);
+                        i = j + 1;
+                    } else {
+                        i += 1;
+                    }
+                } else if let Some((dollars, verbatim, quotes, prefix_len)) =
+                    string_prefix(&src[i..])
+                {
+                    let raw_quotes = if quotes >= 3 { quotes } else { 0 };
+                    blank(&mut out, i, i + prefix_len + quotes);
+                    i += prefix_len + quotes;
+                    // A 2-quote run is a complete empty string;
+                    // only 1-quote and raw openers enter a frame.
+                    if quotes != 2 {
+                        stack.push(Frame::Str {
+                            verbatim,
+                            dollars,
+                            raw_quotes,
+                        });
+                    }
+                } else if src[i] == b'{' {
+                    if hole > 0 {
+                        *stack.last_mut().unwrap() =
+                            Frame::Code { depth: depth + 1, hole };
+                    }
+                    i += 1;
+                } else if src[i] == b'}' {
+                    let braces = run(i, b'}');
+                    if hole > 0 && depth == 0 && braces >= hole {
+                        blank(&mut out, i, i + hole);
+                        i += hole;
+                        stack.pop();
+                    } else {
+                        if hole > 0 && depth > 0 {
+                            *stack.last_mut().unwrap() =
+                                Frame::Code { depth: depth - 1, hole };
+                        }
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Frame::Str { verbatim, dollars, raw_quotes } => {
+                if raw_quotes > 0 && src[i] == b'"' && run(i, b'"') >= raw_quotes {
+                    let quotes = run(i, b'"');
+                    blank(&mut out, i, i + quotes);
+                    i += quotes;
+                    stack.pop();
+                } else if raw_quotes == 0 && !verbatim && src[i] == b'\\' {
+                    blank(&mut out, i, (i + 2).min(src.len()));
+                    i = (i + 2).min(src.len());
+                } else if raw_quotes == 0 && src[i] == b'"' {
+                    if verbatim && src.get(i + 1) == Some(&b'"') {
+                        blank(&mut out, i, i + 2);
+                        i += 2;
+                    } else {
+                        blank(&mut out, i, i + 1);
+                        i += 1;
+                        stack.pop();
+                    }
+                } else if raw_quotes == 0 && !verbatim && src[i] == b'\n' {
+                    // Unterminated regular string ends at the line.
+                    stack.pop();
+                } else if dollars > 0 && src[i] == b'{' {
+                    let braces = run(i, b'{');
+                    blank(&mut out, i, i + braces);
+                    i += braces;
+                    // `2*dollars` braces are an escaped literal
+                    // brace; a remainder of at least `dollars`
+                    // opens a hole.
+                    if braces % (2 * dollars) >= dollars {
+                        stack.push(Frame::Code { depth: 0, hole: dollars });
+                    }
+                } else {
+                    blank(&mut out, i, i + 1);
+                    i += 1;
+                }
+            }
+        }
+    }
+    // Blanking only ever writes ASCII spaces over whole bytes, so
+    // the result is still valid UTF-8.
+    String::from_utf8(out).unwrap_or_else(|_| code.to_string())
+}
+
+/// If `src` starts a C# string literal (`"`, `$"`, `@"`, `$@"`,
+/// `@$"`, raw `"""` with optional `$`s), return
+/// `(dollars, verbatim, quote_run, prefix_len)`.
+fn string_prefix(src: &[u8]) -> Option<(usize, bool, usize, usize)> {
+    let mut i = 0;
+    let mut dollars = 0;
+    let mut verbatim = false;
+    // `$`s and at most one `@`, in either order (`$@"` / `@$"`).
+    loop {
+        match src.get(i) {
+            Some(b'$') => dollars += 1,
+            Some(b'@') if !verbatim => verbatim = true,
+            _ => break,
+        }
+        i += 1;
+    }
+    if src.get(i) != Some(&b'"') {
+        return None;
+    }
+    let mut quotes = 0;
+    while src.get(i + quotes) == Some(&b'"') {
+        quotes += 1;
+    }
+    Some((dollars, verbatim, quotes, i))
+}
+
+/// Entry-point check for `SaveCommand`: a `Main` definition in
+/// actual code — comments and literals are masked out first, so
+/// `Main(` inside one does not count — followed by optional
+/// trivia (whitespace/comments) and `(`. The literal-substring
+/// check this replaces rejected the standard
+/// `Main(string[] args)` (and `Main ()`) even though the runner
+/// executes both fine; a comment between the name and the paren
+/// (`Main /* entry */ ()`) is the same shape. Identifier boundary
+/// matters: `DoMain(` / `éMain(` is not an entry point. A bare
+/// call (`Main();`, `Program.Main();`, `return Main();`) is not
+/// a definition either: a definition is preceded by its return
+/// type (`void`/`int`/`Task<int>`/`string[]` …), so the token
+/// before `Main` must be a type-ish identifier (not an expression
+/// keyword), `>` closing a generic return type, or `]`.
+fn has_main_entry(code: &str) -> bool {
+    let masked = mask_csharp_literals(code);
+    let mut from = 0;
+    while let Some(rel) = masked[from..].find("Main") {
+        let at = from + rel;
+        let before = masked[..at].trim_end();
+        // Boundary on the untrimmed char: `void Main` is bounded
+        // by the space, `éMain` is one identifier.
+        let boundary_before = masked[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        let after = masked[at + 4..].trim_start();
+        if boundary_before && after.starts_with('(') && preceded_by_return_type(before) {
             return true;
         }
         from = at + 4;
     }
     false
+}
+
+/// Whether the masked code before a `Main(` looks like a return
+/// type rather than an expression the call sits in.
+fn preceded_by_return_type(before: &str) -> bool {
+    let Some(last) = before.chars().next_back() else {
+        return false;
+    };
+    match last {
+        // `Task<int> Main`, but not `x => Main()`, `x >= Main()`,
+        // `x >> Main()` or `p->Main()`.
+        '>' => !matches!(
+            before[..before.len() - 1].trim_end().chars().next_back(),
+            Some('=' | '-' | '>')
+        ),
+        // `string[] Main`.
+        ']' => true,
+        c if c.is_alphanumeric() || c == '_' => {
+            let word: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            // Keywords that precede a call expression, not a
+            // return type (`void`/`int`/`Task`/`async` … pass).
+            !matches!(
+                word.as_str(),
+                "return" | "await" | "case" | "throw" | "new" | "else" | "do" | "yield"
+                    | "goto" | "in" | "is" | "as" | "typeof" | "nameof" | "sizeof"
+                    | "checked" | "unchecked" | "lock" | "using" | "while" | "if"
+                    | "switch" | "catch" | "for" | "foreach"
+            )
+        }
+        _ => false,
+    }
 }
 
 impl CSharpDraft {
@@ -4340,6 +4550,13 @@ mod tests {
             // runner executes fine.
             "class Program { static void Main /* entry */ () {} }",
             "class Program { static void Main // entry\n () {} }",
+            // Comment/string text before the real entry point must
+            // not confuse the scan either way.
+            "class Program { static string S = \"Main() \\\" }\"; static void Main() {} }",
+            "class Program { /* \" Main() */ static void Main() {} }",
+            "class Program { static string S = @\"Main() \"\" }\"; static void Main() {} }",
+            "class Program { static string S = \"\"\"Main() \" }\"\"\"; static void Main() {} }",
+            "class Program { static string S = $\"{\"Main()\"}\"; static void Main() {} }",
         ] {
             let d = CSharpDraft { code: good.into() };
             let mut guard = lock_command(&cmd).unwrap();
@@ -4354,6 +4571,21 @@ mod tests {
             // A paren inside the comment is not the entry point's.
             "class Program { static void Main /* () */ }",
             "class Program { static void Main // ()\n }",
+            // `Main(` that exists only in a comment or a literal
+            // is not an entry point: accepting it saved code the
+            // runner then failed to compile at playback.
+            "class Program { /* static void Main() {} */ }",
+            "class Program { // static void Main() {}\n }",
+            "class Program { static string S = \"static void Main() {}\"; }",
+            "class Program { static string S = @\"static void Main() {}\"; }",
+            "class Program { static string S = \"\"\"static void Main() {}\"\"\"; }",
+            "class Program { static string S = $\"{\"Main()\"}\"; }",
+            // A call to a Main that is never defined is not an
+            // entry point either.
+            "class Program { static void Foo() { Main(); } }",
+            "class Program { static void Foo() { Program.Main(); } }",
+            // `éMain` is one identifier, not `Main`.
+            "class Program { static void éMain() {} }",
         ] {
             let d = CSharpDraft { code: bad.into() };
             let mut guard = lock_command(&cmd).unwrap();
