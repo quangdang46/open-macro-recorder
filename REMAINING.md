@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  1a1cfb93, targeted green `-j1` flock on merged head:
+  engine nmcli_ 4/0, ui autostart 34/0 under Xvfb;
+  both slices fail-first): the autostart entry (Linux
+  .desktop / macOS LaunchAgent plist) was read whole
+  synchronously at launcher startup (stale-entry heal)
+  and Settings probe, so a huge/corrupt entry loaded
+  whole and a FIFO/device at the entry path could
+  block startup; reads are now bounded regular-file
+  (256 KiB, rejected whole — duplicate Hidden/Exec
+  keys are last-wins) with verdicts preserved. The
+  Linux RASCONNECT already-active probe drained nmcli
+  stdout concurrently but retained every byte, so a
+  spewing wrapper could OOM mid-playback inside the
+  10s timeout; retention is now capped at 256 KiB
+  while draining continues, truncated final line
+  dropped. Residuals: >256 KiB autostart entry probes
+  on and never heals, connection listed past the cap
+  missed (original error reported), .portal backend
+  files still read unbounded, scheduler store read,
+  real desktop/NetworkManager DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   1a706b50, targeted green `-j1` flock on merged head:
   engine linux_desktop 7/0, ui csharp 19/0 under Xvfb;
   both slices fail-first): the RUN CSHARP dialog's
