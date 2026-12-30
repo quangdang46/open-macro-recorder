@@ -1409,6 +1409,37 @@ fn mimeapps_list_files(
     files
 }
 
+/// Read a desktop-association text file (`mimeapps.list` or a
+/// `.desktop` entry) with the bound playback needs: only a
+/// regular file within the cap is read, so a FIFO/device at the
+/// path cannot block the open/read indefinitely or stream
+/// without end (a FIFO reports metadata length 0, so a length
+/// check alone does not stop it), and an oversized entry is
+/// declined/skipped instead of loaded whole. The cap is
+/// re-checked on the bytes actually read, so a file growing
+/// between the metadata check and the read still declines.
+/// Non-UTF-8 declines like the plain `read_to_string` this
+/// replaces.
+#[cfg(target_os = "linux")]
+fn read_desktop_association_text(path: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    const MAX_FILE_BYTES: u64 = 1_000_000;
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// Desktop-file IDs associated with `mime` under
 /// `[Added Associations]`, in file precedence then listed
 /// order, duplicates and path-shaped IDs dropped. Bounded:
@@ -1422,13 +1453,9 @@ fn mimeapps_list_files(
 #[cfg(target_os = "linux")]
 fn added_association_ids(mime: &str, files: &[std::path::PathBuf]) -> Vec<String> {
     const MAX_CANDIDATES: usize = 16;
-    const MAX_FILE_BYTES: u64 = 1_000_000;
     let mut ids: Vec<String> = Vec::new();
     for file in files {
-        if std::fs::metadata(file).is_ok_and(|m| m.len() > MAX_FILE_BYTES) {
-            continue;
-        }
-        let Ok(contents) = std::fs::read_to_string(file) else {
+        let Some(contents) = read_desktop_association_text(file) else {
             continue;
         };
         let mut in_added = false;
@@ -1593,7 +1620,7 @@ fn desktop_entry_launch(
     path_var: Option<&std::ffi::OsStr>,
 ) -> Option<AssociatedLaunch> {
     use std::ffi::OsString;
-    let contents = std::fs::read_to_string(desktop_path).ok()?;
+    let contents = read_desktop_association_text(desktop_path)?;
     let mut in_entry = false;
     let (mut exec, mut name, mut icon) = (None, None, None);
     let (mut try_exec, mut path) = (None, None);
@@ -5116,6 +5143,74 @@ mod tests {
                 "{rel} must decline"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: the association lookup bounded only
+    /// `mimeapps.list` by metadata length — a FIFO there reports
+    /// length 0, so the read blocked playback indefinitely — and
+    /// the `.desktop` entry itself was read whole with no bound
+    /// at all, so an oversized entry loaded entirely and a FIFO
+    /// or device-symlink entry blocked or streamed without end
+    /// during OPEN FILE. Both files must be regular and within
+    /// the same cap, declining/skipping otherwise (the caller
+    /// falls back to `xdg-open` / the next candidate).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_association_files_are_bounded_regular_reads() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-desktop-bounded-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mkfifo = |path: &std::path::Path| {
+            let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        };
+
+        // Oversized entry: valid Exec=, but past the cap.
+        let big = dir.join("big.desktop");
+        let mut body = String::from("[Desktop Entry]\n");
+        while body.len() <= 1_000_000 {
+            body.push_str("# padding padding padding padding\n");
+        }
+        body.push_str("Exec=/usr/bin/editor %f\n");
+        std::fs::write(&big, body).unwrap();
+        assert!(
+            desktop_entry_launch(&big, None, &[], std::path::Path::new("/"), None).is_none(),
+            "oversized desktop entry was read and launched"
+        );
+
+        // Non-regular entries decline instead of blocking/streaming.
+        let fifo_entry = dir.join("fifo.desktop");
+        mkfifo(&fifo_entry);
+        assert!(
+            desktop_entry_launch(&fifo_entry, None, &[], std::path::Path::new("/"), None).is_none(),
+            "FIFO desktop entry was not declined"
+        );
+        let zero_entry = dir.join("zero.desktop");
+        std::os::unix::fs::symlink("/dev/zero", &zero_entry).unwrap();
+        assert!(
+            desktop_entry_launch(&zero_entry, None, &[], std::path::Path::new("/"), None).is_none(),
+            "device-symlink desktop entry was not declined"
+        );
+
+        // A FIFO mimeapps.list is skipped, not read; a regular
+        // sibling still contributes its associations.
+        let fifo_list = dir.join("fifo-mimeapps.list");
+        mkfifo(&fifo_list);
+        let good_list = dir.join("mimeapps.list");
+        std::fs::write(
+            &good_list,
+            "[Added Associations]\napplication/x-test=good.desktop;\n",
+        )
+        .unwrap();
+        assert_eq!(
+            added_association_ids("application/x-test", &[fifo_list, good_list]),
+            vec!["good.desktop".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

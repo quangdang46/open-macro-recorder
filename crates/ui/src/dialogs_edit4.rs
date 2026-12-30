@@ -95,7 +95,7 @@ use openrecorder_engine::command::{
     RunCSharpDialogFields, SharedCommand, ShutdownDialogFields, UrlDialogFields,
 };
 use openrecorder_engine::commands_if::{IfClipboardCommand, IfCurIterCommand, IfMessageCommand};
-use openrecorder_engine::primitives::{culture_contains, ClipboardCompareType};
+use openrecorder_engine::primitives::ClipboardCompareType;
 use openrecorder_engine::{MacroCommandsCollection, PlatformHost, PlaybackHost};
 use slint::ComponentHandle;
 
@@ -651,35 +651,88 @@ fn string_prefix(src: &[u8]) -> Option<(usize, bool, usize, usize)> {
     Some((dollars, verbatim, quotes, i))
 }
 
+/// Whether `masked` (comments/literals blanked by
+/// [`mask_csharp_literals`]) mentions `Program` as an identifier
+/// in actual code. The raw substring check this replaces passed
+/// when `Program` existed only in a comment or literal — or as
+/// part of a longer name (`Program2`, `MyProgram`) — so code with
+/// no Program class at all saved fine.
+fn has_program_identifier(masked: &str) -> bool {
+    let mut from = 0;
+    while let Some(rel) = masked[from..].find("Program") {
+        let at = from + rel;
+        let boundary_before = masked[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        let boundary_after = masked[at + "Program".len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        if boundary_before && boundary_after {
+            return true;
+        }
+        from = at + "Program".len();
+    }
+    false
+}
+
 /// Entry-point check for `SaveCommand`: a `Main` definition in
-/// actual code — comments and literals are masked out first, so
-/// `Main(` inside one does not count — followed by optional
-/// trivia (whitespace/comments) and `(`. The literal-substring
-/// check this replaces rejected the standard
+/// actual code (`masked` has comments/literals blanked, so
+/// `Main(` inside one does not count) that the runner can
+/// actually enter — `static`, returning `void`/`int`/`Task`/
+/// `Task<int>` (or an unknown name that could alias one of
+/// those), taking no parameters or one `string[]`. The
+/// literal-substring check this replaces rejected the standard
 /// `Main(string[] args)` (and `Main ()`) even though the runner
 /// executes both fine; a comment between the name and the paren
-/// (`Main /* entry */ ()`) is the same shape. Identifier boundary
-/// matters: `DoMain(` / `éMain(` is not an entry point. A bare
-/// call (`Main();`, `Program.Main();`, `return Main();`) is not
-/// a definition either: a definition is preceded by its return
-/// type (`void`/`int`/`Task<int>`/`string[]` …), so the token
-/// before `Main` must be a type-ish identifier (not an expression
-/// keyword), `>` closing a generic return type, or `]`.
-fn has_main_entry(code: &str) -> bool {
-    let masked = mask_csharp_literals(code);
+/// (`Main /* entry */ ()`) is the same shape. Identifier
+/// boundary matters: `DoMain(` / `éMain(` is not an entry point
+/// (`@Main` is the same identifier and counts). A bare call
+/// (`Main();`, `Program.Main();`, `return Main();`) is not a
+/// definition either: a definition is preceded by its return
+/// type, so the token before `Main` must be a type-ish
+/// identifier (not an expression keyword) or `>` closing a
+/// generic return type. An instance `Main`, a delegate named
+/// `Main`, or a `Main` with a return type / parameter list the
+/// compiler cannot use as an entry point (`static string
+/// Main()`, `Main(int x)`) used to pass here and only fail when
+/// the runner compiled the code at playback.
+fn has_main_entry(masked: &str) -> bool {
     let mut from = 0;
     while let Some(rel) = masked[from..].find("Main") {
         let at = from + rel;
-        let before = masked[..at].trim_end();
         // Boundary on the untrimmed char: `void Main` is bounded
-        // by the space, `éMain` is one identifier.
+        // by the space, `éMain` is one identifier, `@Main` is a
+        // verbatim spelling of the same name.
         let boundary_before = masked[..at]
             .chars()
             .next_back()
             .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
         let after = masked[at + 4..].trim_start();
-        if boundary_before && after.starts_with('(') && preceded_by_return_type(before) {
-            return true;
+        if boundary_before && after.starts_with('(') {
+            let open = masked.len() - after.len();
+            if let Some(close) = matching_close(masked.as_bytes(), open, b'(', b')') {
+                let params = &masked[open + 1..close];
+                // The declaration header since the previous
+                // member boundary carries the modifiers.
+                let header_start = masked[..at]
+                    .rfind([';', '{', '}'])
+                    .map_or(0, |p| p + 1);
+                let header = &masked[header_start..at];
+                let before = masked[..at]
+                    .strip_suffix('@')
+                    .unwrap_or(&masked[..at])
+                    .trim_end();
+                if preceded_by_return_type(before)
+                    && contains_word(header, "static")
+                    && !contains_word(header, "delegate")
+                    && return_type_can_be_entry(before, header)
+                    && params_can_be_entry(params)
+                {
+                    return true;
+                }
+            }
         }
         from = at + 4;
     }
@@ -699,29 +752,253 @@ fn preceded_by_return_type(before: &str) -> bool {
             before[..before.len() - 1].trim_end().chars().next_back(),
             Some('=' | '-' | '>')
         ),
-        // `string[] Main`.
+        // `string[] Main` is a definition shape; whether an
+        // array return can be an entry point is judged by
+        // [`return_type_can_be_entry`].
         ']' => true,
         c if c.is_alphanumeric() || c == '_' => {
-            let word: String = before
-                .chars()
-                .rev()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
             // Keywords that precede a call expression, not a
             // return type (`void`/`int`/`Task`/`async` … pass).
             !matches!(
-                word.as_str(),
-                "return" | "await" | "case" | "throw" | "new" | "else" | "do" | "yield"
-                    | "goto" | "in" | "is" | "as" | "typeof" | "nameof" | "sizeof"
-                    | "checked" | "unchecked" | "lock" | "using" | "while" | "if"
-                    | "switch" | "catch" | "for" | "foreach"
+                last_identifier(before),
+                Some(
+                    "return" | "await" | "case" | "throw" | "new" | "else" | "do" | "yield"
+                        | "goto" | "in" | "is" | "as" | "typeof" | "nameof" | "sizeof"
+                        | "checked" | "unchecked" | "lock" | "using" | "while" | "if"
+                        | "switch" | "catch" | "for" | "foreach"
+                )
             )
         }
         _ => false,
     }
+}
+
+/// Type names that are definitely not an entry-point return,
+/// generic argument, or parameter element. Unknown names pass:
+/// they could be an alias (`using T = System.Threading.Tasks.Task;`)
+/// the lexical scan cannot resolve, and rejecting them would
+/// trap code the runner executes fine.
+const NON_ENTRY_TYPES: &[&str] = &[
+    "string", "bool", "char", "byte", "sbyte", "short", "ushort", "uint", "long", "ulong",
+    "float", "double", "decimal", "object", "dynamic", "var", "nint", "nuint", "ValueTask",
+    "Void",
+];
+
+/// Whether the return type ending at `before` (the masked code
+/// right before `Main`, trimmed) can be an entry point's:
+/// `void`, `int`, `Task`, `Task<int>`, or an unknown name.
+fn return_type_can_be_entry(before: &str, header: &str) -> bool {
+    match before.chars().next_back() {
+        // An array return (`string[] Main`) never is.
+        Some(']') => false,
+        Some('>') => {
+            // Only `Task<...>` with an int-like argument is;
+            // `List<int>` / `Task<string>` are not, and an alias
+            // cannot name an open generic, so the base name is
+            // decisive here.
+            let bytes = before.as_bytes();
+            let mut depth = 0usize;
+            let mut open = None;
+            for i in (0..bytes.len()).rev() {
+                match bytes[i] {
+                    b'>' => depth += 1,
+                    b'<' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            open = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(open) = open else {
+                return false;
+            };
+            if last_identifier(before[..open].trim_end()) != Some("Task") {
+                return false;
+            }
+            let inner = before[open + 1..before.len() - 1].trim();
+            !inner.is_empty()
+                && inner
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '@' | ' '))
+                && !matches!(last_identifier(inner), Some(w) if w == "void" || NON_ENTRY_TYPES.contains(&w))
+        }
+        _ => match last_identifier(before) {
+            Some(word) => {
+                !NON_ENTRY_TYPES.contains(&word)
+                    // `async void` / `async int` Main is not an
+                    // entry point; `async Task` (or an alias) is.
+                    && !(contains_word(header, "async") && matches!(word, "void" | "int"))
+            }
+            None => false,
+        },
+    }
+}
+
+/// Whether a `Main` parameter list can be an entry point's:
+/// empty, or one `string[]` parameter (qualified / `params` /
+/// attributed spellings included, unknown element names treated
+/// as possible aliases).
+fn params_can_be_entry(params: &str) -> bool {
+    let params = params.trim();
+    if params.is_empty() {
+        return true;
+    }
+    if top_level_byte(params, b',').is_some() {
+        return false;
+    }
+    // A default value does not change the parameter type; judge
+    // the declaration before it.
+    let decl = match top_level_byte(params, b'=') {
+        Some(eq) => params[..eq].trim_end(),
+        None => params,
+    };
+    // Strip parameter attributes and the `params` modifier.
+    let mut rest = decl;
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with('[') {
+            let Some(close) = matching_close(rest.as_bytes(), 0, b'[', b']') else {
+                return false;
+            };
+            rest = &rest[close + 1..];
+        } else if let Some(stripped) = strip_word(rest, "params") {
+            rest = stripped;
+        } else {
+            break;
+        }
+    }
+    // `ref` / `out` / `in` / `scoped` parameters cannot be the
+    // entry point's argument array.
+    if ["ref", "out", "in", "scoped"]
+        .iter()
+        .any(|w| strip_word(rest, w).is_some())
+    {
+        return false;
+    }
+    // Split off the parameter name; what remains is the type.
+    let Some(name) = last_identifier(rest) else {
+        return false;
+    };
+    let type_part = rest[..rest.len() - name.len()]
+        .trim_end()
+        .strip_suffix('@')
+        .unwrap_or(rest[..rest.len() - name.len()].trim_end())
+        .trim_end();
+    // `string[]? args` / `string?[] args`: one rank-1 array.
+    let type_part = type_part.strip_suffix('?').unwrap_or(type_part).trim_end();
+    let Some(array) = type_part.strip_suffix(']') else {
+        return false;
+    };
+    let Some(open) = array.rfind('[') else {
+        return false;
+    };
+    if !array[open + 1..].trim().is_empty() {
+        return false;
+    }
+    let element = array[..open].trim_end();
+    let element = element.strip_suffix('?').unwrap_or(element).trim_end();
+    // Jagged / generic / pointer elements are not `string`.
+    if element.is_empty()
+        || element.ends_with([']', '>', ')'])
+        || element.contains('*')
+    {
+        return false;
+    }
+    match last_identifier(element) {
+        // The one element type that is the entry point's.
+        Some("string" | "String") => true,
+        Some(w) => w != "void" && !NON_ENTRY_TYPES.contains(&w),
+        None => false,
+    }
+}
+
+/// Index of the bracket matching the one at `open`, if balanced.
+fn matching_close(bytes: &[u8], open: usize, open_b: u8, close_b: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        if b == open_b {
+            depth += 1;
+        } else if b == close_b {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Index of `target` at the top level of a parameter list —
+/// outside `()`/`[]`/`{}` and outside a generic argument list
+/// (`Dictionary<int, string>` holds no parameter separator).
+/// For `=` only a plain assignment counts, not `==`/`=>`/`>=`.
+fn top_level_byte(params: &str, target: u8) -> Option<usize> {
+    let bytes = params.as_bytes();
+    let (mut paren, mut bracket, mut brace, mut angle) = (0usize, 0usize, 0usize, 0usize);
+    let prev_non_space = |i: usize| {
+        bytes[..i]
+            .iter()
+            .rev()
+            .find(|b| !b.is_ascii_whitespace())
+            .copied()
+    };
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'<' if prev_non_space(i).is_some_and(|p| p.is_ascii_alphanumeric() || p == b'>') => {
+                angle += 1;
+            }
+            b'>' if angle > 0 && !matches!(prev_non_space(i), Some(b'=' | b'-')) => {
+                angle -= 1;
+            }
+            _ if b == target && paren == 0 && bracket == 0 && brace == 0 && angle == 0 => {
+                if target == b'='
+                    && (matches!(prev_non_space(i), Some(b'=' | b'<' | b'>' | b'!'))
+                        || matches!(bytes.get(i + 1), Some(b'=' | b'>')))
+                {
+                    continue;
+                }
+                return Some(i);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `text` contains `word` as a whole identifier.
+fn contains_word(text: &str, word: &str) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|w| w == word)
+}
+
+/// `text` without a leading whole-word `word`, if it starts so.
+fn strip_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(word)?;
+    rest.chars()
+        .next()
+        .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        .then_some(rest)
+}
+
+/// The trailing identifier of `text`, if it ends with one.
+fn last_identifier(text: &str) -> Option<&str> {
+    let text = text.trim_end();
+    let start = text
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
+        .last()
+        .map(|(i, _)| i)?;
+    Some(&text[start..])
 }
 
 impl CSharpDraft {
@@ -735,8 +1012,9 @@ impl CSharpDraft {
         })
     }
 
-    /// `SaveCommand` — blank, missing `"Program"` or missing `"Main()"`
-    /// rejected; the TRIMMED code stored.
+    /// `SaveCommand` — blank, no `Program` identifier in actual
+    /// code, or no suitable `Main` entry point rejected; the
+    /// TRIMMED code stored.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         if !matches!(
             cmd.edit_dialog_fields(),
@@ -744,9 +1022,10 @@ impl CSharpDraft {
         ) {
             return Err(DialogReject::WrongCommand);
         }
+        let masked = mask_csharp_literals(&self.code);
         if self.code.trim().is_empty()
-            || !culture_contains(&self.code, "Program")
-            || !has_main_entry(&self.code)
+            || !has_program_identifier(&masked)
+            || !has_main_entry(&masked)
         {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_CSHARP_MESSAGE,
@@ -4557,6 +4836,16 @@ mod tests {
             "class Program { static string S = @\"Main() \"\" }\"; static void Main() {} }",
             "class Program { static string S = \"\"\"Main() \" }\"\"\"; static void Main() {} }",
             "class Program { static string S = $\"{\"Main()\"}\"; static void Main() {} }",
+            // Other entry-point signatures the runner executes:
+            // async Task<int>, expression-bodied int, verbatim
+            // name, attributes, qualified parameter type, and a
+            // suitable overload beside an instance Main.
+            "class Program { public static async System.Threading.Tasks.Task<int> Main(string[] args) {} }",
+            "class Program { static int Main() => 0; }",
+            "class Program { static void @Main() {} }",
+            "class Program { [System.STAThread] static void Main(System.String[] args) {} }",
+            "class Program { void Main() {} static void Main(string[] args) {} }",
+            "struct Program { static void Main() {} }",
         ] {
             let d = CSharpDraft { code: good.into() };
             let mut guard = lock_command(&cmd).unwrap();
@@ -4586,6 +4875,33 @@ mod tests {
             "class Program { static void Foo() { Program.Main(); } }",
             // `éMain` is one identifier, not `Main`.
             "class Program { static void éMain() {} }",
+            // `Program` that exists only in a comment or literal
+            // (or as part of a longer identifier) is not the
+            // Program class the template requires.
+            "// Program\nclass Foo { static void Main() {} }",
+            "class Foo { static string S = \"Program\"; static void Main() {} }",
+            "class Foo { static string S = @\"Program\"; static void Main() {} }",
+            "class Program2 { static void Main() {} }",
+            "class MyProgram { static void Main() {} }",
+            // A Main definition that is not a suitable entry
+            // point — instance, wrong return type, async void,
+            // wrong parameters, or a delegate type — saved fine
+            // and only failed when the runner compiled it.
+            "class Program { void Main() {} }",
+            "class Program { public void Main(string[] args) {} }",
+            "class Foo { void Main() {} } // Program",
+            "class Program { static string Main() => \"\"; }",
+            "class Program { static bool Main() {} }",
+            "class Program { static string[] Main() {} }",
+            "class Program { static System.Collections.Generic.List<int> Main() {} }",
+            "class Program { static System.Threading.Tasks.Task<string> Main() {} }",
+            "class Program { static async void Main() {} }",
+            "class Program { static void Main(int x) {} }",
+            "class Program { static void Main(string args) {} }",
+            "class Program { static void Main(string[] args, int x) {} }",
+            "class Program { static void Main(object[] args) {} }",
+            "class Program { static void Main(ref string[] args) {} }",
+            "class Program { delegate void Main(); }",
         ] {
             let d = CSharpDraft { code: bad.into() };
             let mut guard = lock_command(&cmd).unwrap();
