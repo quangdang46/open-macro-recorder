@@ -2270,10 +2270,43 @@ mod tests {
         let list = include_str!("../ui/command_list.slint");
         assert!(
             list.contains(
-                "accessible-label: row.indent > 0 \
-                 ? row.name + \", nesting level \" + row.indent : row.name;"
+                "+ (row.indent > 0 ? \", nesting level \" + row.indent : \"\");"
             ),
             "command row accessible name must carry its nesting level"
+        );
+    }
+
+    #[test]
+    fn placeholder_row_has_meaningful_accessible_name() {
+        // While a command is running (or being edited elsewhere) its
+        // mutex is held, so the row is a visually blank placeholder
+        // that keeps indices aligned. Its name and detail columns
+        // are all empty, so an accessible name taken straight from
+        // the name announced nothing at all for that row (or just
+        // ", nesting level N" when nested) — a screen-reader user
+        // moving through the list during playback hit a silent row
+        // with no sign a command was there. The accessible name
+        // must fall back to a meaningful label for the blank row
+        // while the visible row stays blank and normal rows keep
+        // their plain name (plus nesting level).
+        let mut coll = MacroCommandsCollection::new();
+        add(&mut coll, delay(100));
+        let held = coll.commands()[0].lock().unwrap();
+        let rows = rows_from_collection(&coll);
+        drop(held);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "", "placeholder row stays visually blank");
+        assert_eq!(rows[0].col2, "");
+        assert_eq!(rows[0].col3, "");
+        assert_eq!(rows[0].col4, "");
+        let list = include_str!("../ui/command_list.slint");
+        assert!(
+            list.contains(
+                "accessible-label: (row.name == \"\" \
+                 ? \"Command (details unavailable)\" : row.name) \
+                 + (row.indent > 0 ? \", nesting level \" + row.indent : \"\");"
+            ),
+            "blank placeholder row must get a meaningful accessible name"
         );
     }
 
