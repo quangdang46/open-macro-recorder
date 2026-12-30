@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  41fb712f, targeted green `-j1` flock Xvfb on merged head:
+  ui url_ 15/0, app playback_strip 14/0, app
+  runner_prompt 16/0; both fail-first): OPEN WEBSITE
+  bracketed hosts were only blank/punctuation-checked, so
+  `[example.com]`, `[127.0.0.1]`, `[::ffff:999.1.1.1]`,
+  IPvFuture and percent-encoded forms saved then failed
+  at playback; bracketed hosts must now parse as IPv6
+  literals (WHATWG: no percent-decoding, no zone ids,
+  no IPvFuture), valid IPv6 incl. IPv4-tail unchanged.
+  The compiled-runner strip/prompts ignored the Linux
+  working area (only Windows/macOS arms), pinning under
+  panels/docks and never centring prompts; Linux now
+  delegates to the engine X11 `_NET_WORKAREA` like the
+  recorder strip, Wayland-native/headless fallback
+  unchanged. Residuals: other IDNA-mapped host forms,
+  real-desktop panel placement and Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   d0733f8d, targeted green `-j1` flock on merged head:
   ui url_ 15/0, ui accessible_name 2/0; both
   fail-first): OPEN WEBSITE judged the host as
