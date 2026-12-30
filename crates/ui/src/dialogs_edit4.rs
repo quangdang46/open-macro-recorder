@@ -2695,13 +2695,63 @@ impl UrlDraft {
         // an empty host, like the blank caption the window
         // dialogs reject, and IDNA mapping drops the ignorable
         // chars and disallows the rest, leaving an empty label
-        // no browser can open. Spaces later in the address
-        // (path/query) stay accepted, as do userinfo, an empty
-        // port and a bracketed IPv6 host.
+        // no browser can open. The percent-encoded spelling of
+        // the same host (`%E2%80%8B.example`, `%20.example`)
+        // decoded to that empty label in the browser while
+        // looking like a named host in the field, and a
+        // blank-looking user name (literal or encoded) hid that
+        // credentials were being sent at all, so both are judged
+        // after percent-decoding, like the browser judges them.
+        // Spaces later in the address (path/query) stay
+        // accepted, as do real userinfo, an empty port and a
+        // bracketed IPv6 host.
         fn authority_names_a_host(rest: &str) -> bool {
+            // Strict percent-decoding: a malformed escape or
+            // non-UTF-8 bytes name no host in a browser. Real
+            // encoded chars (an ASCII letter, an IDN label)
+            // decode to the host the browser opens.
+            fn percent_decode(text: &str) -> Option<String> {
+                let bytes = text.as_bytes();
+                let mut decoded = Vec::with_capacity(bytes.len());
+                let mut i = 0;
+                while i < bytes.len() {
+                    if bytes[i] == b'%' {
+                        let hex = bytes.get(i + 1..i + 3)?;
+                        if !hex.iter().all(u8::is_ascii_hexdigit) {
+                            return None;
+                        }
+                        let value = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16)
+                            .ok()?;
+                        decoded.push(value);
+                        i += 3;
+                    } else {
+                        decoded.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+                String::from_utf8(decoded).ok()
+            }
+            // The shared blank gate, plus a decoded NUL (the
+            // gate leaves a lone NUL to its dedicated paths,
+            // which an encoded host/user name does not have).
+            fn names_nothing(text: &str) -> bool {
+                !text.is_empty() && window_caption_is_blank(&text.replace('\0', ""))
+            }
             let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
             if authority.is_empty() || authority.chars().any(char::is_whitespace) {
                 return false;
+            }
+            // A blank-looking user name names nobody; a
+            // blank-looking password under a real user name is
+            // still a credential and stays accepted. Malformed
+            // escapes in userinfo stay literal in a browser, so
+            // they are judged as written.
+            if let Some((userinfo, _)) = authority.rsplit_once('@') {
+                let username = userinfo.split(':').next().unwrap_or(userinfo);
+                let decoded = percent_decode(username).unwrap_or_else(|| username.into());
+                if names_nothing(&decoded) {
+                    return false;
+                }
             }
             let host_port = authority.rsplit('@').next().unwrap_or(authority);
             let port_ok = |port: Option<&str>| match port {
@@ -2715,7 +2765,13 @@ impl UrlDraft {
                 let Some((host, after)) = bracketed.split_once(']') else {
                     return false;
                 };
-                if host.is_empty() || window_caption_is_blank(host) {
+                let Some(host) = percent_decode(host) else {
+                    return false;
+                };
+                if host.is_empty()
+                    || names_nothing(&host)
+                    || host.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
                     return false;
                 }
                 return match after {
@@ -2729,14 +2785,25 @@ impl UrlDraft {
                 Some((host, port)) => (host, Some(port)),
                 None => (host_port, None),
             };
-            // A label of only blank-looking chars names no host
-            // (see above); the IDNA label separators count as
-            // dots here, as they do in a browser. Empty labels
-            // (a trailing dot) keep their existing acceptance.
+            // Judge the decoded host (see above): an encoded
+            // space/control is the whitespace host already
+            // refused literally, and an encoded label separator
+            // splits labels like a literal dot. A label of only
+            // blank-looking chars names no host; the IDNA label
+            // separators count as dots here, as they do in a
+            // browser. Empty labels (a trailing dot) keep their
+            // existing acceptance.
+            let Some(host) = percent_decode(host) else {
+                return false;
+            };
             let blank_label = host
                 .split(['.', '\u{3002}', '\u{FF0E}', '\u{FF61}'])
                 .any(|label| !label.is_empty() && window_caption_is_blank(label));
-            !host.is_empty() && !blank_label && !host.contains(['[', ']']) && port_ok(port)
+            !host.is_empty()
+                && !blank_label
+                && !host.chars().any(|c| c.is_whitespace() || c.is_control())
+                && !host.contains(['[', ']'])
+                && port_ok(port)
         }
         let web_address =
             rest.is_some_and(authority_names_a_host) && !url.chars().any(char::is_control);
@@ -7415,6 +7482,32 @@ mod tests {
             ),
             ("https://example.com:/a", "https://example.com:/a"),
             ("https://[::1]:8080/a", "https://[::1]:8080/a"),
+            // Percent-encoded real host chars are the host a
+            // browser opens after decoding (an ASCII letter, an
+            // IDN label, the ZWNJ inside a real label, an encoded
+            // label separator with a trailing dot), and encoded
+            // real userinfo stays real.
+            ("https://%65xample.com/", "https://%65xample.com/"),
+            (
+                "https://m%C3%BCnchen.example/",
+                "https://m%C3%BCnchen.example/",
+            ),
+            (
+                "https://%D9%85%DB%8C%E2%80%8C%D8%B4%D9%88%D8%AF.example/",
+                "https://%D9%85%DB%8C%E2%80%8C%D8%B4%D9%88%D8%AF.example/",
+            ),
+            ("https://example%2Ecom./", "https://example%2Ecom./"),
+            (
+                "https://user%20name:pass@example.com/",
+                "https://user%20name:pass@example.com/",
+            ),
+            // A blank-looking password under a real user name is
+            // still a credential; only a blank user name names
+            // nobody.
+            (
+                "https://user:%20@example.com/",
+                "https://user:%20@example.com/",
+            ),
             ("https://example.com\\a", "https://example.com\\a"),
             // A quote inside the URL is data: kept, padding aside.
             (
@@ -7478,6 +7571,37 @@ mod tests {
             "https://\u{2800}.example.com/",
             "https://example.\u{200B}/",
             "https://[\u{2800}]/",
+            // The same blank host percent-encoded: a browser
+            // percent-decodes the host before IDNA, so
+            // `%E2%80%8B.example` opens as `.example` (an empty
+            // label), `%20`/`%C2%A0`/`%09`/`%00` hosts are
+            // invalid outright, and a malformed escape or
+            // non-UTF-8 bytes name no host at all. An encoded
+            // label separator splits labels like a literal dot.
+            "https://%E2%80%8B.example/",
+            "https://%20.example/",
+            "https://%20/",
+            "https://%C2%A0.example/",
+            "https://%C2%AD.example/",
+            "https://%E2%A0%80.example/",
+            "https://example.%E2%80%8B/",
+            "https://%E2%80%8B%2Eexample/",
+            "https://[%E2%80%8B]/",
+            "https://%09.example/",
+            "https://%00.example/",
+            "https://%ZZ.example/",
+            "https://%+1.example/",
+            "https://%FF.example/",
+            // A blank-looking user name (literal or encoded)
+            // names nobody while rendering as no userinfo at
+            // all before the `@`, so the shown address hides
+            // that credentials are being sent to the host.
+            "https://\u{200B}@example.com/",
+            "https://%E2%80%8B@example.com/",
+            "https://%20@example.com/",
+            "https://%C2%A0@example.com/",
+            "https://%00@example.com/",
+            "https://\u{2800}:pass@example.com/",
             "https://exa mple.com/path",
             "https://example.com:abc/path",
             "https://example.com:99999/path",
