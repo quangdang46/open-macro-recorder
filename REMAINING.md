@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  95a6aa1d, targeted green `-j1` flock on merged head:
+  engine desktop-budget + windows-file-type 2/0, app
+  windows-file-type/capped-reads 3/0; desktop slice
+  fail-first, windows slice classification unit-tested +
+  windows-gnu cross-check green): OPEN FILE desktop
+  association lookup granted each of up to 16 candidate
+  IDs a fresh 16384-entry scan budget (262144 entries
+  per open, re-enumerating the same applications dirs);
+  one budget is now shared across candidate IDs in
+  listed order, direct-ID entries still resolve past an
+  exhausted budget, and only scan-only entries behind
+  enough stale IDs fall back to xdg-open. Macro loading
+  on Windows trusted std is_file(), which is true for
+  named pipes and character devices, so a pipe/device
+  macro path parked the GUI loader (and devices the CLI
+  readers) with no cancel; the opened handle's
+  GetFileType is now judged before reading -- GUI
+  accepts disk only (network-share macros included),
+  CLI readers accept disk or pipe (the unix FIFO
+  allowance twin) and reject devices. Residuals:
+  mimeapps.list reads not under a shared budget,
+  ui file_watch snapshot read metadata-only on Windows,
+  real Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   9aee775b, targeted green `-j1` flock on merged head:
   engine macos_resolve_bare_name 3/0, ui fallback_prompt
   28/0; both slices fail-first): macOS bare-name OPEN
