@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  dd04ebc7, targeted green `-j1` flock on merged head:
+  engine if_process 2/0, ui detail_columns bidi 1/0;
+  both fail-first): IF PROCESS EXISTS with a blank
+  process name ("", spaces, ".exe", ignorable-only)
+  stripped to the empty pattern and matched every
+  running process, so the gated body ran
+  unconditionally; blank now matches nothing via the
+  shared wait_process_name_is_blank guard, explicit
+  match-any (`*`, `.*`) unchanged. Command-list
+  detail columns passed bidi-override/invisible chars
+  through verbatim, so a shared macro could visually
+  read as a different name than it carries; detail
+  text now escapes them like every other display
+  surface, joining ZWJ/ZWNJ and RTL letters unchanged.
+  Residuals: IF PROCESS edit dialog still accepts
+  ".exe"/ignorable-only names at save time (engine
+  makes them match nothing), accessible-name row
+  rendering unaudited, real Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   2a373fcc, targeted green `-j1` flock on merged head:
   engine subdir-alias 1/0, app plist FIFO-swap 1/0;
   both fail-first): symlinked subdirectories inside
