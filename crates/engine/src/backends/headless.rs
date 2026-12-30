@@ -1362,12 +1362,77 @@ fn xdg_mime_query_with(
     }
 }
 
+/// Upper bound on unique `$XDG_DATA_DIRS`/`$XDG_CONFIG_DIRS`
+/// directories honoured by one association lookup. Real values
+/// hold a handful of entries (system, Flatpak, Snap, a Nix/Guix
+/// profile); 64 is generous headroom, matching the portal probe
+/// budget in the UI crate.
+#[cfg(target_os = "linux")]
+const XDG_DIRS_MAX_DIRS: usize = 64;
+
+/// Upper bound on total list entries scanned (duplicates and
+/// relative entries included) while collecting the honoured
+/// directories, so a duplicate flood cannot stall the scan
+/// itself.
+#[cfg(target_os = "linux")]
+const XDG_DIRS_MAX_ENTRIES: usize = 4096;
+
+/// Assemble an XDG directory list in precedence order: the
+/// per-user directory first (always retained, however long the
+/// list), then the honoured entries of the colon list, or the
+/// spec `defaults` when the list is unset/empty. Relative
+/// entries are invalid per spec and skipped. Every directory
+/// returned is probed synchronously during OPEN FILE playback —
+/// stat'ed for a desktop entry, scanned for one, and read for
+/// `mimeapps.list` — so the honoured entries are bounded
+/// ([`XDG_DIRS_MAX_DIRS`] unique, [`XDG_DIRS_MAX_ENTRIES`]
+/// scanned): a huge list value must not stall playback probing
+/// dir after dir. Entries past the caps are dropped (the
+/// association simply is not found there, the same verdict as
+/// the entry being absent); duplicate entries — real values
+/// repeat the per-user and system dirs — never change a
+/// first-match verdict, so they are dropped without consuming
+/// the unique budget.
+#[cfg(target_os = "linux")]
+fn xdg_dirs_from(
+    home_dir: Option<std::path::PathBuf>,
+    list: Option<&std::ffi::OsStr>,
+    defaults: &[&str],
+) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(dir) = home_dir {
+        dirs.push(dir);
+    }
+    match list {
+        Some(value) if !value.is_empty() => {
+            let mut added = 0;
+            for dir in std::env::split_paths(value).take(XDG_DIRS_MAX_ENTRIES) {
+                if added >= XDG_DIRS_MAX_DIRS {
+                    break;
+                }
+                if dir.is_absolute() && !dirs.contains(&dir) {
+                    dirs.push(dir);
+                    added += 1;
+                }
+            }
+        }
+        _ => {
+            for default in defaults {
+                let dir = std::path::PathBuf::from(default);
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+        }
+    }
+    dirs
+}
+
 /// XDG data directories in association precedence order
 /// (`$XDG_DATA_HOME`, then `$XDG_DATA_DIRS`), spec defaults when
 /// unset; relative entries are invalid per spec and skipped.
 #[cfg(target_os = "linux")]
 fn xdg_data_dirs() -> Vec<std::path::PathBuf> {
-    let mut dirs = Vec::new();
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -1376,19 +1441,11 @@ fn xdg_data_dirs() -> Vec<std::path::PathBuf> {
                 .map(|home| std::path::PathBuf::from(home).join(".local/share"))
                 .filter(|p| p.is_absolute())
         });
-    if let Some(dir) = data_home {
-        dirs.push(dir);
-    }
-    match std::env::var_os("XDG_DATA_DIRS") {
-        Some(value) if !value.is_empty() => {
-            dirs.extend(std::env::split_paths(&value).filter(|p| p.is_absolute()));
-        }
-        _ => {
-            dirs.push(std::path::PathBuf::from("/usr/local/share"));
-            dirs.push(std::path::PathBuf::from("/usr/share"));
-        }
-    }
-    dirs
+    xdg_dirs_from(
+        data_home,
+        std::env::var_os("XDG_DATA_DIRS").as_deref(),
+        &["/usr/local/share", "/usr/share"],
+    )
 }
 
 /// XDG config directories in association precedence order
@@ -1397,7 +1454,6 @@ fn xdg_data_dirs() -> Vec<std::path::PathBuf> {
 /// skipped.
 #[cfg(target_os = "linux")]
 fn xdg_config_dirs() -> Vec<std::path::PathBuf> {
-    let mut dirs = Vec::new();
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -1406,36 +1462,56 @@ fn xdg_config_dirs() -> Vec<std::path::PathBuf> {
                 .map(|home| std::path::PathBuf::from(home).join(".config"))
                 .filter(|p| p.is_absolute())
         });
-    if let Some(dir) = config_home {
-        dirs.push(dir);
-    }
-    match std::env::var_os("XDG_CONFIG_DIRS") {
-        Some(value) if !value.is_empty() => {
-            dirs.extend(std::env::split_paths(&value).filter(|p| p.is_absolute()));
+    xdg_dirs_from(
+        config_home,
+        std::env::var_os("XDG_CONFIG_DIRS").as_deref(),
+        &["/etc/xdg"],
+    )
+}
+
+/// Upper bound on desktop-specific `mimeapps.list` prefixes
+/// honoured from `$XDG_CURRENT_DESKTOP`. Real values name one
+/// desktop, occasionally two (`ubuntu:GNOME`); each prefix
+/// multiplies the files probed per directory, so 16 is generous
+/// headroom.
+#[cfg(target_os = "linux")]
+const DESKTOP_PREFIXES_MAX: usize = 16;
+
+/// Desktop-specific `mimeapps.list` prefixes from an
+/// `$XDG_CURRENT_DESKTOP` value (`gnome-`, `kde-`, …), in
+/// listed order, duplicates dropped. Anything that could
+/// escape the directory it prefixes a file in is skipped rather
+/// than joined into a path, and the honoured prefixes are
+/// bounded ([`DESKTOP_PREFIXES_MAX`]) so a huge value cannot
+/// multiply the association lookup's file probes without end.
+#[cfg(target_os = "linux")]
+fn desktop_prefixes_from(value: &str) -> Vec<String> {
+    let mut prefixes: Vec<String> = Vec::new();
+    for desktop in value.split(':').take(XDG_DIRS_MAX_ENTRIES) {
+        if prefixes.len() >= DESKTOP_PREFIXES_MAX {
+            break;
         }
-        _ => dirs.push(std::path::PathBuf::from("/etc/xdg")),
+        let desktop = desktop.trim().to_ascii_lowercase();
+        if desktop.is_empty()
+            || !desktop
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            continue;
+        }
+        let prefix = format!("{desktop}-");
+        if !prefixes.contains(&prefix) {
+            prefixes.push(prefix);
+        }
     }
-    dirs
+    prefixes
 }
 
 /// Desktop-specific `mimeapps.list` prefixes from
-/// `$XDG_CURRENT_DESKTOP` (`gnome-`, `kde-`, …), in listed
-/// order. Anything that could escape the directory it prefixes
-/// a file in is skipped rather than joined into a path.
+/// `$XDG_CURRENT_DESKTOP`; see [`desktop_prefixes_from`].
 #[cfg(target_os = "linux")]
 fn current_desktop_prefixes() -> Vec<String> {
-    std::env::var("XDG_CURRENT_DESKTOP")
-        .unwrap_or_default()
-        .split(':')
-        .map(|desktop| desktop.trim().to_ascii_lowercase())
-        .filter(|desktop| {
-            !desktop.is_empty()
-                && desktop
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        })
-        .map(|desktop| format!("{desktop}-"))
-        .collect()
+    desktop_prefixes_from(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default())
 }
 
 /// `mimeapps.list` files in the precedence order `xdg-mime`
@@ -1470,25 +1546,30 @@ fn mimeapps_list_files(
 /// path cannot block the open/read indefinitely or stream
 /// without end (a FIFO reports metadata length 0, so a length
 /// check alone does not stop it), and an oversized entry is
-/// declined/skipped instead of loaded whole. The cap is
-/// re-checked on the bytes actually read, so a file growing
-/// between the metadata check and the read still declines.
-/// Non-UTF-8 declines like the plain `read_to_string` this
-/// replaces.
+/// declined/skipped instead of loaded whole. The open is
+/// non-blocking and the opened fd is judged regular/within-cap
+/// before any byte is read, so an entry swapped for a FIFO or
+/// device (or a symlink to one) between any earlier check and
+/// this open cannot park playback in a blocking open — judging
+/// the path's metadata first and opening after left exactly
+/// that window. The cap is also re-checked on the bytes
+/// actually read, so a file growing after the fd check still
+/// declines. Non-UTF-8 declines like the plain
+/// `read_to_string` this replaces.
 #[cfg(target_os = "linux")]
 fn read_desktop_association_text(path: &std::path::Path) -> Option<String> {
     use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     const MAX_FILE_BYTES: u64 = 1_000_000;
-    let metadata = std::fs::metadata(path).ok()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).custom_flags(libc::O_NONBLOCK);
+    let file = opts.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
         return None;
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return None;
     }
@@ -5510,6 +5591,184 @@ mod tests {
             vec!["good.desktop".to_string()]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: the bounded association read judged
+    /// regular-file/size from path metadata and only then opened
+    /// the path with a plain blocking open, so an entry swapped
+    /// for a FIFO (or a symlink to one) between the check and the
+    /// open parked OPEN FILE playback in the open forever — the
+    /// metadata check cannot close that window, only a
+    /// non-blocking open judged on the opened fd can. Flip the
+    /// entry symlink between a regular file and a FIFO while
+    /// readers hammer it; every read must answer (contents or
+    /// decline) instead of parking.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_association_read_survives_fifo_swap() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-desktop-fifo-swap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let regular = dir.join("real.desktop");
+        std::fs::write(&regular, "[Desktop Entry]\n").unwrap();
+        let fifo = dir.join("fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        let entry = dir.join("entry.desktop");
+        std::os::unix::fs::symlink(&regular, &entry).unwrap();
+
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let flipper = {
+            let done = done.clone();
+            let dir = dir.clone();
+            let entry = entry.clone();
+            let regular = regular.clone();
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                let staging = dir.join("staging-link");
+                let mut to_fifo = true;
+                while !done.load(Ordering::Relaxed) {
+                    let _ = std::fs::remove_file(&staging);
+                    let target = if to_fifo { &fifo } else { &regular };
+                    if std::os::unix::fs::symlink(target, &staging).is_ok() {
+                        let _ = std::fs::rename(&staging, &entry);
+                    }
+                    to_fifo = !to_fifo;
+                }
+            })
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let readers: Vec<_> = (0..8)
+            .map(|_| {
+                let tx = tx.clone();
+                let entry = entry.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..5_000 {
+                        match read_desktop_association_text(&entry) {
+                            Some(text) => assert_eq!(text, "[Desktop Entry]\n"),
+                            None => {}
+                        }
+                    }
+                    let _ = tx.send(());
+                })
+            })
+            .collect();
+        drop(tx);
+        let mut finished = 0;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while finished < readers.len() {
+            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                Ok(()) => finished += 1,
+                Err(_) => break,
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        let _ = flipper.join();
+        assert_eq!(
+            finished,
+            readers.len(),
+            "association read parked on a swapped-in FIFO ({finished}/{} readers finished)",
+            readers.len()
+        );
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: `$XDG_DATA_DIRS` was honoured without bound,
+    /// so a huge value made every association lookup stat (and
+    /// scan) thousands of directories during OPEN FILE playback.
+    /// The honoured entries are capped at a generous bound with
+    /// duplicates dropped, precedence and the per-user data home
+    /// preserved; a normal value is unchanged.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_xdg_data_dirs_are_bounded() {
+        let home = std::path::PathBuf::from("/home/u/.local/share");
+        let mut entries: Vec<String> = vec![home.display().to_string()];
+        entries.extend((0..5_000).map(|i| format!("/data/{i}")));
+        entries.push("/data/0".to_string());
+        entries.push("relative/dir".to_string());
+        let value = std::ffi::OsString::from(entries.join(":"));
+        let dirs = xdg_dirs_from(Some(home.clone()), Some(&value), &[]);
+        assert_eq!(dirs.first(), Some(&home), "data home keeps precedence");
+        assert_eq!(
+            dirs.len(),
+            1 + XDG_DIRS_MAX_DIRS,
+            "honoured XDG dirs unbounded: {} dirs",
+            dirs.len()
+        );
+        assert_eq!(
+            dirs.iter().filter(|d| *d == &home).count(),
+            1,
+            "duplicate dirs must be dropped"
+        );
+        // The earliest entries win the budget, in listed order;
+        // the duplicate of the data home consumed none of it.
+        assert_eq!(dirs[1], std::path::PathBuf::from("/data/0"));
+        assert_eq!(
+            dirs[XDG_DIRS_MAX_DIRS],
+            std::path::PathBuf::from(format!("/data/{}", XDG_DIRS_MAX_DIRS - 1))
+        );
+        // A duplicate flood cannot consume the scan either: the
+        // first unique dir after thousands of repeats is past
+        // the scanned-entries bound and is not honoured.
+        let mut flood: Vec<String> = vec!["/data/dup".to_string(); XDG_DIRS_MAX_ENTRIES + 10];
+        flood.push("/data/late".to_string());
+        let flood = std::ffi::OsString::from(flood.join(":"));
+        let dirs = xdg_dirs_from(None, Some(&flood), &[]);
+        assert_eq!(dirs, vec![std::path::PathBuf::from("/data/dup")]);
+        // Normal values are unchanged, defaults included.
+        let normal = std::ffi::OsString::from("/usr/local/share:/usr/share");
+        assert_eq!(
+            xdg_dirs_from(Some(home.clone()), Some(&normal), &[]),
+            vec![
+                home.clone(),
+                std::path::PathBuf::from("/usr/local/share"),
+                std::path::PathBuf::from("/usr/share"),
+            ]
+        );
+        assert_eq!(
+            xdg_dirs_from(
+                Some(home.clone()),
+                None,
+                &["/usr/local/share", "/usr/share"]
+            ),
+            vec![
+                home,
+                std::path::PathBuf::from("/usr/local/share"),
+                std::path::PathBuf::from("/usr/share"),
+            ]
+        );
+    }
+
+    /// Regression, same lookup: `$XDG_CURRENT_DESKTOP` prefixes
+    /// were honoured without bound, and each prefix multiplies
+    /// the `mimeapps.list` files probed per directory, so a huge
+    /// value multiplied the lookup's probes without end.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_prefixes_are_bounded() {
+        let value = (0..5_000)
+            .map(|i| format!("desktop{i}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let prefixes = desktop_prefixes_from(&value);
+        assert_eq!(prefixes.len(), DESKTOP_PREFIXES_MAX);
+        assert_eq!(prefixes[0], "desktop0-");
+        // Normal values are unchanged: order kept, case folded,
+        // duplicates and path-shaped names dropped.
+        assert_eq!(
+            desktop_prefixes_from("ubuntu:GNOME:gnome:../escape:"),
+            vec!["ubuntu-".to_string(), "gnome-".to_string()]
+        );
+        assert!(desktop_prefixes_from("").is_empty());
     }
 
     /// Field codes expand only outside quotes: a quoted code
