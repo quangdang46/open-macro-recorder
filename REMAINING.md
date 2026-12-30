@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  a74229e2, targeted green `-j1` flock on merged head:
+  ui theme_file/ras_capture_tool/gtk/kde 6/0 under Xvfb;
+  both slices fail-first): GTK/KDE theme config files
+  (gtk settings.ini, kdeglobals) were read unbounded on
+  startup and every theme-refresh tick, so a huge/corrupt
+  file loaded whole and a FIFO/device at the config path
+  could block or stream forever; reads are now capped at
+  256 KiB, non-regular files read as absent, truncated
+  final line dropped, non-UTF-8 decoded lossily. The RAS
+  connection-list tool capture drained stdout concurrently
+  but retained every byte, so a spewing wrapper could OOM
+  the app; retention is now capped at 256 KiB while
+  draining/discarding continues past the cap. Residuals:
+  theme key beyond 256 KiB missed, drain thread may churn
+  on a spewing grandchild, ui_font system font read
+  unbounded (fixed paths), real Windows/DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   ad00c02c + b9628fee, targeted green `-j1` flock on
   merged head: engine macro_path 25/0, ui gsettings_
   2/0 under Xvfb; both slices fail-first): the Linux
