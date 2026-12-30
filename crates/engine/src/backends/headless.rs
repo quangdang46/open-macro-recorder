@@ -1518,6 +1518,20 @@ const XDG_DIRS_MAX_DIRS: usize = 64;
 #[cfg(target_os = "linux")]
 const XDG_DIRS_MAX_ENTRIES: usize = 4096;
 
+/// Identity (`st_dev`, `st_ino`) of the directory or file
+/// `path` resolves to, following symlinks; `None` when it
+/// cannot be stat'ed (missing, dangling link, inaccessible
+/// parent). Two paths with one identity are aliases of the
+/// same directory — a symlinked XDG dir, a bind mount, an
+/// `applications/` linked from another data dir — so probing
+/// both can only repeat the first probe's verdict.
+#[cfg(target_os = "linux")]
+fn path_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
 /// Assemble an XDG directory list in precedence order: the
 /// per-user directory first (always retained, however long the
 /// list), then the honoured entries of the colon list, or the
@@ -1533,7 +1547,15 @@ const XDG_DIRS_MAX_ENTRIES: usize = 4096;
 /// the entry being absent); duplicate entries — real values
 /// repeat the per-user and system dirs — never change a
 /// first-match verdict, so they are dropped without consuming
-/// the unique budget.
+/// the unique budget. The same goes for symlink/bind-mount
+/// aliases of a directory already listed (see
+/// [`path_identity`]): kept, each alias re-scanned the same
+/// `applications/` and re-probed the same `mimeapps.list`
+/// files, charging the shared scan budget per alias until a
+/// scan-only entry in a later, distinct directory dropped
+/// out. The first occurrence keeps its precedence; a
+/// directory that cannot be stat'ed has no identity to alias
+/// and is kept as before.
 #[cfg(target_os = "linux")]
 fn xdg_dirs_from(
     home_dir: Option<std::path::PathBuf>,
@@ -1541,9 +1563,26 @@ fn xdg_dirs_from(
     defaults: &[&str],
 ) -> Vec<std::path::PathBuf> {
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    let mut seen_identities: std::collections::HashSet<(u64, u64)> =
+        std::collections::HashSet::new();
     if let Some(dir) = home_dir {
+        if let Some(identity) = path_identity(&dir) {
+            seen_identities.insert(identity);
+        }
         dirs.push(dir);
     }
+    // Whether `dir` is a repeat — exact, or an alias of a
+    // directory already kept. Exact repeats are judged first,
+    // without a stat, so a duplicate flood costs no probes.
+    let mut is_repeat = |dir: &std::path::Path, dirs: &[std::path::PathBuf]| {
+        if dirs.iter().any(|kept| kept == dir) {
+            return true;
+        }
+        match path_identity(dir) {
+            Some(identity) => !seen_identities.insert(identity),
+            None => false,
+        }
+    };
     match list {
         Some(value) if !value.is_empty() => {
             let mut added = 0;
@@ -1551,7 +1590,7 @@ fn xdg_dirs_from(
                 if added >= XDG_DIRS_MAX_DIRS {
                     break;
                 }
-                if dir.is_absolute() && !dirs.contains(&dir) {
+                if dir.is_absolute() && !is_repeat(&dir, &dirs) {
                     dirs.push(dir);
                     added += 1;
                 }
@@ -1560,7 +1599,7 @@ fn xdg_dirs_from(
         _ => {
             for default in defaults {
                 let dir = std::path::PathBuf::from(default);
-                if !dirs.contains(&dir) {
+                if !is_repeat(&dir, &dirs) {
                     dirs.push(dir);
                 }
             }
@@ -1658,7 +1697,14 @@ fn current_desktop_prefixes() -> Vec<String> {
 /// `mimeapps.list` files in the precedence order `xdg-mime`
 /// reads them: each config directory (desktop-specific file
 /// before the plain one), then each data directory's
-/// `applications/` subdirectory the same way.
+/// `applications/` subdirectory the same way. A directory
+/// already listed — the same path, or a symlink/bind-mount
+/// alias of it (a config directory that is also a data
+/// directory's `applications/`, an aliased config dir) — is
+/// probed once, at its first occurrence: its files are the
+/// same files, so a repeat could only re-probe them (the
+/// reads themselves already dedupe by file identity; this
+/// keeps the per-prefix open probes from multiplying too).
 #[cfg(target_os = "linux")]
 fn mimeapps_list_files(
     config_dirs: &[std::path::PathBuf],
@@ -1666,7 +1712,19 @@ fn mimeapps_list_files(
     desktop_prefixes: &[String],
 ) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
+    let mut seen_dirs: Vec<std::path::PathBuf> = Vec::new();
+    let mut seen_identities: std::collections::HashSet<(u64, u64)> =
+        std::collections::HashSet::new();
     let mut push_dir = |dir: &std::path::Path| {
+        if seen_dirs.iter().any(|seen| seen == dir) {
+            return;
+        }
+        if let Some(identity) = path_identity(dir) {
+            if !seen_identities.insert(identity) {
+                return;
+            }
+        }
+        seen_dirs.push(dir.to_path_buf());
         for prefix in desktop_prefixes {
             files.push(dir.join(format!("{prefix}mimeapps.list")));
         }
@@ -1923,7 +1981,15 @@ fn find_desktop_file(id: &str, data_dirs: &[std::path::PathBuf]) -> Option<std::
 
 /// [`find_desktop_file`] against a caller-owned remaining
 /// scan `budget`, so one resolution trying several candidate
-/// IDs shares a single allowance across all of them.
+/// IDs shares a single allowance across all of them. A root
+/// that is an alias of one already tried in this lookup —
+/// an aliased data directory, or an `applications/` (or
+/// `applnk/`) linked from another data dir — is skipped:
+/// its direct entry and scan verdicts are the first root's,
+/// and re-scanning it charged the shared budget again per
+/// alias, starving scan-only entries in later, distinct
+/// directories. First-match precedence is unchanged, as the
+/// entry is reported through the first root naming it.
 #[cfg(target_os = "linux")]
 fn find_desktop_file_with_budget(
     id: &str,
@@ -1933,9 +1999,15 @@ fn find_desktop_file_with_budget(
     if !id.ends_with(".desktop") || id.contains('/') || id.contains('\\') {
         return None;
     }
+    let mut seen_roots: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
     for dir in data_dirs {
         for subdir in ["applications", "applnk"] {
             let root = dir.join(subdir);
+            if let Some(identity) = path_identity(&root) {
+                if !seen_roots.insert(identity) {
+                    continue;
+                }
+            }
             let direct = root.join(id);
             if direct.is_file() {
                 return Some(direct);
@@ -5661,6 +5733,129 @@ mod tests {
         assert_eq!(
             desktop_candidate_paths(&flood, &data_dirs, DESKTOP_FILE_SCAN_MAX_ENTRIES),
             vec![direct]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: XDG directory lists were deduplicated by path
+    /// string only, so symlink aliases of one data/config
+    /// directory (a symlinked `$XDG_DATA_HOME` repeated in
+    /// `$XDG_DATA_DIRS`, `/usr/share` reached through a link, an
+    /// `applications/` subdirectory linked from another data
+    /// dir) each re-probed the same directory: the same
+    /// `applications/` was re-scanned per alias, charging the
+    /// shared scan budget again each time until a scan-only
+    /// entry in a later, distinct directory dropped out to the
+    /// `xdg-open` fallback (dropping the macro's arguments),
+    /// and the same `mimeapps.list` files were re-probed per
+    /// alias. Aliases of one directory now resolve once, at
+    /// their first (highest-precedence) occurrence; an entry
+    /// reached only through an alias still resolves.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_xdg_dir_aliases_do_not_multiply_association_probes() {
+        let dir =
+            std::env::temp_dir().join(format!("openrecorder-xdg-dir-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let share = dir.join("share");
+        let apps = share.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        for i in 0..8 {
+            std::fs::File::create(apps.join(format!("filler-{i}"))).unwrap();
+        }
+        let direct = apps.join("direct.desktop");
+        std::fs::write(&direct, b"[Desktop Entry]\n").unwrap();
+        let alias1 = dir.join("alias1");
+        let alias2 = dir.join("alias2");
+        std::os::unix::fs::symlink(&share, &alias1).unwrap();
+        std::os::unix::fs::symlink(&share, &alias2).unwrap();
+        // A distinct data dir whose `applications/` is the same
+        // directory as `share/applications`.
+        let subalias = dir.join("subalias");
+        std::fs::create_dir_all(&subalias).unwrap();
+        std::os::unix::fs::symlink(&apps, subalias.join("applications")).unwrap();
+        let other = dir.join("other");
+        let nested = other.join("applications/foo/bar.desktop");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, b"[Desktop Entry]\n").unwrap();
+
+        // The directory list keeps the first occurrence of an
+        // aliased directory, in precedence order, and an alias
+        // consumes none of the honoured-dirs budget.
+        let value = std::ffi::OsString::from(format!(
+            "{}:{}:{}:{}",
+            alias1.display(),
+            other.display(),
+            alias2.display(),
+            subalias.display()
+        ));
+        assert_eq!(
+            xdg_dirs_from(Some(share.clone()), Some(&value), &[]),
+            vec![share.clone(), other.clone(), subalias.clone()]
+        );
+        let mut entries: Vec<String> = vec![alias1.display().to_string()];
+        entries.extend((0..XDG_DIRS_MAX_DIRS).map(|i| format!("/data/{i}")));
+        let dirs = xdg_dirs_from(
+            Some(share.clone()),
+            Some(&std::ffi::OsString::from(entries.join(":"))),
+            &[],
+        );
+        assert_eq!(dirs.len(), 1 + XDG_DIRS_MAX_DIRS);
+        assert_eq!(
+            dirs[XDG_DIRS_MAX_DIRS],
+            std::path::PathBuf::from(format!("/data/{}", XDG_DIRS_MAX_DIRS - 1))
+        );
+
+        // One scan of `share/applications` examines 9 entries
+        // and the nested lookup in `other` 2 more, so a budget
+        // of 20 reaches it only if the three alias roots do
+        // not each re-scan (and re-charge) the same directory.
+        let data_dirs = vec![
+            share.clone(),
+            alias1.clone(),
+            alias2.clone(),
+            subalias.clone(),
+            other.clone(),
+        ];
+        let mut budget = 20;
+        assert_eq!(
+            find_desktop_file_with_budget("foo-bar.desktop", &data_dirs, &mut budget),
+            Some(nested)
+        );
+        // First-match precedence is unchanged: the entry is
+        // reported through the first directory naming it, and
+        // an entry reached only through an alias still
+        // resolves through that alias.
+        assert_eq!(
+            find_desktop_file("direct.desktop", &data_dirs),
+            Some(direct)
+        );
+        assert_eq!(
+            find_desktop_file("direct.desktop", std::slice::from_ref(&alias1)),
+            Some(alias1.join("applications/direct.desktop"))
+        );
+
+        // The same for `mimeapps.list` probes: a config alias,
+        // and a data dir whose `applications/` is the config
+        // directory, name the same files as the config dir
+        // itself and are probed once.
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let config_alias = dir.join("config-alias");
+        std::os::unix::fs::symlink(&config, &config_alias).unwrap();
+        let cfg_data = dir.join("cfg-data");
+        std::fs::create_dir_all(&cfg_data).unwrap();
+        std::os::unix::fs::symlink(&config, cfg_data.join("applications")).unwrap();
+        assert_eq!(
+            mimeapps_list_files(
+                &[config.clone(), config_alias],
+                &[cfg_data],
+                &["gnome-".to_string()],
+            ),
+            vec![
+                config.join("gnome-mimeapps.list"),
+                config.join("mimeapps.list"),
+            ]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
