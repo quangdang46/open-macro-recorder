@@ -198,12 +198,41 @@ fn resolve_dotnet_exe(
     "dotnet".to_string()
 }
 
+/// Upper bound on unique `PATH` directories probed by one
+/// `dotnet` lookup, mirroring the OPEN FILE program search
+/// (`bounded_path_dirs` in the headless backend, Linux-only
+/// there; this lookup runs on every platform, so the bound is
+/// kept local). Real values hold a handful of entries (a few
+/// dozen with every toolchain manager installed); 256 is
+/// generous headroom.
+const PATH_SEARCH_MAX_DIRS: usize = 256;
+
+/// Upper bound on total `PATH` entries scanned (duplicates
+/// included) by one `dotnet` lookup, so a duplicate flood
+/// cannot stall the scan itself. Mirrors the OPEN FILE bound.
+const PATH_SEARCH_MAX_ENTRIES: usize = 4096;
+
 /// Find `name` on `PATH`, returning an absolute path. Relative
 /// (and empty, i.e. current-directory) entries are pinned against
 /// `cwd` — the recorder's working directory at resolution time —
 /// instead of being reinterpreted by each phase child. Entries
 /// that name a directory or a non-executable file are skipped
 /// rather than stopping the search with a spawn error.
+///
+/// Every directory probed is stat'ed synchronously on the
+/// playback thread, once per `RUN CSHARP`, so the search is
+/// bounded like the OPEN FILE one ([`PATH_SEARCH_MAX_DIRS`]
+/// unique dirs probed, [`PATH_SEARCH_MAX_ENTRIES`] entries
+/// scanned): a huge `PATH` must not stall playback probing dir
+/// after dir. Entries past the caps are dropped (the
+/// executable simply is not found there, the same verdict as
+/// it being absent — never a different executable, and the
+/// standard-location fallback still applies); duplicate
+/// entries — real `PATH` values repeat dirs — never change a
+/// first-match verdict, so they are dropped without consuming
+/// the unique budget. Relative and empty entries keep their
+/// `PATH` meaning and order, exactly as the shell resolves
+/// them; only exact duplicates are dropped.
 fn search_path(
     name: &str,
     path_var: Option<&std::ffi::OsStr>,
@@ -219,7 +248,15 @@ fn search_path(
     #[cfg(not(windows))]
     let file_name = name.to_string();
     let path_var = path_var?;
-    for dir in std::env::split_paths(path_var) {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for dir in std::env::split_paths(path_var).take(PATH_SEARCH_MAX_ENTRIES) {
+        if seen.len() >= PATH_SEARCH_MAX_DIRS {
+            break;
+        }
+        if seen.contains(&dir) {
+            continue;
+        }
+        seen.push(dir.clone());
         let base = if dir.as_os_str().is_empty() {
             cwd.to_path_buf()
         } else if dir.is_absolute() {
@@ -4075,6 +4112,80 @@ mod tests {
             &|p: &Path| p == standard,
         );
         assert_eq!(found, "dotnet-custom");
+    }
+
+    #[test]
+    fn dotnet_path_search_is_bounded() {
+        // Regression: `search_path` stat'ed every `PATH` entry
+        // without bound, so a huge or duplicate-flooded `PATH`
+        // stalled every `RUN CSHARP` probing dir after dir. The
+        // honoured entries are capped like the OPEN FILE search
+        // (256 unique dirs probed, 4096 entries scanned): a
+        // `dotnet` only reachable past the caps reads as not
+        // found, the same verdict as it being absent, while
+        // normal values keep first-match order, duplicates do
+        // not consume the unique budget, and empty/relative
+        // entries keep their meaning.
+        use std::cell::Cell;
+        let cwd = PathBuf::from("/work");
+        let exe_name = if cfg!(windows) {
+            "dotnet.exe"
+        } else {
+            "dotnet"
+        };
+        let in_path = PathBuf::from("/opt/tools").join(exe_name);
+        let resolve_counting = |entries: &[String]| {
+            let probes = Cell::new(0usize);
+            let path_var = std::env::join_paths(entries.iter()).unwrap();
+            let found = resolve_dotnet_exe(None, Some(&path_var), &[], &cwd, &|p: &Path| {
+                probes.set(probes.get() + 1);
+                p == in_path
+            });
+            (found, probes.get())
+        };
+
+        // Past the unique-dir cap the executable is not found
+        // and probing stops at the cap.
+        let mut entries: Vec<String> = (0..PATH_SEARCH_MAX_DIRS + 44)
+            .map(|i| format!("/nonexistent-omr-{i}"))
+            .collect();
+        entries.push("/opt/tools".to_string());
+        let (found, probes) = resolve_counting(&entries);
+        assert_eq!(found, "dotnet", "unique-dir cap not honoured");
+        assert_eq!(
+            probes, PATH_SEARCH_MAX_DIRS,
+            "probed past the unique-dir cap"
+        );
+
+        // A duplicate flood cannot consume the scan either: the
+        // real dir after thousands of repeats is past the
+        // scanned-entries bound, and the repeats are probed
+        // only once.
+        let mut entries = vec!["/nonexistent-omr-dup".to_string(); PATH_SEARCH_MAX_ENTRIES + 904];
+        entries.push("/opt/tools".to_string());
+        let (found, probes) = resolve_counting(&entries);
+        assert_eq!(found, "dotnet", "duplicate flood not bounded");
+        assert_eq!(probes, 1, "duplicate entries re-probed");
+
+        // Duplicates within the scanned bound do not consume
+        // the unique budget, and a normal search still resolves.
+        let mut entries = vec!["/nonexistent-omr-dup".to_string(); PATH_SEARCH_MAX_DIRS + 44];
+        entries.push("/opt/tools".to_string());
+        let (found, probes) = resolve_counting(&entries);
+        assert_eq!(found, in_path.to_string_lossy());
+        assert_eq!(probes, 2, "duplicate entries re-probed");
+
+        // Empty and relative entries keep their `PATH` meaning
+        // and order (empty is the cwd, relative is pinned
+        // against it); only exact duplicates are dropped, so
+        // each is probed once before the match.
+        let entries: Vec<String> = ["", "", "bin", "bin", "/opt/tools"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (found, probes) = resolve_counting(&entries);
+        assert_eq!(found, in_path.to_string_lossy());
+        assert_eq!(probes, 3, "empty/relative duplicates re-probed");
     }
 
     #[test]
