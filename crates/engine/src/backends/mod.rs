@@ -867,14 +867,30 @@ pub(crate) fn spawn_open_file_program_detached(
 /// should interpret after an ENOEXEC exec failure: no `#!` line
 /// (a shebang script's ENOEXEC means a bad interpreter line the
 /// shell cannot fix either) and no NUL byte in its head (a
-/// binary). Mirrors the Linux arm's gate of the same name.
+/// binary). Mirrors the Linux arm's gate of the same name,
+/// including its non-regular-file bound: the spawn that just
+/// failed ENOEXEC confirms a regular executable first, but the
+/// program can be swapped between that spawn and this probe — a
+/// sync tool or cleanup replacing it mid-launch — and a plain
+/// blocking open of a swapped-in FIFO/device (or a symlink to
+/// one) would park playback forever, with no stop flag polled
+/// here. The open is non-blocking so even a swap landing
+/// between any metadata check and the open cannot park it, and
+/// the opened fd is judged regular before any byte is read. A
+/// symlink to a regular file still qualifies, as before.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn needs_shell_interpreter(program: &str) -> bool {
     use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(program) else {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).custom_flags(libc::O_NONBLOCK);
+    let Ok(mut file) = opts.open(program) else {
         return false;
     };
+    if !file.metadata().is_ok_and(|md| md.is_file()) {
+        return false;
+    }
     let mut head = [0u8; 8192];
     let Ok(n) = file.read(&mut head) else {
         return false;
@@ -976,6 +992,59 @@ mod tests {
             pixel_rgb_from_located_capture(&cap(10, 20, vec![0x12, 0x34]), 10, 20),
             None
         );
+    }
+
+    /// Regression (macOS copy of the Linux probe fixed in
+    /// headless.rs): this `needs_shell_interpreter` opened the
+    /// program with a plain blocking `File::open` and no
+    /// regular-file check. The spawn that just failed ENOEXEC
+    /// confirms a regular executable first, but a program swapped
+    /// for a FIFO or device between that spawn and this probe —
+    /// a sync tool or cleanup replacing the file mid-launch —
+    /// parked playback in the open forever, with no stop flag
+    /// polled on that path. A non-regular program must decline
+    /// at once, like a missing or unreadable one, while regular
+    /// scripts keep their verdicts. Compiled on every unix so
+    /// Linux CI exercises the macOS probe.
+    #[cfg(unix)]
+    #[test]
+    fn shell_interpreter_probe_declines_non_regular_program() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-macos-shell-probe-non-regular-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fifo = dir.join("swapped-in-fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o755) }, 0);
+        assert!(
+            !needs_shell_interpreter(fifo.to_str().unwrap()),
+            "FIFO program must decline instead of blocking the open"
+        );
+        let device = dir.join("device-link");
+        std::os::unix::fs::symlink("/dev/zero", &device).unwrap();
+        assert!(
+            !needs_shell_interpreter(device.to_str().unwrap()),
+            "device program must decline instead of being read"
+        );
+
+        // Regular files keep the probe's verdicts.
+        let script = dir.join("no-shebang");
+        std::fs::write(&script, "echo hi\n").unwrap();
+        assert!(needs_shell_interpreter(script.to_str().unwrap()));
+        let shebang = dir.join("with-shebang");
+        std::fs::write(&shebang, "#!/bin/sh\necho hi\n").unwrap();
+        assert!(!needs_shell_interpreter(shebang.to_str().unwrap()));
+        let binary = dir.join("binary");
+        std::fs::write(&binary, b"\x7fELF\0\0\0\0").unwrap();
+        assert!(!needs_shell_interpreter(binary.to_str().unwrap()));
+        assert!(!needs_shell_interpreter(
+            dir.join("missing").to_str().unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
