@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  8c9b21fb, targeted green `-j1` flock on merged head:
+  engine shell-interpreter probe 1/0, ui handoff_verdict
+  2/0 under Xvfb; engine slice fail-first runtime hang,
+  ui slice fail-first compile): the OPEN FILE
+  shell-interpreter probe opened the program blocking
+  with no file-type check, so a program swapped for a
+  FIFO/device between the regular-file check and the
+  probe hung playback forever (elevated path: before
+  pkexec, so no admin prompt either); the probe now
+  opens non-blocking and requires a regular file on
+  the opened fd. The elevated-relaunch handoff relay
+  (powershell/osascript/pkexec) waited unbounded on
+  the helper with inherited stdio, so a wedged helper
+  left HANDOFF_IN_FLIGHT set forever and every later
+  Restart-as-administrator/Bind-hotkeys click was
+  silently ignored; the relay now polls with a
+  generous 300s bound (covers the auth prompt), then
+  kills with bounded reap and reports failure, and
+  the helper spawns null-stdio. Residuals: macOS
+  copy of the probe bug (backends/mod.rs
+  needs_shell_interpreter), find_desktop_file_in
+  unbounded breadth, real UAC/osascript/pkexec and
+  Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   76cce229, targeted green `-j1` flock on merged head:
   engine in_place_backup 2/0, ui launchctl 1/0 under
   Xvfb; both slices fail-first): the in-place rollback
