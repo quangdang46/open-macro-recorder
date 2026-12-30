@@ -377,6 +377,20 @@ fn fold_bundle_name(name: &str) -> String {
     folded
 }
 
+/// Upper bound on unique `PATH` directories probed by
+/// [`macos_resolve_bare_name`]. Real values hold a handful of
+/// entries (a few dozen with every toolchain manager
+/// installed); 256 is generous headroom, matching the Linux
+/// `OPEN FILE` and `RUN CSHARP` dotnet search budgets.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_PATH_SEARCH_MAX_DIRS: usize = 256;
+
+/// Upper bound on total `PATH` entries scanned (duplicates
+/// included) by [`macos_resolve_bare_name`], so a duplicate
+/// flood cannot stall the scan itself.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_PATH_SEARCH_MAX_ENTRIES: usize = 4096;
+
 /// Resolve a bare-name macOS `OPEN FILE` target (no `/`, e.g.
 /// `python3` or `Safari`) to an absolute path, or `None` to hand
 /// the name to `/usr/bin/open` verbatim as before. `open` does no
@@ -396,7 +410,15 @@ fn fold_bundle_name(name: &str) -> String {
 /// unless a literal file of that spelling sits in the working
 /// directory. Relative (and empty) `PATH` entries are pinned
 /// against `cwd`, and a non-executable `PATH` match does not stop
-/// the search. The bundle lookup is case-insensitive on a
+/// the search. The `PATH` search is bounded
+/// ([`MACOS_PATH_SEARCH_MAX_DIRS`] unique dirs probed,
+/// [`MACOS_PATH_SEARCH_MAX_ENTRIES`] entries scanned, duplicates
+/// dropped without consuming the unique budget) like the Linux
+/// `OPEN FILE` searches, so a huge or duplicate-flooded `PATH`
+/// cannot stall playback probing dir after dir; entries past
+/// the caps read as not found via `PATH`, never as a different
+/// program, and the fixed `extra_bin_dirs` still apply. The
+/// bundle lookup is case-insensitive on a
 /// case-sensitive volume too (`safari` finds `Safari.app`): an
 /// exact-case bundle anywhere in `app_dirs` wins first, then the
 /// first folder holding exactly one case variant supplies it;
@@ -428,20 +450,41 @@ pub(crate) fn macos_resolve_bare_name(
     if crate::macro_path::url_scheme(path).is_some() {
         return None;
     }
-    let search_dirs = path_var
-        .into_iter()
-        .flat_map(std::env::split_paths)
-        .map(|dir| {
-            if dir.as_os_str().is_empty() {
+    // Bounded `PATH` search (see the constants above): probe in
+    // `PATH` order, dropping duplicates — they never change a
+    // first-match verdict — without letting them consume the
+    // unique budget, then the fixed standard locations (also
+    // de-duplicated against what was already probed).
+    let mut probed_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(path_var) = path_var {
+        let mut path_dirs_probed = 0usize;
+        for dir in std::env::split_paths(path_var).take(MACOS_PATH_SEARCH_MAX_ENTRIES) {
+            if path_dirs_probed >= MACOS_PATH_SEARCH_MAX_DIRS {
+                break;
+            }
+            let dir = if dir.as_os_str().is_empty() {
                 cwd.to_path_buf()
             } else if dir.is_absolute() {
                 dir
             } else {
                 cwd.join(dir)
+            };
+            if probed_dirs.contains(&dir) {
+                continue;
             }
-        })
-        .chain(extra_bin_dirs.iter().cloned());
-    for dir in search_dirs {
+            probed_dirs.push(dir.clone());
+            path_dirs_probed += 1;
+            let candidate = dir.join(path);
+            if is_executable_file(&candidate) {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for dir in extra_bin_dirs {
+        if probed_dirs.contains(dir) {
+            continue;
+        }
+        probed_dirs.push(dir.clone());
         let candidate = dir.join(path);
         if is_executable_file(&candidate) {
             return Some(candidate.to_string_lossy().into_owned());
@@ -1445,6 +1488,115 @@ mod tests {
             Some("/work/-notes.txt")
         );
         assert_eq!(resolve("-missing.txt", Some("/usr/bin"), &[], &[]), None);
+    }
+
+    /// Regression: the macOS bare-name `PATH` search stat'ed
+    /// every entry without bound (duplicates included), so a
+    /// huge or duplicate-flooded `PATH` stalled `OPEN FILE`
+    /// playback probing dir after dir — the same class bounded
+    /// for the Linux `OPEN FILE` searches, the `RUN CSHARP`
+    /// dotnet lookup and the launcher autostart guard. The
+    /// honoured entries are capped (256 unique dirs probed,
+    /// 4096 entries scanned): a program only reachable past the
+    /// caps reads as not found via `PATH` (the fixed standard
+    /// locations still apply), while duplicates within the
+    /// scanned bound do not consume the unique budget and
+    /// empty/relative entries keep their meaning and order.
+    #[test]
+    fn macos_resolve_bare_name_path_search_is_bounded() {
+        use std::cell::Cell;
+        use std::collections::HashSet;
+        use std::path::{Path, PathBuf};
+        let resolve = |path_var: &str,
+                       extra: &[PathBuf],
+                       executable: &[&str],
+                       probes: &Cell<usize>|
+         -> Option<String> {
+            let executable: HashSet<PathBuf> = executable.iter().map(PathBuf::from).collect();
+            macos_resolve_bare_name(
+                "tool",
+                Path::new("/work"),
+                Some(std::ffi::OsStr::new(path_var)),
+                extra,
+                &[],
+                &|_| false,
+                &|p| {
+                    probes.set(probes.get() + 1);
+                    executable.contains(p)
+                },
+                &|_| Vec::new(),
+            )
+        };
+
+        // Past the unique-dir cap the program is not found via
+        // `PATH`, and probing stops at the cap.
+        let mut entries: Vec<String> = (0..300).map(|i| format!("/nonexistent-omr-{i}")).collect();
+        entries.push("/real/bin".to_string());
+        let flooded = entries.join(":");
+        let probes = Cell::new(0);
+        assert_eq!(
+            resolve(&flooded, &[], &["/real/bin/tool"], &probes),
+            None,
+            "macOS PATH search unbounded"
+        );
+        assert_eq!(probes.get(), 256);
+
+        // The fixed standard locations still apply past the cap.
+        let probes = Cell::new(0);
+        assert_eq!(
+            resolve(
+                &flooded,
+                &[PathBuf::from("/opt/homebrew/bin")],
+                &["/opt/homebrew/bin/tool"],
+                &probes
+            )
+            .as_deref(),
+            Some("/opt/homebrew/bin/tool")
+        );
+        assert_eq!(probes.get(), 257);
+
+        // A duplicate flood past the scanned-entries bound is
+        // not honoured, and the repeated dir is probed once.
+        let mut entries = vec!["/nonexistent-omr-dup".to_string(); 5000];
+        entries.push("/real/bin".to_string());
+        let probes = Cell::new(0);
+        assert_eq!(
+            resolve(&entries.join(":"), &[], &["/real/bin/tool"], &probes),
+            None,
+            "duplicate PATH flood unbounded"
+        );
+        assert_eq!(probes.get(), 1);
+
+        // Duplicates within the scanned bound do not consume
+        // the unique budget, and a normal search still resolves.
+        let mut entries = vec!["/nonexistent-omr-dup".to_string(); 300];
+        entries.push("/real/bin".to_string());
+        let probes = Cell::new(0);
+        assert_eq!(
+            resolve(&entries.join(":"), &[], &["/real/bin/tool"], &probes).as_deref(),
+            Some("/real/bin/tool")
+        );
+        assert_eq!(probes.get(), 2);
+
+        // Empty and relative entries keep their `PATH` meaning
+        // and order (empty is the cwd, relative is pinned
+        // against it); only exact duplicates are dropped.
+        let probes = Cell::new(0);
+        assert_eq!(
+            resolve(":bin", &[], &["/work/tool"], &probes).as_deref(),
+            Some("/work/tool")
+        );
+        let probes = Cell::new(0);
+        assert_eq!(
+            resolve("bin:/real/bin", &[], &["/work/bin/tool"], &probes).as_deref(),
+            Some("/work/bin/tool")
+        );
+        let probes = Cell::new(0);
+        assert_eq!(
+            resolve("::/real/bin", &[], &["/real/bin/tool"], &probes).as_deref(),
+            Some("/real/bin/tool")
+        );
+        assert_eq!(probes.get(), 2);
     }
 
     /// Regression: on a case-sensitive volume the bundle lookup
