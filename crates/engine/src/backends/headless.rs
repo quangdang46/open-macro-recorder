@@ -1055,6 +1055,16 @@ fn associated_document_argv_stoppable(
     let is_desktop_entry = target
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("desktop"));
+    // One total read budget for the whole resolution: the
+    // `mimeapps.list` probes (when the added-associations
+    // fallback runs) and the candidate `.desktop` entry reads
+    // charge against the same remainder, in that order, so
+    // the aggregate stays bounded instead of each phase
+    // spending a fresh budget. Opening a `.desktop` entry
+    // directly and the `xdg-mime` default path probe no
+    // lists, so their entry reads see the full budget exactly
+    // as before.
+    let mut read_budget = DESKTOP_ASSOCIATION_MAX_TOTAL_BYTES;
     let (desktop_paths, associated_target) = if is_desktop_entry && target.is_file() {
         // Opening a `.desktop` entry itself: its own `Exec=` is
         // the program, and there is no document to substitute.
@@ -1063,7 +1073,7 @@ fn associated_document_argv_stoppable(
         let mime = format!("x-scheme-handler/{scheme}");
         let uri = target.to_string_lossy().into_owned();
         (
-            associated_candidate_paths(&mime, is_stopped),
+            associated_candidate_paths(&mime, is_stopped, &mut read_budget),
             Some(AssociatedTarget {
                 file: OsString::from(uri.as_str()),
                 uri,
@@ -1072,7 +1082,7 @@ fn associated_document_argv_stoppable(
     } else if target.exists() {
         let mime = xdg_mime_query(&["filetype", &target.to_string_lossy()], is_stopped)?;
         (
-            associated_candidate_paths(&mime, is_stopped),
+            associated_candidate_paths(&mime, is_stopped, &mut read_budget),
             Some(AssociatedTarget {
                 file: target.as_os_str().to_os_string(),
                 uri: file_uri(target),
@@ -1088,12 +1098,13 @@ fn associated_document_argv_stoppable(
     if is_stopped() {
         return None;
     }
-    first_usable_associated_launch(
+    first_usable_associated_launch_with_budget(
         &desktop_paths,
         associated_target.as_ref(),
         &extra,
         cwd,
         path_var,
+        &mut read_budget,
     )
 }
 
@@ -1110,6 +1121,7 @@ fn associated_document_argv_stoppable(
 fn associated_candidate_paths(
     mime: &str,
     is_stopped: &dyn Fn() -> bool,
+    read_budget: &mut usize,
 ) -> Vec<std::path::PathBuf> {
     let data_dirs = xdg_data_dirs();
     if let Some(id) = xdg_mime_query(&["default", mime], is_stopped) {
@@ -1120,7 +1132,7 @@ fn associated_candidate_paths(
     }
     let files = mimeapps_list_files(&xdg_config_dirs(), &data_dirs, &current_desktop_prefixes());
     desktop_candidate_paths(
-        &added_association_ids(mime, &files),
+        &added_association_ids_with_budget(mime, &files, read_budget),
         &data_dirs,
         DESKTOP_FILE_SCAN_MAX_ENTRIES,
     )
@@ -1152,9 +1164,10 @@ fn desktop_candidate_paths(
 /// its program absolutised and confirmed executable; `None`
 /// when every candidate declines (stale program, `TryExec=`
 /// guard, `Terminal=true`, …). The candidate entry reads
-/// share one total byte budget
-/// ([`DESKTOP_ENTRY_MAX_TOTAL_BYTES`]) in candidate order,
-/// like the `mimeapps.list` reads: an entry that no longer
+/// charge against the resolution's one total byte budget
+/// ([`DESKTOP_ASSOCIATION_MAX_TOTAL_BYTES`], already partly
+/// spent by any `mimeapps.list` probes) in candidate order:
+/// an entry that no longer
 /// fits the remaining budget is skipped whole — never parsed
 /// as a truncated prefix — and a later entry that does fit
 /// still launches. The same path reached via two IDs (the
@@ -1169,7 +1182,30 @@ fn first_usable_associated_launch(
     cwd: &std::path::Path,
     path_var: Option<&std::ffi::OsStr>,
 ) -> Option<AssociatedLaunch> {
-    let mut remaining = DESKTOP_ENTRY_MAX_TOTAL_BYTES;
+    let mut remaining = DESKTOP_ASSOCIATION_MAX_TOTAL_BYTES;
+    first_usable_associated_launch_with_budget(
+        desktop_paths,
+        associated_target,
+        extra,
+        cwd,
+        path_var,
+        &mut remaining,
+    )
+}
+
+/// [`first_usable_associated_launch`] against a caller-owned
+/// remaining byte budget, so a resolution whose
+/// `mimeapps.list` probes already spent part of the total
+/// charges its candidate entry reads against what is left.
+#[cfg(target_os = "linux")]
+fn first_usable_associated_launch_with_budget(
+    desktop_paths: &[std::path::PathBuf],
+    associated_target: Option<&AssociatedTarget>,
+    extra: &[String],
+    cwd: &std::path::Path,
+    path_var: Option<&std::ffi::OsStr>,
+    remaining: &mut usize,
+) -> Option<AssociatedLaunch> {
     let mut seen: std::collections::HashSet<&std::path::Path> = std::collections::HashSet::new();
     desktop_paths.iter().find_map(|desktop_path| {
         if !seen.insert(desktop_path.as_path()) {
@@ -1181,7 +1217,7 @@ fn first_usable_associated_launch(
             extra,
             cwd,
             path_var,
-            &mut remaining,
+            remaining,
         )
     })
 }
@@ -1703,37 +1739,30 @@ fn read_desktop_association_text_capped(
     (String::from_utf8(bytes).ok(), charged)
 }
 
-/// Upper bound on total `mimeapps.list` bytes read by one
-/// OPEN FILE association resolution, shared across every list
-/// file it probes in precedence order. One resolution probes
-/// up to ~2210 files (65 config + 65 data directories, each
-/// with up to 16 desktop-specific prefixes plus the plain
-/// file), so the per-file cap alone allowed gigabytes of
-/// reading/parsing per open from just-under-cap lists. Real
-/// resolutions read a handful of kilobyte-sized lists; 4 MB
-/// is generous headroom (four per-file-maximum lists).
+/// Upper bound on total desktop-association bytes — every
+/// `mimeapps.list` probed plus every candidate `.desktop`
+/// entry read — by one OPEN FILE association resolution,
+/// shared across both phases in precedence order (lists
+/// first, then entries; see [`added_association_ids`] and
+/// [`first_usable_associated_launch`]). One resolution probes
+/// up to ~2210 list files (65 config + 65 data directories,
+/// each with up to 16 desktop-specific prefixes plus the
+/// plain file) and tries up to 16 `[Added Associations]`
+/// candidates, so the per-file cap alone allowed gigabytes
+/// of reading/parsing per open from just-under-cap files,
+/// and a separate budget per phase still allowed ~8 MB
+/// aggregate. Real resolutions read a handful of
+/// kilobyte-sized files; 4 MB is generous headroom (four
+/// per-file-maximum files).
 #[cfg(target_os = "linux")]
-const MIMEAPPS_LIST_MAX_TOTAL_BYTES: usize = 4_000_000;
-
-/// Upper bound on total `.desktop` entry bytes read by one
-/// OPEN FILE association resolution, shared across every
-/// candidate entry it tries in order (see
-/// [`first_usable_associated_launch`]). One resolution tries
-/// up to 16 `[Added Associations]` candidates, so the
-/// per-file cap alone allowed ~16 MB of reading/parsing per
-/// open from just-under-cap entries that each decline. Real
-/// entries are kilobytes and a resolution normally reads one;
-/// 4 MB is generous headroom (four per-file-maximum entries),
-/// matching the `mimeapps.list` total.
-#[cfg(target_os = "linux")]
-const DESKTOP_ENTRY_MAX_TOTAL_BYTES: usize = 4_000_000;
+const DESKTOP_ASSOCIATION_MAX_TOTAL_BYTES: usize = 4_000_000;
 
 /// Desktop-file IDs associated with `mime` under
 /// `[Added Associations]`, in file precedence then listed
 /// order, duplicates and path-shaped IDs dropped. Bounded:
 /// an oversized list file is skipped, the bytes read across
-/// every probed list share one budget
-/// ([`MIMEAPPS_LIST_MAX_TOTAL_BYTES`]), the same path probed
+/// every probed list share the resolution's one budget
+/// ([`DESKTOP_ASSOCIATION_MAX_TOTAL_BYTES`]), the same path probed
 /// twice (a config directory that is also a data directory's
 /// `applications/`) is read once, and at most a handful of
 /// candidates are ever tried, so pathological
@@ -1748,21 +1777,34 @@ const DESKTOP_ENTRY_MAX_TOTAL_BYTES: usize = 4_000_000;
 /// lookup behaves the same way).
 #[cfg(target_os = "linux")]
 fn added_association_ids(mime: &str, files: &[std::path::PathBuf]) -> Vec<String> {
+    let mut remaining = DESKTOP_ASSOCIATION_MAX_TOTAL_BYTES;
+    added_association_ids_with_budget(mime, files, &mut remaining)
+}
+
+/// [`added_association_ids`] against a caller-owned remaining
+/// byte budget: the list reads charge against it, and what
+/// remains is left for the resolution's candidate entry
+/// reads (see [`first_usable_associated_launch_with_budget`]).
+#[cfg(target_os = "linux")]
+fn added_association_ids_with_budget(
+    mime: &str,
+    files: &[std::path::PathBuf],
+    remaining: &mut usize,
+) -> Vec<String> {
     const MAX_CANDIDATES: usize = 16;
     let mut ids: Vec<String> = Vec::new();
-    let mut remaining = MIMEAPPS_LIST_MAX_TOTAL_BYTES;
     let mut seen_files: std::collections::HashSet<&std::path::Path> =
         std::collections::HashSet::new();
     for file in files {
-        if remaining == 0 {
+        if *remaining == 0 {
             break;
         }
         if !seen_files.insert(file.as_path()) {
             continue;
         }
-        let cap = (DESKTOP_ASSOCIATION_MAX_FILE_BYTES as usize).min(remaining) as u64;
+        let cap = (DESKTOP_ASSOCIATION_MAX_FILE_BYTES as usize).min(*remaining) as u64;
         let (contents, charged) = read_desktop_association_text_capped(file, cap);
-        remaining = remaining.saturating_sub(charged);
+        *remaining = remaining.saturating_sub(charged);
         let Some(contents) = contents else {
             continue;
         };
@@ -5740,6 +5782,90 @@ mod tests {
             large_good,
         ];
         assert_eq!(launch_program(&repeated), Some(large_bin.into_os_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: the `mimeapps.list` reads and the candidate
+    /// `.desktop` entry reads each had their own 4 MB total
+    /// budget, so one `[Added Associations]` resolution could
+    /// read ~8 MB aggregate before launching or falling back.
+    /// Both phases now share one total budget per resolution,
+    /// `mimeapps.list` first (precedence order unchanged): a
+    /// large entry that no longer fits what the lists left is
+    /// skipped whole, and a later small entry still launches.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_association_reads_share_one_total_budget() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-association-total-budget-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_exe = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let large_bin = write_exe("large-editor");
+        let small_bin = write_exe("small-editor");
+        // Four lists of exactly 900_000 bytes spend 3_600_000
+        // of the shared 4_000_000-byte budget, leaving 400_000.
+        let mut lists = Vec::new();
+        for i in 0..4 {
+            let mut body =
+                format!("[Added Associations]\napplication/x-test=candidate-{i}.desktop;\n#");
+            body.push_str(&"x".repeat(900_000 - body.len() - 1));
+            body.push('\n');
+            assert_eq!(body.len(), 900_000);
+            let path = dir.join(format!("list-{i}.list"));
+            std::fs::write(&path, body).unwrap();
+            lists.push(path);
+        }
+        // A usable entry of exactly 900_000 bytes no longer
+        // fits the remainder; a small usable entry does.
+        let mut body = format!(
+            "[Desktop Entry]\nType=Application\nExec={} %f\n#",
+            large_bin.display()
+        );
+        body.push_str(&"x".repeat(900_000 - body.len() - 1));
+        body.push('\n');
+        assert_eq!(body.len(), 900_000);
+        let large_good = dir.join("large-good.desktop");
+        std::fs::write(&large_good, body).unwrap();
+        let small_good = dir.join("small-good.desktop");
+        std::fs::write(
+            &small_good,
+            format!(
+                "[Desktop Entry]\nType=Application\nExec={} %f\n",
+                small_bin.display()
+            ),
+        )
+        .unwrap();
+        let target = AssociatedTarget {
+            file: OsString::from("/home/u/notes.txt"),
+            uri: file_uri(std::path::Path::new("/home/u/notes.txt")),
+        };
+        let extra = vec!["--line".to_string()];
+        let mut read_budget = DESKTOP_ASSOCIATION_MAX_TOTAL_BYTES;
+        let ids = added_association_ids_with_budget("application/x-test", &lists, &mut read_budget);
+        assert_eq!(ids.len(), 4);
+        assert_eq!(read_budget, 400_000);
+        let launch = first_usable_associated_launch_with_budget(
+            &[large_good, small_good],
+            Some(&target),
+            &extra,
+            &dir,
+            None,
+            &mut read_budget,
+        );
+        assert_eq!(
+            launch.map(|launch| launch.argv[0].clone()),
+            Some(small_bin.into_os_string())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
