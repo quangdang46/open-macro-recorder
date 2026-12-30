@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  d06131a7, targeted green `-j1` flock on merged head:
+  engine 8/0; both slices fail-first): the settings
+  store read judged regular-file/size from path
+  metadata then opened blocking, so a store swapped
+  for a FIFO between check and open hung every load
+  and preserve-before-save path; it now opens
+  non-blocking and judges the opened fd, error
+  semantics preserved. Headless terminal prompts
+  retained the whole stdin line before parsing, so a
+  huge pasted/pty line OOMed instead of answering;
+  retention is capped at 1 MiB and the remainder of
+  an oversized line is drained so the next prompt
+  reads the next line. Residuals: answers over the
+  cap truncated by design, never-ending line still
+  blocks at bounded memory, XDG_DATA_DIRS list
+  uncapped, metadata-to-open swap residuals
+  (read_desktop_association_text, read_text_csharp_path,
+  write_if_changed), fallback_prompt helper-side stdin
+  read, real macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   e0273aad, targeted green `-j1` flock on merged head:
   engine probe 2/0 + desktop scan 1/0; both slices
   fail-first): the macOS copy of the OPEN FILE
