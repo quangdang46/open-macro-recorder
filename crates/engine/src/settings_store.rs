@@ -4238,11 +4238,42 @@ fn take_in_place_backup(path: &Path, old_len: u64, growth: u64, cap: u64) -> Opt
     stream_in_place_backup(path, old_len, growth)
 }
 
+/// Open `path` as an in-place snapshot source: only a regular
+/// file qualifies. The destination can be replaced between the
+/// stat that produced `old_len` and the snapshot (a sync tool, a
+/// stray cleanup), and opening the replacement blindly would
+/// block forever on a swapped-in FIFO/device (or a symlink to
+/// one). On unix the open is non-blocking so even a swap landing
+/// between any metadata check and the open cannot park it; the
+/// opened fd is then judged regular before any byte is read.
+/// A symlink to a regular file still qualifies, as before —
+/// the in-place writers write through it. Anything else is
+/// `None`, degrading to the no-snapshot behaviour.
+fn open_in_place_backup_source(path: &Path) -> Option<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    file.metadata().is_ok_and(|md| md.is_file()).then_some(file)
+}
+
 fn read_in_place_backup(path: &Path, old_len: u64) -> Option<Vec<u8>> {
-    let mut file = fs::File::open(path).ok()?;
+    let file = open_in_place_backup_source(path)?;
+    // Bounded to one byte past the statted length: a destination
+    // grown (or still growing) since the stat must not be loaded
+    // whole just to be discarded for a length mismatch. The
+    // extra byte is what distinguishes "exactly `old_len`" from
+    // "`old_len` plus a tail"; a shrunk file reads short. Either
+    // mismatch is not a faithful copy, so no snapshot.
     let mut buf = Vec::new();
-    buf.try_reserve_exact(old_len as usize).ok()?;
-    file.read_to_end(&mut buf).ok()?;
+    buf.try_reserve_exact(usize::try_from(old_len).ok()?).ok()?;
+    file.take(old_len.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
     (buf.len() as u64 == old_len).then_some(buf)
 }
 
@@ -4253,7 +4284,10 @@ fn read_in_place_backup(path: &Path, old_len: u64) -> Option<Vec<u8>> {
 /// destination itself does — the JSON-store callers have already
 /// tightened that to owner-only.
 fn stream_in_place_backup(path: &Path, old_len: u64, growth: u64) -> Option<InPlaceBackup> {
-    let mut source = fs::File::open(path).ok()?;
+    // Same swapped-in FIFO/device guard as the in-memory form:
+    // this fallback re-opens the path, so it must not block on
+    // (or stream from) a non-regular replacement either.
+    let mut source = open_in_place_backup_source(path)?;
     if source.metadata().map(|md| md.len()).ok()? != old_len {
         return None;
     }
@@ -16732,6 +16766,58 @@ mod tests {
         fs::write(&src, b"tiny").unwrap();
         copy_in_place(&src, &dst, Some(4)).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"tiny");
+    }
+
+    /// Regression: the in-place rollback snapshot read the
+    /// destination back with an unbounded `read_to_end`, trusting
+    /// the length statted moments earlier. A destination swapped
+    /// or grown between that stat and the snapshot — a sync tool
+    /// or stray cleanup replacing it with a FIFO (or a symlink to
+    /// one, or an endless device), or another writer appending
+    /// without bound — blocked the save forever on the open/read
+    /// or loaded the whole replacement into memory just to
+    /// discard it for a length mismatch. The snapshot must judge
+    /// only a regular file of exactly the statted length, read
+    /// bounded to that length, and degrade to no snapshot
+    /// (`None`) for anything else — including through the
+    /// streamed fallback, which re-opens the same path.
+    #[cfg(unix)]
+    #[test]
+    fn in_place_backup_does_not_block_on_swapped_fifo() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        let path = temp_file("in-place-backup-fifo");
+
+        // Exact-length regular file still snapshots; grown or
+        // shrunk since the stat is not a faithful copy.
+        fs::write(&path, b"old!").unwrap();
+        assert_eq!(read_in_place_backup(&path, 4).unwrap(), b"old!");
+        assert!(read_in_place_backup(&path, 3).is_none(), "grown file");
+        assert!(read_in_place_backup(&path, 5).is_none(), "shrunk file");
+
+        // Swapped-in FIFO: both the in-memory read and the
+        // streamed fallback must refuse promptly. Run on a thread
+        // so a regression fails this test in seconds instead of
+        // wedging the whole suite.
+        fs::remove_file(&path).unwrap();
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel::<(bool, bool)>();
+        let fifo = path.clone();
+        std::thread::spawn(move || {
+            let read_none = read_in_place_backup(&fifo, 4).is_none();
+            let take_none = take_in_place_backup(&fifo, 4, 0, IN_PLACE_BACKUP_CAP).is_none();
+            let _ = tx.send((read_none, take_none));
+        });
+        let (read_none, take_none) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("in-place backup blocked on a swapped-in FIFO");
+        assert!(read_none, "FIFO must not produce a memory snapshot");
+        assert!(take_none, "FIFO must not produce any snapshot");
+        assert!(
+            fs::symlink_metadata(&path).unwrap().file_type().is_fifo(),
+            "swapped-in FIFO must be left in place"
+        );
     }
 
     /// A destination above the in-memory snapshot cap used to have

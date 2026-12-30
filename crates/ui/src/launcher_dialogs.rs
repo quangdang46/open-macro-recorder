@@ -1386,21 +1386,165 @@ fn launchd_gui_domain() -> String {
     format!("gui/{}", unsafe { getuid() })
 }
 
+/// Hard bound for one `launchctl` call. Both callers run
+/// synchronously on the UI thread (the autostart probe when the
+/// launcher Settings dialog opens / commits, and the enable call
+/// inside the commit), so a wedged launchd must not hang the
+/// dialog or the save forever. A healthy `launchctl` answers in
+/// milliseconds; 3s matches the dialog-open listing-tool bound
+/// (`capture_tool` in dialogs_edit4).
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const LAUNCHCTL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Most `launchctl print-disabled` output retained. The listing
+/// carries one short line per explicit override, so 1 MiB is
+/// tens of thousands of overrides; past it the probe reads as
+/// unknown rather than parsing a truncated listing that could
+/// hide our label past the cut and read as "not disabled".
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const LAUNCHCTL_MAX_STDOUT_BYTES: usize = 1024 * 1024;
+
+/// One finished `launchctl` run. `stdout_complete` is false when
+/// output arrived past the retention cap (or was still in flight
+/// after the bounded post-exit grace), so a caller parsing the
+/// listing must treat it as unknown, never as a full listing.
+#[cfg(any(target_os = "macos", test))]
+struct LaunchctlRun {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stdout_complete: bool,
+}
+
+/// Run `launchctl` (or, in tests, a stand-in program) bounded:
+/// stdin/stderr null, stdout drained concurrently with only the
+/// first `cap` bytes retained, and a hard `timeout` after which
+/// the child is killed and reaped with a bounded grace. `Ok(None)`
+/// means the timeout fired and the verdict is unknown; a spawn
+/// failure stays an `Err`, exactly as the previous
+/// `.output()` / `.status()` calls reported it.
+#[cfg(any(target_os = "macos", test))]
+fn run_launchctl(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    cap: usize,
+) -> io::Result<Option<LaunchctlRun>> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    // Drain stdout concurrently, retaining only the first `cap`
+    // bytes: reading after exit deadlocks a listing past the
+    // ~64 KiB pipe buffer, and retaining without a cap lets a
+    // spewing helper grow memory without bound. The drained
+    // bytes live in a shared buffer so collecting them after
+    // exit can be bounded — joining the reader would wait for
+    // pipe EOF, which a grandchild inheriting stdout could
+    // delay arbitrarily past the timeout.
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        return Err(io::Error::other("launchctl stdout unavailable"));
+    };
+    // (retained bytes, whether anything arrived past the cap)
+    let drained = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), false)));
+    let drain_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let drained = std::sync::Arc::clone(&drained);
+        let drain_done = std::sync::Arc::clone(&drain_done);
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut stdout = stdout;
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut drained = drained.lock().unwrap_or_else(|e| e.into_inner());
+                        let room = cap.saturating_sub(drained.0.len());
+                        if n > room {
+                            drained.1 = true;
+                        }
+                        drained.0.extend_from_slice(&chunk[..room.min(n)]);
+                    }
+                }
+            }
+            drain_done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // Bounded grace for output still in flight; a
+                // grandchild holding stdout open must not stall
+                // the caller, and a listing still incomplete
+                // after the grace reads as unknown, not partial.
+                let grace = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                while std::time::Instant::now() < grace
+                    && !drain_done.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let drained = drained.lock().unwrap_or_else(|e| e.into_inner());
+                return Ok(Some(LaunchctlRun {
+                    status,
+                    stdout: drained.0.clone(),
+                    stdout_complete: !drained.1
+                        && drain_done.load(std::sync::atomic::Ordering::Relaxed),
+                }));
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                // Kill and reap with a bounded grace: a plain
+                // `wait()` after the kill would re-open the hang
+                // for a child stuck uninterruptible. Giving up
+                // leaves at most a zombie; the verdict is
+                // unknown either way.
+                let _ = child.kill();
+                let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) if std::time::Instant::now() >= reap_deadline => break,
+                        Ok(None) => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(e);
+            }
+        }
+    }
+}
+
 /// Whether launchd holds a persistent disabled override for our
 /// label (`launchctl disable`, kept outside the plist). `None`
 /// when `launchctl print-disabled` itself fails — unknown, never
 /// read as disabled.
 #[cfg(target_os = "macos")]
 fn launchd_disabled_override() -> Option<bool> {
-    let out = std::process::Command::new("/bin/launchctl")
-        .args(["print-disabled", &launchd_gui_domain()])
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let run = run_launchctl(
+        "/bin/launchctl",
+        &["print-disabled", &launchd_gui_domain()],
+        LAUNCHCTL_TIMEOUT,
+        LAUNCHCTL_MAX_STDOUT_BYTES,
+    )
+    .ok()??;
+    if !run.status.success() || !run.stdout_complete {
         return None;
     }
     Some(launchd_override_disabled(
-        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&run.stdout),
         AUTOSTART_LABEL,
     ))
 }
@@ -1458,21 +1602,38 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
     let target = format!("{}/{AUTOSTART_LABEL}", launchd_gui_domain());
     match launchd_disabled_override() {
         Some(true) => {
-            let status = std::process::Command::new("/bin/launchctl")
-                .args(["enable", &target])
-                .status()?;
-            if !status.success() {
-                return Err(io::Error::other(format!(
-                    "launchctl enable {target} failed ({status}); \
-                     the LaunchAgent plist was written but launchd \
-                     still holds a disabled override for it"
-                )));
+            let run = run_launchctl(
+                "/bin/launchctl",
+                &["enable", &target],
+                LAUNCHCTL_TIMEOUT,
+                LAUNCHCTL_MAX_STDOUT_BYTES,
+            )?;
+            match run {
+                Some(run) if run.status.success() => {}
+                Some(run) => {
+                    return Err(io::Error::other(format!(
+                        "launchctl enable {target} failed ({}); \
+                         the LaunchAgent plist was written but launchd \
+                         still holds a disabled override for it",
+                        run.status
+                    )));
+                }
+                None => {
+                    return Err(io::Error::other(format!(
+                        "launchctl enable {target} timed out; \
+                         the LaunchAgent plist was written but launchd \
+                         may still hold a disabled override for it"
+                    )));
+                }
             }
         }
         None => {
-            let _ = std::process::Command::new("/bin/launchctl")
-                .args(["enable", &target])
-                .status();
+            let _ = run_launchctl(
+                "/bin/launchctl",
+                &["enable", &target],
+                LAUNCHCTL_TIMEOUT,
+                LAUNCHCTL_MAX_STDOUT_BYTES,
+            );
         }
         Some(false) => {}
     }
@@ -6743,6 +6904,68 @@ mod tests {
             &format!("\t\"{label} 2\" => disabled\n"),
             label
         ));
+    }
+
+    /// The `launchctl` calls behind the autostart probe/commit run
+    /// synchronously on the UI thread: a wedged helper must time
+    /// out (unknown verdict) instead of hanging the Settings
+    /// dialog/save, and a spewing listing must not be retained
+    /// whole or parsed as complete. Normal runs keep their exact
+    /// status and output. Stand-in `/bin/sh` scripts keep every
+    /// case fast even when the bound is missing.
+    #[cfg(unix)]
+    #[test]
+    fn launchctl_run_is_time_and_output_bounded() {
+        use std::time::{Duration, Instant};
+        // Normal run: status and stdout preserved verbatim.
+        let run = run_launchctl(
+            "/bin/sh",
+            &["-c", "printf 'line\\n'; exit 3"],
+            Duration::from_secs(5),
+            4096,
+        )
+        .unwrap()
+        .expect("fast helper finishes");
+        assert_eq!(run.status.code(), Some(3));
+        assert_eq!(run.stdout, b"line\n");
+        assert!(run.stdout_complete);
+        // Wedged helper: unknown verdict well before it would exit.
+        let started = Instant::now();
+        let run = run_launchctl(
+            "/bin/sh",
+            &["-c", "sleep 2"],
+            Duration::from_millis(100),
+            4096,
+        )
+        .unwrap();
+        assert!(run.is_none(), "wedged helper must time out");
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "timeout took {:?}",
+            started.elapsed()
+        );
+        // Spewing helper: retention capped, listing not complete,
+        // and draining past the cap must not deadlock the helper.
+        let run = run_launchctl(
+            "/bin/sh",
+            &["-c", "dd if=/dev/zero bs=1024 count=200 2>/dev/null"],
+            Duration::from_secs(5),
+            4096,
+        )
+        .unwrap()
+        .expect("spewing helper finishes");
+        assert!(run.status.success());
+        assert!(run.stdout.len() <= 4096, "retained {}", run.stdout.len());
+        assert!(!run.stdout_complete);
+        // Spawn failure stays an error (the enable caller
+        // propagates it, the probe reads it as unknown).
+        assert!(run_launchctl(
+            "/nonexistent/launchctl-stand-in",
+            &[],
+            Duration::from_secs(5),
+            4096,
+        )
+        .is_err());
     }
 
     /// A hand-edited plist with `<key>Disabled</key><true/>` never
