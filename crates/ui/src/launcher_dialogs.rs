@@ -4362,6 +4362,17 @@ fn autostart_try_exec_executable(path: &Path) -> bool {
     }
 }
 
+/// Upper bound on unique `PATH` directories probed for one
+/// `TryExec` guard (see [`autostart_try_exec_candidates`]).
+#[cfg(any(target_os = "linux", test))]
+const AUTOSTART_TRY_EXEC_MAX_PATH_DIRS: usize = 256;
+
+/// Upper bound on total `PATH` entries scanned (duplicates
+/// included) while collecting `TryExec` candidates, so a
+/// duplicate flood cannot stall the scan itself.
+#[cfg(any(target_os = "linux", test))]
+const AUTOSTART_TRY_EXEC_MAX_PATH_ENTRIES: usize = 4096;
+
 /// Places the desktop resolves a `TryExec` guard program, as
 /// candidate paths to probe for an executable file. The
 /// desktop-entry spec: a non-absolute guard is looked up in
@@ -4385,7 +4396,18 @@ fn autostart_try_exec_executable(path: &Path) -> bool {
 /// was launched from elsewhere with a thinner environment. Only
 /// a guard found executable in none of them is stale. `None`
 /// when `PATH` is implausibly long to probe within the startup
-/// budget: undecidable, and unknown never heals.
+/// budget: undecidable, and unknown never heals. The `PATH`
+/// scan is bounded lazily — at most
+/// [`AUTOSTART_TRY_EXEC_MAX_PATH_DIRS`] unique directories and
+/// [`AUTOSTART_TRY_EXEC_MAX_PATH_ENTRIES`] entries scanned,
+/// mirroring the engine's OPEN FILE `PATH` searches — so a
+/// huge or duplicate-flooded `PATH` is never fully collected
+/// at startup before being declared unprobeable; duplicates
+/// are dropped without consuming the unique budget, and order
+/// plus empty/relative entries are preserved. Past either cap
+/// the answer stays `None` rather than a truncated candidate
+/// list, which could read as a stale guard and heal an entry
+/// the desktop would have run.
 #[cfg(any(target_os = "linux", test))]
 fn autostart_try_exec_candidates(
     guard: &Path,
@@ -4432,11 +4454,23 @@ fn autostart_try_exec_candidates(
         push(home.join("bin").join(guard));
     }
     if let Some(path_var) = path_var {
-        let dirs: Vec<PathBuf> = std::env::split_paths(path_var).collect();
-        if dirs.len() > 256 {
-            return None;
-        }
-        for dir in dirs {
+        // Scan lazily and stop at the caps: collecting the
+        // whole value first would materialise an unbounded
+        // `PATH` before the length check could reject it.
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let mut scanned = 0usize;
+        for dir in std::env::split_paths(path_var) {
+            scanned += 1;
+            if scanned > AUTOSTART_TRY_EXEC_MAX_PATH_ENTRIES {
+                return None;
+            }
+            if seen.contains(&dir) {
+                continue;
+            }
+            if seen.len() >= AUTOSTART_TRY_EXEC_MAX_PATH_DIRS {
+                return None;
+            }
+            seen.push(dir.clone());
             if dir.as_os_str().is_empty() {
                 // Empty element: the session working directory.
                 if let Some(home) = home {
@@ -9416,6 +9450,90 @@ mod tests {
         assert_eq!(
             autostart_try_exec_candidates(Path::new("/opt/guard"), None, Some(&cwd), Some(&home),),
             Some(vec![PathBuf::from("/opt/guard")])
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: the `TryExec` candidate scan collected the
+    /// whole `PATH` into a `Vec` before checking its length, so
+    /// a huge `PATH` was fully materialised at launcher startup
+    /// before being declared unprobeable, and duplicate entries
+    /// consumed the probe budget (300 repeats of one dir made a
+    /// resolvable guard undecidable). The scan is now bounded
+    /// like the engine's PATH searches: at most 256 unique dirs
+    /// and 4096 entries scanned, duplicates dropped without
+    /// consuming the unique budget, order and empty/relative
+    /// entries preserved. Past either cap the answer stays
+    /// undecidable (`None`, never heals) rather than a
+    /// truncated candidate list that could read as stale.
+    #[cfg(unix)]
+    #[test]
+    fn autostart_try_exec_path_scan_is_bounded_and_deduped() {
+        let dir = temp_dir("autostart-tryexec-pathbound");
+        let home = dir.join("home");
+        let cwd = dir.join("cwd");
+        let pathbin = dir.join("pathbin");
+        for d in [&home, &cwd, &pathbin] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let candidates = |path_var: &std::ffi::OsStr| {
+            autostart_try_exec_candidates(
+                Path::new("omr-guard-a"),
+                Some(path_var),
+                Some(&cwd),
+                Some(&home),
+            )
+        };
+
+        // Duplicates within the scanned bound do not consume
+        // the unique budget: the real dir after 300 repeats is
+        // still reached.
+        let mut entries = vec!["/nonexistent-omr-dup".to_string(); 300];
+        entries.push(pathbin.display().to_string());
+        let path_var = std::ffi::OsString::from(entries.join(":"));
+        let found = candidates(&path_var).expect("duplicate-flooded PATH stays probeable");
+        assert!(found.contains(&pathbin.join("omr-guard-a")), "{found:?}");
+        assert_eq!(
+            found
+                .iter()
+                .filter(|c| **c == Path::new("/nonexistent-omr-dup/omr-guard-a"))
+                .count(),
+            1,
+            "{found:?}"
+        );
+
+        // Past the unique-dir cap: undecidable, not truncated.
+        let entries: Vec<String> = (0..300).map(|i| format!("/nonexistent-omr-{i}")).collect();
+        let path_var = std::ffi::OsString::from(entries.join(":"));
+        assert_eq!(candidates(&path_var), None);
+
+        // Past the scanned-entries cap (duplicate flood):
+        // undecidable, and the scan stops there instead of
+        // materialising the whole value.
+        let mut entries = vec!["/nonexistent-omr-dup".to_string(); 5000];
+        entries.push(pathbin.display().to_string());
+        let path_var = std::ffi::OsString::from(entries.join(":"));
+        assert_eq!(candidates(&path_var), None);
+
+        // Empty and relative entries keep their meaning and
+        // order; only exact duplicates are dropped.
+        let path_var = std::ffi::OsString::from(":/opt/bin:relative:/opt/bin::relative");
+        let found = candidates(&path_var).expect("normal PATH probeable");
+        let tail: Vec<&PathBuf> = found
+            .iter()
+            .filter(|c| c.starts_with(&home) || c.starts_with(&cwd) || c.starts_with("/opt/bin"))
+            .collect();
+        assert_eq!(
+            tail,
+            vec![
+                &home.join(".local/bin/omr-guard-a"),
+                &home.join("bin/omr-guard-a"),
+                &home.join("omr-guard-a"),
+                &cwd.join("omr-guard-a"),
+                &PathBuf::from("/opt/bin/omr-guard-a"),
+                &home.join("relative/omr-guard-a"),
+                &cwd.join("relative/omr-guard-a"),
+            ]
         );
         let _ = fs::remove_dir_all(&dir);
     }
