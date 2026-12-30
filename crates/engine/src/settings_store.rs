@@ -105,34 +105,44 @@ const MAX_STORE_BYTES: u64 = 16 * 1024 * 1024;
 /// dotfiles-managed `settings.json` link repointed at `/dev/zero`)
 /// fails fast instead of blocking the open/read indefinitely or
 /// streaming without end, and a regular file over
-/// [`MAX_STORE_BYTES`] fails instead of being read whole. The size
-/// is checked from metadata before reading and again on the bytes
-/// actually read, so a file that grows between the two still fails
-/// with a clear error. A missing path (or dangling symlink) falls
-/// through to the open so its error stays the OS "not found".
+/// [`MAX_STORE_BYTES`] fails instead of being read whole. The
+/// store can be swapped between any path-metadata check and the
+/// open — a sync tool or stray cleanup racing a load — so on unix
+/// the open itself is non-blocking (a swapped-in FIFO cannot park
+/// it) and the opened fd is judged regular and within the cap
+/// before any byte is read, like the in-place backup source. The
+/// size is checked again on the bytes actually read, so a file
+/// that grows after the fd check still fails with a clear error.
+/// A missing path (or dangling symlink) fails at the open, so its
+/// error stays the OS "not found".
 fn read_store_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    if let Ok(md) = fs::metadata(path) {
-        if !md.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{} is not a regular file", path.display()),
-            ));
-        }
-        if md.len() > MAX_STORE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "{} is too large to load ({} bytes, limit {MAX_STORE_BYTES} bytes)",
-                    path.display(),
-                    md.len()
-                ),
-            ));
-        }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let md = file.metadata()?;
+    if !md.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if md.len() > MAX_STORE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} is too large to load ({} bytes, limit {MAX_STORE_BYTES} bytes)",
+                path.display(),
+                md.len()
+            ),
+        ));
     }
     let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_STORE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(MAX_STORE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_STORE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -10650,6 +10660,81 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    /// Regression: `read_store_bytes` judged regular-file/size
+    /// from path metadata, then opened the path with a plain
+    /// blocking open. A store swapped for a FIFO (or a symlink
+    /// repointed at one) between that metadata check and the
+    /// open — a sync tool or stray cleanup racing a load or a
+    /// preserve-before-save — parked the open forever, hanging
+    /// settings load/save. The open must be non-blocking and
+    /// the opened fd judged regular, so every read below either
+    /// returns the regular file's bytes or fails fast as
+    /// not-a-regular-file, however the swap lands.
+    #[cfg(unix)]
+    #[test]
+    fn read_store_bytes_does_not_block_on_fifo_swapped_in_after_metadata_check() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = temp_file("fifo-swap-race-settings");
+        let dir = path.parent().unwrap().to_path_buf();
+        let regular = dir.join("regular.json");
+        fs::write(&regular, b"{}").unwrap();
+        let fifo = dir.join("fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+        std::os::unix::fs::symlink(&regular, &path).unwrap();
+
+        // Retarget the store symlink regular <-> FIFO as fast as
+        // rename allows, so swaps land inside the metadata→open
+        // window; rename keeps the path itself always present.
+        let stop = Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let stop = Arc::clone(&stop);
+            let path = path.clone();
+            let tmp = dir.join("swap-tmp");
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    for target in [&fifo, &regular] {
+                        let _ = fs::remove_file(&tmp);
+                        if std::os::unix::fs::symlink(target, &tmp).is_ok() {
+                            let _ = fs::rename(&tmp, &path);
+                        }
+                    }
+                }
+            })
+        };
+        // Read on a thread so a regression fails this test in
+        // seconds instead of wedging the whole suite.
+        let (tx, rx) = mpsc::channel::<Result<(usize, usize), String>>();
+        {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let (mut ok, mut refused) = (0usize, 0usize);
+                for _ in 0..2000 {
+                    match read_store_bytes(&path) {
+                        Ok(bytes) if bytes == b"{}" => ok += 1,
+                        Ok(bytes) => {
+                            let _ = tx.send(Err(format!("unexpected bytes {bytes:?}")));
+                            return;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::InvalidInput => refused += 1,
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("unexpected error {e}")));
+                            return;
+                        }
+                    }
+                }
+                let _ = tx.send(Ok((ok, refused)));
+            });
+        }
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        stop.store(true, Ordering::Relaxed);
+        let _ = swapper.join();
+        let (ok, refused) = result
+            .expect("read_store_bytes blocked on a FIFO swapped in after its metadata check")
+            .unwrap();
+        assert_eq!(ok + refused, 2000);
     }
 
     /// Regression: releasing the settings save lock read the lock
