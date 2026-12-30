@@ -1166,21 +1166,28 @@ pub fn build_window_exists_regex(pattern: &str) -> Option<WindowExistsRegex> {
 }
 
 /// Whether a window caption names nothing: empty, or only
-/// whitespace and collation-ignorable chars (soft hyphen,
-/// zero-width space — paste artefacts `trim` does not remove).
-/// Such a caption is invisible in the command list and no real
-/// window title is named by it, so every window command treats
-/// it as blank: CLOSE/SWITCH/MOVE and WAIT FOR WINDOW error at
-/// playback, the IF window commands match nothing, and every
-/// edit dialog rejects it at save time. Shared by playback, the
-/// backend title matchers and the dialogs so a caption a dialog
-/// accepts never errors — or silently does nothing — at
-/// playback. Explicit match-any spellings (`*`, `.*`) are not
-/// blank and keep working.
+/// whitespace, collation-ignorable chars (soft hyphen,
+/// zero-width space — paste artefacts `trim` does not remove),
+/// other invisible/blank-placeholder chars (the braille blank,
+/// Hangul fillers, unassigned format chars) and control chars.
+/// Such a caption renders as an empty field in the edit dialog
+/// and no real window title is named by it, so every window
+/// command treats it as blank: CLOSE/SWITCH/MOVE and WAIT FOR
+/// WINDOW error at playback, the IF window commands match
+/// nothing, and every edit dialog rejects it at save time.
+/// Shared by playback, the backend title matchers and the
+/// dialogs so a caption a dialog accepts never errors — or
+/// silently does nothing — at playback. Explicit match-any
+/// spellings (`*`, `.*`) are not blank and keep working, and a
+/// lone NUL stays on its dedicated error path
+/// ([`caption_nul_can_never_match`]) rather than this one.
 pub fn window_caption_is_blank(caption: &str) -> bool {
-    caption
-        .chars()
-        .all(|c| c.is_whitespace() || is_collation_ignorable(c))
+    caption.chars().all(|c| {
+        c.is_whitespace()
+            || is_collation_ignorable(c)
+            || crate::display_text::is_invisible_or_contextual_blank(c)
+            || (c.is_control() && c != '\0')
+    })
 }
 
 /// Whether a caption / process name carrying a literal NUL can
@@ -3509,6 +3516,41 @@ mod tests {
                 "caption {blank:?} regex"
             );
         }
+        // Blank-looking chars outside the collation-ignorable set
+        // name nothing the same way: the braille blank, a Hangul
+        // filler, an unassigned invisible format char and a
+        // control-char-only caption all render as an empty field
+        // in the edit dialog, so they must be blank too — before
+        // this they saved fine and then silently matched no real
+        // title (CLOSE/SWITCH/MOVE no-op, WAIT FOR WINDOW appear
+        // waiting out its full timeout, forever at 0). Even a
+        // title literally carrying the char must not match, like
+        // the soft-hyphen case above. A lone NUL stays on its
+        // dedicated error path, not the blank one.
+        for blank in [
+            "\u{2800}",
+            "\u{3164}",
+            " \u{115F}\u{2800} ",
+            "\u{2065}",
+            "\u{1}\u{7}\u{7F}",
+        ] {
+            assert!(window_caption_is_blank(blank), "caption {blank:?}");
+            assert!(
+                !window_exists_in_titles([blank], blank, false),
+                "caption {blank:?}"
+            );
+            assert!(
+                !window_exists_in_titles([blank], blank, true),
+                "caption {blank:?} regex"
+            );
+        }
+        assert!(!window_caption_is_blank("\0"));
+        assert!(!window_caption_is_blank("\u{2800}Notepad"));
+        assert!(window_exists_in_titles(
+            ["\u{2800}Notepad"],
+            "\u{2800}Notepad",
+            false
+        ));
         assert!(window_exists_in_titles(
             ["Untitled - Notepad"],
             "Notepad",
