@@ -7,6 +7,22 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  dba2580c, targeted green `-j1` flock on merged head:
+  ui ui_font_load 1/0 under Xvfb, app capture_argv_ 2/0;
+  both slices fail-first): ui_font() read the strip
+  measuring face from fixed system paths unbounded, so
+  a huge/corrupt file loaded whole and a FIFO/device
+  could block; it now goes through the bounded regular-
+  file reader (32 MiB), oversized/non-regular as absent
+  with fallthrough. Scheduler capture (crontab/schtasks
+  drift probe at startup) joined its stdout drain thread
+  unbounded after child exit, so a grandchild holding
+  stdout froze startup past the 10s bound; post-exit
+  wait is now a 500ms grace, no EOF reads as unknown.
+  Residuals: face >32 MiB skipped, drain thread may
+  linger on spewing grandchild, real Windows/DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   a74229e2, targeted green `-j1` flock on merged head:
   ui theme_file/ras_capture_tool/gtk/kde 6/0 under Xvfb;
   both slices fail-first): GTK/KDE theme config files
