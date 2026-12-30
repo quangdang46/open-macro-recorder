@@ -62,7 +62,11 @@ tray-icon.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
-    # `GetFileType` (file_watch snapshot-read handle judge).
+    # `GetFileType` (file_watch snapshot-read handle judge);
+    # font hard-link identity in fonts.rs (CreateFileW +
+    # GetFileInformationByHandle; CreateFileW is gated on
+    # Win32_Security in windows-sys).
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Registry",
     "Win32_UI_Accessibility",
