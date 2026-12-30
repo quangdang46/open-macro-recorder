@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  0d5fb957, targeted green `-j1` flock on merged head:
+  engine share_one 4/0, ui fonts 13/0 under Xvfb; both
+  slices fail-first): OPEN FILE association resolution
+  charged mimeapps.list reads and candidate .desktop
+  entry reads against separate 4 MB budgets (~8 MB
+  aggregate per resolution); both phases now share one
+  4 MB total budget in precedence order, over-budget
+  files skipped whole, later smaller files still
+  considered, direct-entry/xdg-mime paths unchanged.
+  Font registration had a bounded walk but no aggregate
+  bound: 128 matches x 32 MiB could read/parse ~4 GiB
+  synchronously before the first window, and the same
+  file under alias names registered per alias; a 64 MiB
+  aggregate cap plus canonical-path dedupe now applies
+  per batch (shared across probe + substitute tiers),
+  over-budget faces skipped unread, smaller later faces
+  still register. Residuals: symlink aliases in
+  association lookup re-read (budget-bounded), hard-link
+  font aliases consume budget (cap-bounded), Segoe and
+  MS-Sans batches separate (2x64 MiB worst), real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   80286f88, targeted green `-j1` flock on merged head:
   engine desktop-entry budget 2/0, ui file_watch 9/0
   under Xvfb; both slices fail-first): OPEN FILE
