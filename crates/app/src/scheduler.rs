@@ -1100,8 +1100,7 @@ fn wait_exit_timeout(child: &mut std::process::Child) {
         match child.try_wait() {
             Ok(Some(_)) | Err(_) => return,
             Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap_bounded(child);
                 return;
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
@@ -1109,9 +1108,50 @@ fn wait_exit_timeout(child: &mut std::process::Child) {
     }
 }
 
+/// Poll `try_wait` for at most `grace`, returning the exit
+/// status if the child is reaped in time. `None` means the
+/// child was still running (or its status unreadable) when
+/// the grace expired — the caller reports an unknown verdict
+/// instead of blocking on it.
+fn reap_bounded(
+    child: &mut std::process::Child,
+    grace: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) | Err(_) => return None,
+        }
+    }
+}
+
+/// Kill `child`, then reap it with a bounded grace. A plain
+/// `child.wait()` after the kill re-opened the very hang the
+/// 10s bound exists to prevent: a kill that fails, or a child
+/// stuck uninterruptible (D-state, a wedged wrapper), blocked
+/// `apply_all` forever past the bound. Giving up after the
+/// grace leaves at most a zombie once the child does die —
+/// the status reads as unknown, which every caller already
+/// treats as failure/unknown, never success.
+fn kill_and_reap_bounded(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = reap_bounded(child, std::time::Duration::from_secs(2));
+}
+
 /// Real runner: `cmd /c` on Windows, `sh -c` elsewhere for [`run`];
 /// [`run_argv`] spawns the program directly like `ProcessStartInfo`.
 /// Errors are swallowed exactly like the specified `catch { }`.
+///
+/// Every spawn pins stdin to null: no scheduler command is
+/// ever fed input (schtasks/launchctl take argv only, the
+/// crontab scripts redirect from temp files internally, the
+/// PowerShell description call is `-NonInteractive`), so an
+/// inherited stdin only let a wrapper tool steal terminal
+/// input or block reading it until the 10s kill bound.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProcessRunner;
 
@@ -1130,13 +1170,18 @@ impl CommandRunner for ProcessRunner {
             c.args(["-c", &line]);
             c
         };
+        cmd.stdin(std::process::Stdio::null());
         if let Ok(mut child) = cmd.spawn() {
             wait_exit_timeout(&mut child);
         }
     }
 
     fn run_argv(&self, program: &str, args: &[String]) {
-        if let Ok(mut child) = std::process::Command::new(program).args(args).spawn() {
+        if let Ok(mut child) = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+        {
             wait_exit_timeout(&mut child);
         }
     }
@@ -1146,14 +1191,20 @@ impl CommandRunner for ProcessRunner {
         // argv form — no shell), but keep the exit status instead of
         // discarding it. A spawn failure means the command never ran:
         // report `Some(false)` so callers see a definitive failure.
-        let mut child = match std::process::Command::new(program).args(args).spawn() {
+        let mut child = match std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+        {
             Ok(c) => c,
             // Spawn failure = the command definitively never ran.
             Err(_) => return Some(false),
         };
         wait_exit_timeout(&mut child);
-        // After `wait_exit_timeout` the child has exited (or been
-        // killed); `try_wait` reaps the status without blocking.
+        // After `wait_exit_timeout` the child has exited, been
+        // killed, or outlived the bounded post-kill reap; the
+        // last reads `Ok(None)` here and reports unknown
+        // (`None`), never a guessed verdict.
         child.try_wait().ok()?.map(|s| s.success())
     }
 
@@ -1164,6 +1215,7 @@ impl CommandRunner for ProcessRunner {
         // so it produced no code a caller could classify.
         let mut child = std::process::Command::new(program)
             .args(args)
+            .stdin(std::process::Stdio::null())
             .spawn()
             .ok()?;
         wait_exit_timeout(&mut child);
@@ -1180,6 +1232,7 @@ impl CommandRunner for ProcessRunner {
         const CAPTURE_BOUND: usize = 1024 * 1024;
         let mut child = match std::process::Command::new(program)
             .args(args)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -1233,6 +1286,7 @@ impl CommandRunner for ProcessRunner {
         // read-only probe: schtasks /query, crontab -l,
         // launchctl print-disabled).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut killed_for_bound = false;
         loop {
             match child.try_wait() {
                 Ok(Some(_)) | Err(_) => break,
@@ -1240,14 +1294,21 @@ impl CommandRunner for ProcessRunner {
                     if over_bound.load(Ordering::Relaxed)
                         || std::time::Instant::now() >= deadline =>
                 {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    // Bounded reap: a failed kill or an
+                    // uninterruptible child must not hang
+                    // `apply_all` past the bound (see
+                    // `kill_and_reap_bounded`).
+                    kill_and_reap_bounded(&mut child);
+                    killed_for_bound = true;
                     break;
                 }
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
             }
         }
-        if over_bound.load(Ordering::Relaxed) {
+        if killed_for_bound || over_bound.load(Ordering::Relaxed) {
+            // Over-bound and deadline kills report unknown
+            // (`None` — trust the applied marker), never a
+            // partial-output verdict.
             abandoned.store(true, Ordering::Relaxed);
             return None;
         }
@@ -17404,6 +17465,100 @@ mod tests {
             &["-c".to_string(), "printf probe-output".to_string()],
         );
         assert_eq!(got, Some((true, b"probe-output".to_vec())));
+    }
+
+    /// Scheduler probes are read-only and never fed input, so
+    /// their stdin must be `/dev/null`, not the app's: an
+    /// inherited terminal/pipe let a wrapper tool steal
+    /// terminal input or block reading it until the 10s kill
+    /// bound at startup. The child reports whether fd 0 is
+    /// `/dev/null` itself (`-ef`), which discriminates
+    /// whenever the test harness stdin is anything else; if
+    /// the harness already runs with `/dev/null` stdin the
+    /// inherited fd is indistinguishable — and harmless.
+    #[cfg(unix)]
+    #[test]
+    fn capture_argv_stdin_is_null() {
+        let got = ProcessRunner.capture_argv(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "if [ /dev/fd/0 -ef /dev/null ]; then printf null; else printf inherited; fi"
+                    .to_string(),
+            ],
+        );
+        assert_eq!(got, Some((true, b"null".to_vec())));
+    }
+
+    /// Same stdin rule on the non-capture runner paths
+    /// (schtasks create/delete, launchctl load/enable, the
+    /// crontab scripts — which redirect from temp files
+    /// internally, never from the app's stdin): a tool that
+    /// prompts or reads stdin must see EOF at once instead
+    /// of consuming the terminal or hanging to the kill
+    /// bound.
+    #[cfg(unix)]
+    #[test]
+    fn try_run_argv_stdin_is_null() {
+        let out_file =
+            std::env::temp_dir().join(format!("or_sched_stdin_{}.txt", std::process::id()));
+        let _ = fs::remove_file(&out_file);
+        let status = ProcessRunner.try_run_argv(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                format!(
+                    "if [ /dev/fd/0 -ef /dev/null ]; then printf null > '{}'; \
+                     else printf inherited > '{}'; fi",
+                    out_file.display(),
+                    out_file.display()
+                ),
+            ],
+        );
+        let got = fs::read_to_string(&out_file).unwrap_or_default();
+        let _ = fs::remove_file(&out_file);
+        assert_eq!(status, Some(true));
+        assert_eq!(got, "null");
+    }
+
+    /// The post-kill reap is bounded: a child that is still
+    /// running when the grace expires (kill failed, or the
+    /// child is uninterruptible) yields `None` promptly
+    /// instead of blocking `apply_all` forever past the 10s
+    /// bound the way a plain `child.wait()` did. A child
+    /// that does exit inside the grace still reports its
+    /// real status.
+    #[cfg(unix)]
+    #[test]
+    fn reap_bounded_gives_up_on_live_child() {
+        let mut live = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleeper");
+        let started = std::time::Instant::now();
+        let got = reap_bounded(&mut live, std::time::Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        // Never leak the sleeper, pass or fail.
+        let _ = live.kill();
+        let _ = live.wait();
+        assert!(got.is_none(), "live child reported {got:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "bounded reap took {elapsed:?}"
+        );
+
+        let mut done = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 3"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn exiter");
+        let status = reap_bounded(&mut done, std::time::Duration::from_secs(2));
+        assert_eq!(status.and_then(|s| s.code()), Some(3));
     }
 
     /// Once captured output passes the bound the verdict is
