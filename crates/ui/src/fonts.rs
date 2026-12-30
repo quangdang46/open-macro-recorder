@@ -263,7 +263,7 @@ fn is_real_ms_sans_serif_file(lower_name: &str) -> bool {
 
 /// Substitute priority for a lowercase file name, lower is better:
 /// Tahoma, then Liberation Sans, then Arimo (see
-/// [`register_ms_sans_serif`]). The `name[` forms are variable-font
+/// `register_ms_sans_serif_into`). The `name[` forms are variable-font
 /// downloads (`Arimo[wght].ttf`, `LiberationSans[wght].ttf`), and
 /// the plain `name.` forms are a lone face installed under the
 /// bare family file name (`LiberationSans.ttf`, `Arimo.ttf`) with
@@ -315,17 +315,6 @@ pub(crate) fn read_font_file(path: &Path) -> Option<Vec<u8>> {
     (data.len() as u64 <= MAX_FONT_FILE_BYTES).then_some(data)
 }
 
-/// Register every file in `files` into the shared collection,
-/// optionally under an overridden family name. Returns how many
-/// files actually contributed a face: a corrupt/empty file that
-/// fontique rejects must not count, or it would block the fallback
-/// chain in [`register_ms_sans_serif`] (a broken `tahoma.ttf`
-/// preventing Liberation Sans from ever being tried).
-fn register_files(files: &[PathBuf], family_override: Option<&str>) -> usize {
-    let mut collection = slint::fontique_011::shared_collection();
-    register_files_into(&mut collection, files, family_override)
-}
-
 /// Aggregate bytes one startup registration may read and parse.
 /// The walk caps matches at 128 and [`read_font_file`] caps each
 /// file at 32 MiB, but nothing capped the total: a font dir full
@@ -336,15 +325,61 @@ fn register_files(files: &[PathBuf], family_override: Option<&str>) -> usize {
 /// and past it later files are skipped, keeping what registered.
 const MAX_FONT_REGISTRATION_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Shared registration budget: aggregate bytes plus the canonical
-/// paths already attempted, so the same underlying file reached
-/// through several names (symlinked font dirs, a real-face file
-/// that is also a substitute candidate) is read and registered
-/// once, not once per alias. Shared across the real-face probe
-/// and every substitute tier in [`register_ms_sans_serif_into`].
+/// Identity of an underlying font file for dedupe. Canonical
+/// paths collapse symlinks but not hard links: the same inode
+/// under several names (a font dir full of hard-linked copies)
+/// has a distinct canonical path per alias, so each alias was
+/// re-read and re-registered, burning the aggregate budget that
+/// later distinct faces needed. On Unix the (device, inode)
+/// pair identifies the file itself; elsewhere (Windows) the
+/// canonical path remains the key, so hard-link aliases there
+/// still rely on the aggregate byte cap alone.
+#[derive(PartialEq, Eq, Hash)]
+enum FontFileKey {
+    #[cfg(unix)]
+    Inode {
+        dev: u64,
+        ino: u64,
+    },
+    Path(PathBuf),
+}
+
+fn font_file_key(path: &Path) -> FontFileKey {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // `metadata` follows symlinks, so symlink and hard-link
+        // aliases of one file share a key.
+        if let Ok(metadata) = std::fs::metadata(path) {
+            return FontFileKey::Inode {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            };
+        }
+    }
+    // A path that cannot be canonicalised falls back to itself
+    // (the read below then fails as before).
+    FontFileKey::Path(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// Shared registration budget: aggregate bytes plus the files
+/// already attempted, so the same underlying file reached
+/// through several names (symlinked font dirs, hard-link
+/// aliases, a real-face file that is also a substitute
+/// candidate) is read and registered once, not once per alias.
+/// The family override is part of the dedupe key: the same file
+/// presented under a different family name is a distinct
+/// registration (e.g. hard-linked as both a Segoe face and a
+/// Tahoma substitute), while the byte budget still bounds the
+/// total. So is the collection scope: the real-face probe
+/// validates in a throwaway collection, so a file already
+/// registered in the main collection (hard-linked under a
+/// Segoe name) must still be probed, or a usable real face
+/// would look absent and a substitute would wrongly register. One budget spans all of startup registration (see
+/// [`register_startup_fonts`]), not one per batch.
 struct RegistrationBudget {
     remaining_bytes: u64,
-    seen: std::collections::HashSet<PathBuf>,
+    seen: std::collections::HashSet<(FontFileKey, &'static str, Option<String>)>,
 }
 
 impl RegistrationBudget {
@@ -356,9 +391,15 @@ impl RegistrationBudget {
     }
 }
 
-/// [`register_files`] against an explicit collection (split out so
-/// tests can use a private collection instead of initialising the
-/// platform backend via the shared one).
+/// Register `files` against an explicit collection, optionally
+/// under an overridden family name (split out so tests can use a
+/// private collection instead of initialising the platform
+/// backend via the shared one). Returns how many files actually
+/// contributed a face: a corrupt/empty file that fontique
+/// rejects must not count, or it would block the fallback chain
+/// in `register_ms_sans_serif_into` (a broken `tahoma.ttf`
+/// preventing Liberation Sans from ever being tried).
+#[cfg(test)]
 fn register_files_into(
     collection: &mut slint::fontique_011::fontique::Collection,
     files: &[PathBuf],
@@ -368,25 +409,32 @@ fn register_files_into(
         collection,
         files,
         family_override,
+        "main",
         &mut RegistrationBudget::new(),
     )
 }
 
-/// [`register_files_into`] against a shared [`RegistrationBudget`].
+/// `register_files_into` against a shared [`RegistrationBudget`].
+/// `scope` names the destination collection for dedupe (see
+/// [`RegistrationBudget`]).
 fn register_files_into_with_budget(
     collection: &mut slint::fontique_011::fontique::Collection,
     files: &[PathBuf],
     family_override: Option<&str>,
+    scope: &'static str,
     budget: &mut RegistrationBudget,
 ) -> usize {
     use slint::fontique_011::fontique::{self, FontInfoOverride};
     let mut registered = 0;
     for path in files {
-        // Drop aliases of a file already attempted; a path that
-        // cannot be canonicalised falls back to itself (the read
-        // below then fails as before).
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        if !budget.seen.insert(canonical) {
+        // Drop aliases of a file already attempted under the
+        // same family presentation.
+        let key = (
+            font_file_key(path),
+            scope,
+            family_override.map(str::to_string),
+        );
+        if !budget.seen.insert(key) {
             continue;
         }
         // Skip (without reading) a file that no longer fits the
@@ -419,12 +467,60 @@ fn register_files_into_with_budget(
     registered
 }
 
-/// Register every `segoe*.ttf` found on disk into Slint's shared font
-/// collection. Returns the number of font files registered; 0 means the
-/// family stays unresolved and Slint uses its normal fallback.
-pub fn register_segoe_ui() -> usize {
-    let files = font_files_matching(&candidate_dirs(), is_segoe_file);
-    register_files(&files, None)
+/// Register the startup faces into Slint's shared font
+/// collection: every `segoe*.ttf` found on disk (the toolbar
+/// labels request "Segoe UI"; 0 registered means the family
+/// stays unresolved and Slint uses its normal fallback), then
+/// the "Microsoft Sans Serif" substitute described on
+/// `register_ms_sans_serif_into`. Both batches share one
+/// [`RegistrationBudget`]: with a fresh budget per batch the
+/// aggregate cap was really twice
+/// [`MAX_FONT_REGISTRATION_BYTES`] before the first window.
+/// Registration order is unchanged (Segoe first, then the
+/// substitute tiers), so which faces win is unchanged whenever
+/// the combined set fits the budget. Returns how many files
+/// each batch registered.
+pub fn register_startup_fonts() -> (usize, usize) {
+    let dirs = candidate_dirs();
+    let segoe_files = font_files_matching(&dirs, is_segoe_file);
+    let ms_files = font_files_matching(&dirs, |name| {
+        is_real_ms_sans_serif_file(name) || substitute_priority(name).is_some()
+    });
+    let mut collection = slint::fontique_011::shared_collection();
+    register_startup_fonts_into_with_budget(
+        &mut collection,
+        &segoe_files,
+        &ms_files,
+        &mut RegistrationBudget::new(),
+    )
+}
+
+/// [`register_startup_fonts`] against an explicit collection and
+/// file lists (split out so tests can use a private collection).
+#[cfg(test)]
+fn register_startup_fonts_into(
+    collection: &mut slint::fontique_011::fontique::Collection,
+    segoe_files: &[PathBuf],
+    ms_files: &[PathBuf],
+) -> (usize, usize) {
+    register_startup_fonts_into_with_budget(
+        collection,
+        segoe_files,
+        ms_files,
+        &mut RegistrationBudget::new(),
+    )
+}
+
+/// `register_startup_fonts_into` against a shared budget.
+fn register_startup_fonts_into_with_budget(
+    collection: &mut slint::fontique_011::fontique::Collection,
+    segoe_files: &[PathBuf],
+    ms_files: &[PathBuf],
+    budget: &mut RegistrationBudget,
+) -> (usize, usize) {
+    let segoe = register_files_into_with_budget(collection, segoe_files, None, "main", budget);
+    let ms = register_ms_sans_serif_into_with_budget(collection, ms_files, budget);
+    (segoe, ms)
 }
 
 /// Register a metric-compatible substitute under the family name
@@ -454,24 +550,20 @@ pub fn register_segoe_ui() -> usize {
 /// substitute, exactly like a broken substitute tier falls through
 /// to the next tier instead of leaving the wide system fallback in
 /// place.
-/// Returns the number of font files registered.
-pub fn register_ms_sans_serif() -> usize {
-    // One walk of the font tree, partitioned by tier, instead of a
-    // full recursive walk per tier at startup.
-    let files = font_files_matching(&candidate_dirs(), |name| {
-        is_real_ms_sans_serif_file(name) || substitute_priority(name).is_some()
-    });
-    let mut collection = slint::fontique_011::shared_collection();
-    register_ms_sans_serif_into(&mut collection, &files)
-}
-
-/// [`register_ms_sans_serif`] against an explicit collection and
-/// file list (split out so tests can use a private collection
-/// instead of initialising the platform backend via the shared
-/// one, like [`register_files_into`]).
+#[cfg(test)]
 fn register_ms_sans_serif_into(
     collection: &mut slint::fontique_011::fontique::Collection,
     files: &[PathBuf],
+) -> usize {
+    register_ms_sans_serif_into_with_budget(collection, files, &mut RegistrationBudget::new())
+}
+
+/// `register_ms_sans_serif_into` against a shared budget (the
+/// real-face probe and every substitute tier draw on it too).
+fn register_ms_sans_serif_into_with_budget(
+    collection: &mut slint::fontique_011::fontique::Collection,
+    files: &[PathBuf],
+    budget: &mut RegistrationBudget,
 ) -> usize {
     let mut real: Vec<PathBuf> = Vec::new();
     let mut tiers: [Vec<PathBuf>; 3] = Default::default();
@@ -489,7 +581,6 @@ fn register_ms_sans_serif_into(
             tiers[priority].push(file.clone());
         }
     }
-    let mut budget = RegistrationBudget::new();
     if !real.is_empty() {
         // Only a candidate that actually contributes a face counts
         // as the real face being present. Validate in a throwaway
@@ -502,7 +593,7 @@ fn register_ms_sans_serif_into(
             shared: false,
             system_fonts: false,
         });
-        if register_files_into_with_budget(&mut probe, &real, None, &mut budget) > 0 {
+        if register_files_into_with_budget(&mut probe, &real, None, "probe", budget) > 0 {
             return 0;
         }
     }
@@ -511,7 +602,8 @@ fn register_ms_sans_serif_into(
             collection,
             tier,
             Some("Microsoft Sans Serif"),
-            &mut budget,
+            "main",
+            budget,
         );
         if registered > 0 {
             return registered;
@@ -803,12 +895,10 @@ mod tests {
         });
         let registered = register_files_into(&mut collection, &files, None);
         let _ = std::fs::remove_dir_all(&root);
-        assert!(registered > 0, "registered {registered}");
-        assert!(
-            registered < files.len(),
-            "registered all {} copies with no aggregate bound",
-            files.len()
-        );
+        // All 200 paths are hard links to one inode, so exactly
+        // one registration survives dedupe (the aggregate cap
+        // alone used to let ~160 of them through).
+        assert_eq!(registered, 1);
     }
 
     #[cfg(unix)]
@@ -832,6 +922,99 @@ mod tests {
         let registered = register_files_into(&mut collection, &[real.to_path_buf(), alias], None);
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(registered, 1);
+    }
+
+    #[test]
+    fn register_files_drops_hard_link_aliases_of_same_file() {
+        // Hard links have distinct canonical paths, so path-based
+        // dedupe re-read and re-registered the same underlying
+        // file once per alias, burning the aggregate budget that
+        // later distinct faces needed.
+        use slint::fontique_011::fontique::{Collection, CollectionOptions};
+        let real = Path::new("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf");
+        if !real.exists() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "openrecorder-fonts-hardlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let local = root.join("source.ttf");
+        std::fs::copy(real, &local).unwrap();
+        let mut files = Vec::new();
+        for i in 0..3 {
+            let path = root.join(format!("segoe{i}.ttf"));
+            std::fs::hard_link(&local, &path).unwrap();
+            files.push(path);
+        }
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        let registered = register_files_into(&mut collection, &files, None);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(registered, 1);
+    }
+
+    #[test]
+    fn startup_batches_share_one_registration_budget() {
+        // The Segoe and MS Sans Serif batches each used to get a
+        // fresh aggregate budget, so startup could read and parse
+        // twice the cap before the first window. One shared
+        // budget must span both, in the original order.
+        use slint::fontique_011::fontique::{Collection, CollectionOptions};
+        let real = Path::new("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf");
+        if !real.exists() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "openrecorder-fonts-shared-budget-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // Distinct inodes (copies, not links) with identical
+        // content, one per batch.
+        let segoe = root.join("segoeui.ttf");
+        std::fs::copy(real, &segoe).unwrap();
+        let tahoma = root.join("tahoma.ttf");
+        std::fs::copy(real, &tahoma).unwrap();
+        let file_len = std::fs::metadata(real).unwrap().len();
+
+        // Budget for exactly one file: Segoe (first) registers,
+        // the substitute no longer fits.
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        let mut budget = RegistrationBudget {
+            remaining_bytes: file_len,
+            seen: Default::default(),
+        };
+        let counts = register_startup_fonts_into_with_budget(
+            &mut collection,
+            std::slice::from_ref(&segoe),
+            std::slice::from_ref(&tahoma),
+            &mut budget,
+        );
+        assert_eq!(counts, (1, 0));
+        assert_eq!(budget.remaining_bytes, 0);
+
+        // With room for both, both register: sharing the budget
+        // does not change which faces win.
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        let counts = register_startup_fonts_into(
+            &mut collection,
+            std::slice::from_ref(&segoe),
+            std::slice::from_ref(&tahoma),
+        );
+        assert_eq!(counts, (1, 1));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1170,10 +1170,11 @@ fn desktop_candidate_paths(
 /// an entry that no longer
 /// fits the remaining budget is skipped whole — never parsed
 /// as a truncated prefix — and a later entry that does fit
-/// still launches. The same path reached via two IDs (the
+/// still launches. The same entry reached via two IDs (the
 /// exact derived ID and the basename fallback can name one
-/// entry) is read once; a repeat could only decline again,
-/// or it would already have launched.
+/// entry), or through symlink/hardlink aliases of one file,
+/// is read once, in first-match order; a repeat could only
+/// decline again, or it would already have launched.
 #[cfg(target_os = "linux")]
 fn first_usable_associated_launch(
     desktop_paths: &[std::path::PathBuf],
@@ -1207,6 +1208,8 @@ fn first_usable_associated_launch_with_budget(
     remaining: &mut usize,
 ) -> Option<AssociatedLaunch> {
     let mut seen: std::collections::HashSet<&std::path::Path> = std::collections::HashSet::new();
+    let mut seen_identities: std::collections::HashSet<(u64, u64)> =
+        std::collections::HashSet::new();
     desktop_paths.iter().find_map(|desktop_path| {
         if !seen.insert(desktop_path.as_path()) {
             return None;
@@ -1218,6 +1221,7 @@ fn first_usable_associated_launch_with_budget(
             cwd,
             path_var,
             remaining,
+            &mut seen_identities,
         )
     })
 }
@@ -1230,6 +1234,7 @@ fn associated_launch_from_entry(
     cwd: &std::path::Path,
     path_var: Option<&std::ffi::OsStr>,
     entry_budget: &mut usize,
+    seen_identities: &mut std::collections::HashSet<(u64, u64)>,
 ) -> Option<AssociatedLaunch> {
     let AssociatedLaunch {
         mut argv,
@@ -1241,6 +1246,7 @@ fn associated_launch_from_entry(
         cwd,
         path_var,
         entry_budget,
+        seen_identities,
     )?;
     argv[0] = resolve_associated_program(std::path::Path::new(&argv[0]), cwd, path_var)?;
     // `Exec=env VAR=… app %f`: the real program sits behind the
@@ -1717,7 +1723,35 @@ fn read_desktop_association_text_capped(
     path: &std::path::Path,
     max_bytes: u64,
 ) -> (Option<String>, usize) {
+    read_desktop_association_text_capped_seen(path, max_bytes, None)
+}
+
+/// [`read_desktop_association_text_capped`] with alias
+/// dedupe: when `seen` is given, the opened file's identity
+/// (`st_dev`, `st_ino` from the fd, so the file actually
+/// opened is judged, not a path checked earlier) is recorded
+/// in it, and a later probe of the same underlying file —
+/// the same path again, or a symlink/hardlink alias of it
+/// (a symlinked config/data directory, an entry installed
+/// under several names) — declines without reading or
+/// charging the shared budget again. The first attempt's
+/// verdict stands for its aliases: the contents are the
+/// same file's, and the cap a caller passes only shrinks as
+/// its budget is spent, so an alias could only decline the
+/// same way or re-read the same bytes. A path that cannot
+/// be opened records no identity and declines as before.
+/// Callers keep one `seen` set per resolution phase: the
+/// same file probed as a `mimeapps.list` and later as a
+/// candidate entry is parsed differently in each phase, so
+/// it is read once per phase, not once overall.
+#[cfg(target_os = "linux")]
+fn read_desktop_association_text_capped_seen(
+    path: &std::path::Path,
+    max_bytes: u64,
+    seen: Option<&mut std::collections::HashSet<(u64, u64)>>,
+) -> (Option<String>, usize) {
     use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).custom_flags(libc::O_NONBLOCK);
@@ -1727,6 +1761,11 @@ fn read_desktop_association_text_capped(
     let Ok(metadata) = file.metadata() else {
         return (None, 0);
     };
+    if let Some(seen) = seen {
+        if !seen.insert((metadata.dev(), metadata.ino())) {
+            return (None, 0);
+        }
+    }
     if !metadata.is_file() || metadata.len() > max_bytes {
         return (None, 0);
     }
@@ -1762,9 +1801,10 @@ const DESKTOP_ASSOCIATION_MAX_TOTAL_BYTES: usize = 4_000_000;
 /// order, duplicates and path-shaped IDs dropped. Bounded:
 /// an oversized list file is skipped, the bytes read across
 /// every probed list share the resolution's one budget
-/// ([`DESKTOP_ASSOCIATION_MAX_TOTAL_BYTES`]), the same path probed
-/// twice (a config directory that is also a data directory's
-/// `applications/`) is read once, and at most a handful of
+/// ([`DESKTOP_ASSOCIATION_MAX_TOTAL_BYTES`]), the same file probed
+/// twice — the same path (a config directory that is also a
+/// data directory's `applications/`) or a symlink/hardlink
+/// alias of it — is read once, and at most a handful of
 /// candidates are ever tried, so pathological
 /// `mimeapps.list` files cannot stall playback. A list that
 /// no longer fits the remaining budget is skipped whole —
@@ -1795,6 +1835,8 @@ fn added_association_ids_with_budget(
     let mut ids: Vec<String> = Vec::new();
     let mut seen_files: std::collections::HashSet<&std::path::Path> =
         std::collections::HashSet::new();
+    let mut seen_identities: std::collections::HashSet<(u64, u64)> =
+        std::collections::HashSet::new();
     for file in files {
         if *remaining == 0 {
             break;
@@ -1803,7 +1845,8 @@ fn added_association_ids_with_budget(
             continue;
         }
         let cap = (DESKTOP_ASSOCIATION_MAX_FILE_BYTES as usize).min(*remaining) as u64;
-        let (contents, charged) = read_desktop_association_text_capped(file, cap);
+        let (contents, charged) =
+            read_desktop_association_text_capped_seen(file, cap, Some(&mut seen_identities));
         *remaining = remaining.saturating_sub(charged);
         let Some(contents) = contents else {
             continue;
@@ -2044,7 +2087,10 @@ fn desktop_entry_launch(
 /// is capped at what remains, charged by bytes actually
 /// read, and an entry that no longer fits declines whole
 /// before any byte is read, so a later, smaller candidate
-/// can still be tried.
+/// can still be tried. `seen_identities` carries the
+/// candidates already attempted, so an alias of one of them
+/// declines without a second read (see
+/// [`read_desktop_association_text_capped_seen`]).
 #[cfg(target_os = "linux")]
 fn desktop_entry_launch_with_budget(
     desktop_path: &std::path::Path,
@@ -2053,9 +2099,11 @@ fn desktop_entry_launch_with_budget(
     cwd: &std::path::Path,
     path_var: Option<&std::ffi::OsStr>,
     remaining: &mut usize,
+    seen_identities: &mut std::collections::HashSet<(u64, u64)>,
 ) -> Option<AssociatedLaunch> {
     let cap = (DESKTOP_ASSOCIATION_MAX_FILE_BYTES as usize).min(*remaining) as u64;
-    let (contents, charged) = read_desktop_association_text_capped(desktop_path, cap);
+    let (contents, charged) =
+        read_desktop_association_text_capped_seen(desktop_path, cap, Some(seen_identities));
     *remaining = remaining.saturating_sub(charged);
     let contents = contents?;
     desktop_entry_launch_from_contents(&contents, desktop_path, target, extra, cwd, path_var)
@@ -5864,6 +5912,149 @@ mod tests {
         );
         assert_eq!(
             launch.map(|launch| launch.argv[0].clone()),
+            Some(small_bin.into_os_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: the association dedupe keyed on the lexical
+    /// path only, so the same underlying file reached through
+    /// symlink or hardlink aliases (a symlinked config/data
+    /// directory, an entry installed under several names) was
+    /// re-read and re-charged against the shared budget once
+    /// per alias — enough aliases of one large list/entry
+    /// spent the whole budget and pushed later, distinct
+    /// candidates out of the resolution. Aliases of a file
+    /// already read in the same phase are now dropped by
+    /// file identity, keeping first-match order: a usable
+    /// entry reached only through an alias still launches,
+    /// and a dangling alias still just declines.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_association_aliases_are_read_once() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-association-alias-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let write_padded = |path: &std::path::Path, head: String| {
+            let mut body = head;
+            body.push_str(&"x".repeat(900_000 - body.len() - 1));
+            body.push('\n');
+            assert_eq!(body.len(), 900_000);
+            std::fs::write(path, body).unwrap();
+        };
+        // Four distinct 900_000-byte lists fit the shared
+        // 4_000_000-byte budget; symlink and hardlink aliases
+        // of the first list must not spend it again.
+        let mut lists = Vec::new();
+        for i in 0..4 {
+            let path = dir.join(format!("list-{i}.list"));
+            write_padded(
+                &path,
+                format!("[Added Associations]\napplication/x-test=candidate-{i}.desktop;\n#"),
+            );
+            lists.push(path);
+        }
+        let list_symlink = dir.join("sub/list-alias.list");
+        std::os::unix::fs::symlink(&lists[0], &list_symlink).unwrap();
+        let list_hardlink = dir.join("list-hardlink.list");
+        std::fs::hard_link(&lists[0], &list_hardlink).unwrap();
+        let small_list = dir.join("small.list");
+        std::fs::write(
+            &small_list,
+            "[Added Associations]\napplication/x-test=small.desktop;\n",
+        )
+        .unwrap();
+        let mut files = vec![lists[0].clone(), list_symlink, list_hardlink];
+        files.extend(lists.iter().skip(1).cloned());
+        files.push(small_list);
+        assert_eq!(
+            added_association_ids("application/x-test", &files),
+            vec![
+                "candidate-0.desktop".to_string(),
+                "candidate-1.desktop".to_string(),
+                "candidate-2.desktop".to_string(),
+                "candidate-3.desktop".to_string(),
+                "small.desktop".to_string(),
+            ]
+        );
+
+        // The same for candidate entries: aliases of one large
+        // declining entry are read once, so the large usable
+        // entry behind them still fits the budget and wins
+        // over the small one after it.
+        let write_exe = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let large_bin = write_exe("large-editor");
+        let small_bin = write_exe("small-editor");
+        let declining = dir.join("declining.desktop");
+        write_padded(
+            &declining,
+            format!(
+                "[Desktop Entry]\nType=Application\nExec={} %f\nHidden=true\n#",
+                large_bin.display()
+            ),
+        );
+        let declining_symlink = dir.join("sub/declining-alias.desktop");
+        std::os::unix::fs::symlink(&declining, &declining_symlink).unwrap();
+        let declining_hardlink = dir.join("declining-hardlink.desktop");
+        std::fs::hard_link(&declining, &declining_hardlink).unwrap();
+        let declining_symlink2 = dir.join("declining-alias2.desktop");
+        std::os::unix::fs::symlink(&declining, &declining_symlink2).unwrap();
+        let large_good = dir.join("large-good.desktop");
+        write_padded(
+            &large_good,
+            format!(
+                "[Desktop Entry]\nType=Application\nExec={} %f\n#",
+                large_bin.display()
+            ),
+        );
+        let small_good = dir.join("small-good.desktop");
+        std::fs::write(
+            &small_good,
+            format!(
+                "[Desktop Entry]\nType=Application\nExec={} %f\n",
+                small_bin.display()
+            ),
+        )
+        .unwrap();
+        let target = AssociatedTarget {
+            file: OsString::from("/home/u/notes.txt"),
+            uri: file_uri(std::path::Path::new("/home/u/notes.txt")),
+        };
+        let extra = vec!["--line".to_string()];
+        let launch_program = |paths: &[std::path::PathBuf]| {
+            first_usable_associated_launch(paths, Some(&target), &extra, &dir, None)
+                .map(|launch| launch.argv[0].clone())
+        };
+        assert_eq!(
+            launch_program(&[
+                declining,
+                declining_symlink,
+                declining_hardlink,
+                declining_symlink2,
+                large_good,
+                small_good.clone(),
+            ]),
+            Some(large_bin.into_os_string())
+        );
+        // A usable entry reached only through a symlink alias
+        // still launches, and a dangling alias before it still
+        // just declines.
+        let small_alias = dir.join("sub/small-alias.desktop");
+        std::os::unix::fs::symlink(&small_good, &small_alias).unwrap();
+        let dangling = dir.join("dangling.desktop");
+        std::os::unix::fs::symlink(dir.join("missing.desktop"), &dangling).unwrap();
+        assert_eq!(
+            launch_program(&[dangling, small_alias]),
             Some(small_bin.into_os_string())
         );
         let _ = std::fs::remove_dir_all(&dir);
