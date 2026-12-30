@@ -10346,6 +10346,29 @@ evidence from the named platform before it is marked done.
   path variant, real Windows/macOS/desktop DOC-20;
   maintainer decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-31 (merged head
+  13db51d3, targeted green `-j1` flock on merged head:
+  ui url_/row_accessible/placeholder_row 18/0; both
+  fail-first): OPEN WEBSITE accepted literal `< > ^ |`
+  and percent-encoded forbidden host punctuation
+  (incl. encoded authority delimiters and fullwidth/
+  small IDNA-mapped forms) that no browser can open,
+  deferring failure to playback; the percent-decoded
+  host is now judged against the forbidden set at
+  save, while empty userinfo (browsers normalise it),
+  underscore/brace/backtick hosts, IDN, IPv6, userinfo
+  and untouched stored targets stay accepted. The
+  command-row accessible description joined detail
+  columns with a plain space, so values containing
+  spaces collided into identical announcements and
+  empty columns added stray spaces; non-empty columns
+  now join with `"; "`, visual rendering unchanged.
+  Residuals: bracketed hosts not validated as IP
+  literals (`[hello]` saves), other IDNA-mapped forms
+  uncovered, a value containing `"; "` can mimic a
+  boundary, real AT/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
