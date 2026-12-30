@@ -225,11 +225,7 @@ impl PortalInjector {
     /// [`Self::connect`] over an existing connection (the fake-portal
     /// test drives this against a private bus).
     pub fn connect_on(conn: Connection, token_path: Option<PathBuf>) -> PortalResult<Self> {
-        let restore_token = token_path
-            .as_deref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let restore_token = token_path.as_deref().and_then(load_restore_token);
 
         // CreateSession -> session_handle in the Response results.
         let mut options: HashMap<&str, Value<'_>> = HashMap::new();
@@ -652,18 +648,49 @@ fn parse_streams(value: &OwnedValue) -> Vec<PortalStream> {
         .collect()
 }
 
-/// Save the restore token `0600` (best-effort: a failed save only
-/// costs a consent dialog next run, never the current session).
+/// Largest restore-token file [`load_restore_token`] will read.
+/// Portal restore tokens are short opaque strings; this is orders
+/// of magnitude above any real one, so only a corrupted or
+/// replaced file ever reaches it.
+const MAX_RESTORE_TOKEN_BYTES: u64 = 64 * 1024;
+
 /// Load a saved portal restore token, if present and non-empty.
 /// Shared by the RemoteDesktop and InputCapture clients (each has
 /// its own token file).
+///
+/// The read is bounded and refuses non-regular files: this runs
+/// on the first playback injection / recording capture, with no
+/// cancel once it starts, so a token path replaced by a FIFO or
+/// device (or a symlink to one, e.g. `/dev/zero`) must fail fast
+/// instead of blocking the open/read indefinitely, and a huge
+/// regular file (sync corruption, a stray copy over the token)
+/// must not be loaded whole. Either case reads as "no token":
+/// the portal simply re-prompts for consent and the fresh token
+/// overwrites the bad file on save. The size is checked from
+/// metadata before reading and again on the bytes actually read,
+/// so a file that grows between the two is still refused.
 pub(crate) fn load_restore_token(path: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    use std::io::Read as _;
+    let md = std::fs::metadata(path).ok()?;
+    if !md.is_file() || md.len() > MAX_RESTORE_TOKEN_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_RESTORE_TOKEN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_RESTORE_TOKEN_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let token = text.trim();
+    (!token.is_empty()).then(|| token.to_owned())
 }
 
+/// Save the restore token `0600` (best-effort: a failed save only
+/// costs a consent dialog next run, never the current session).
 pub(crate) fn save_restore_token(path: &std::path::Path, token: &str) {
     if let Some(parent) = path.parent() {
         let _ = crate::settings_store::ensure_config_dir(parent);
@@ -712,6 +739,36 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(litter.is_empty(), "tmp litter left behind: {litter:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_token_load_rejects_oversize_and_non_regular_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-token-bound-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("restore-token");
+        // A normal token still loads (trimmed, as before).
+        std::fs::write(&path, "  real-token\n").unwrap();
+        assert_eq!(load_restore_token(&path).as_deref(), Some("real-token"));
+        // A token file replaced by a huge blob (sync corruption, a
+        // stray copy) must read as "no token" — re-prompting for
+        // consent — instead of being loaded whole on the first
+        // playback/recording injection.
+        std::fs::write(&path, "a".repeat(1024 * 1024)).unwrap();
+        assert_eq!(load_restore_token(&path), None);
+        // A FIFO in place of the token file must fail fast, not
+        // block the open waiting for a writer that never comes.
+        std::fs::remove_file(&path).unwrap();
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert_eq!(load_restore_token(&path), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
