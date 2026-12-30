@@ -689,17 +689,29 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
                     // one pair from it too; without a detached
                     // `=` the pair already went above and a second
                     // strip would unquote `""false""` twice.
-                    let value = match next.strip_prefix('=') {
-                        Some(detached) => unquote_value(detached),
-                        None => next,
-                    }
-                    .trim();
-                    if [
-                        "true", "false", "1", "0", "yes", "no", "on", "off", "y", "n", "t", "f",
-                        "enabled", "disabled", "enable", "disable",
-                    ]
-                    .iter()
-                    .any(|spelling| value.eq_ignore_ascii_case(spelling))
+                    let (value, detached) = match next.strip_prefix('=') {
+                        Some(detached) => (unquote_value(detached).trim(), true),
+                        None => (next, false),
+                    };
+                    // A detached tail trips whatever follows the
+                    // `=` (`=maybe`, `=2`, a bare `=`): the inline
+                    // spelling rejects those values, so the space
+                    // form must not compile a same-named file with
+                    // the flag set instead. The one exception is a
+                    // value still carrying its own quote pair after
+                    // the one pair above went (`=""false""`) — a
+                    // literal name, as before.
+                    let detached_tail = detached
+                        && !(value.len() >= 2
+                            && value.starts_with('"')
+                            && value.ends_with('"'));
+                    if detached_tail
+                        || [
+                            "true", "false", "1", "0", "yes", "no", "on", "off", "y", "n", "t",
+                            "f", "enabled", "disabled", "enable", "disable",
+                        ]
+                        .iter()
+                        .any(|spelling| value.eq_ignore_ascii_case(spelling))
                     {
                         stray_bool_value = Some((next.to_string(), flag));
                     }
@@ -2725,6 +2737,68 @@ mod tests {
         assert_eq!(a.output, Some(PathBuf::from("./=out.exe")));
         let a = args_of(parse(&["in.mcr", "-o", "out=1.exe"]).unwrap());
         assert_eq!(a.output, Some(PathBuf::from("out=1.exe")));
+    }
+
+    #[test]
+    fn bare_bool_flag_detached_equals_any_value_is_not_the_input() {
+        // The stray-value guard only judged detached tails whose
+        // value was a recognised boolean spelling, so a detached
+        // tail with any other value (`--licensed =maybe`, a typo
+        // like `=fals`, `=2`, or a bare `=` / `=""` with nothing
+        // after it) became the input and compiled a same-named
+        // file with the flag SET — while the inline spelling
+        // (`--licensed=maybe`) is rejected as not true/false.
+        // A leading `=` right after a bare boolean/`--force` flag
+        // is unambiguously the detached tail, whatever follows
+        // it, like the value options' detached tails.
+        for parts in [
+            vec!["--licensed", "=maybe", "-o", "out.exe"],
+            vec!["--hideplaybox", "=2", "-o", "out.exe"],
+            vec!["--blockinput", "=", "-o", "out.exe"],
+            vec!["--licensed", "=\"\"", "-o", "out.exe"],
+            vec!["--licensed", "=\"maybe\"", "-o", "out.exe"],
+        ] {
+            let err = parse(&parts).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("=true/=false"), "{parts:?}: {msg}");
+            assert!(msg.contains("missing <input.mcr>"), "{parts:?}: {msg}");
+        }
+        for parts in [
+            vec!["--force", "=maybe", "-o", "out.exe"],
+            vec!["--force", "=", "-o", "out.exe"],
+        ] {
+            let err = parse(&parts).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("`--force` does not take a value"),
+                "{parts:?}: {msg}"
+            );
+            assert!(msg.contains("missing <input.mcr>"), "{parts:?}: {msg}");
+        }
+        // With the real input after it, the detached tail — not
+        // the input — is the extra argument named.
+        let err = parse(&["--hideplaybox", "=maybe", "in.mcr", "-o", "out.exe"]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected extra argument `=maybe`"),
+            "{err:#}"
+        );
+        // A genuine `=name` input still parses before the flag,
+        // after `--`, and after the `=value` spelling; a
+        // double-quoted detached value stays a literal name
+        // (only one quote pair goes, as before).
+        for parts in [
+            vec!["=maybe", "--licensed", "-o", "out.exe"],
+            vec!["--licensed", "-o", "out.exe", "--", "=maybe"],
+            vec!["--hideplaybox=false", "=maybe", "-o", "out.exe"],
+            vec!["--hideplaybox", "=\"\"maybe\"\"", "-o", "out.exe"],
+        ] {
+            let a = args_of(parse(&parts).unwrap());
+            assert!(
+                ["=maybe", "=\"\"maybe\"\""].contains(&a.input.to_str().unwrap_or_default()),
+                "{parts:?}: {:?}",
+                a.input
+            );
+        }
     }
 
     #[test]
