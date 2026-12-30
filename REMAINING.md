@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  faa8bd00, targeted green `-j1` flock on merged head:
+  ui mouse_ 19/0 Xvfb, engine wait_for_user 29/0;
+  both fail-first): the mouse dialog saved Wheel/
+  HorizontalWheel with delta 0 (typed 0, sub-1 fraction
+  truncating to 0, or switching to Wheel with the
+  default 0), a command that silently injects nothing;
+  a resolved zero delta now rejects at save, a stored
+  zero left untouched stays saveable. WAIT FOR USER in
+  any-input mode wrote its dormant resume chord to the
+  .mcr line but the parser reset it to the X+Alt+Ctrl
+  default on reload, so switching back to hotkey mode
+  resumed on the wrong chord; a numeric dormant
+  key/modifier pair is now kept as written, garbage
+  fields keep both defaults. Residuals: DELAY dormant
+  randomize amount round-trip loss is pinned
+  spec-faithful (maintainer/parity call), RASCONNECT
+  blank-looking name, other IDNA-mapped host forms,
+  real Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   41fb712f, targeted green `-j1` flock Xvfb on merged head:
   ui url_ 15/0, app playback_strip 14/0, app
   runner_prompt 16/0; both fail-first): OPEN WEBSITE
