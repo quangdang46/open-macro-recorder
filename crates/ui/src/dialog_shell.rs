@@ -7077,6 +7077,16 @@ pub fn platform_is_admin() -> bool {
 /// a second prompt/helper. Cleared when the verdict is serviced.
 static HANDOFF_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Bound on a relay handoff helper (powershell / osascript /
+/// pkexec+sh): generous, because the wait includes the user
+/// answering the auth prompt, but finite — a wedged helper used to
+/// hold the monitor thread in `child.wait()` forever, so the
+/// verdict never arrived, `HANDOFF_IN_FLIGHT` never cleared, and
+/// every later handoff click was silently ignored. Past the bound
+/// the helper is killed and the verdict is failure (this instance
+/// stays open), exactly like a cancelled auth prompt.
+const HANDOFF_RELAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 enum HandoffSpawn {
     /// Helper spawned; verdict arrives as `HandoffFinished`.
     Started,
@@ -7109,6 +7119,13 @@ fn spawn_handoff(
     if HANDOFF_IN_FLIGHT.swap(true, Ordering::SeqCst) {
         return HandoffSpawn::AlreadyInFlight;
     }
+    // No stdio channel is read: the verdict is the exit status
+    // alone. Null all three so the helper cannot block on (or
+    // consume) an inherited terminal, and its output cannot spray
+    // a console the GUI user never sees.
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -7132,8 +7149,50 @@ fn spawn_handoff(
 /// the grace/status logic is unit-testable with real short-lived
 /// children.
 fn handoff_verdict(child: &mut std::process::Child, grace: Option<std::time::Duration>) -> bool {
+    handoff_verdict_bounded(child, grace, HANDOFF_RELAY_TIMEOUT)
+}
+
+/// [`handoff_verdict`] with the relay bound injectable for tests.
+/// The grace (replacement-process) path is unchanged: survival
+/// past the grace window is success and the child is left running.
+/// The relay path polls instead of `child.wait()`: an exit inside
+/// the bound counts by its status exactly as before, while a
+/// helper still running past it is killed, reaped with a bounded
+/// grace (a plain post-kill `wait()` would re-open the hang for a
+/// child stuck uninterruptible), and read as failure.
+fn handoff_verdict_bounded(
+    child: &mut std::process::Child,
+    grace: Option<std::time::Duration>,
+    relay_timeout: std::time::Duration,
+) -> bool {
     match grace {
-        None => child.wait().is_ok_and(|status| status.success()),
+        None => {
+            let deadline = std::time::Instant::now() + relay_timeout;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => return status.success(),
+                    Ok(None) if std::time::Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let reap_deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(2);
+                        loop {
+                            match child.try_wait() {
+                                Ok(Some(_)) | Err(_) => break,
+                                Ok(None) if std::time::Instant::now() >= reap_deadline => break,
+                                Ok(None) => {
+                                    std::thread::sleep(std::time::Duration::from_millis(10));
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    Ok(None) => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }
         Some(grace) => {
             let deadline = std::time::Instant::now() + grace;
             loop {
@@ -8752,6 +8811,41 @@ mod tests {
                 .spawn()
                 .unwrap();
             assert!(!handoff_verdict(&mut cancelled, None));
+        }
+    }
+
+    /// Handoff audit: a relay helper that wedges (auth agent hung,
+    /// wrapper stuck) must not hold the verdict forever — the
+    /// monitor thread never queued `HandoffFinished`, so
+    /// `HANDOFF_IN_FLIGHT` never cleared and every later
+    /// Restart-as-administrator / Bind-hotkeys click was silently
+    /// ignored. Past the relay bound the verdict is failure (this
+    /// instance stays open) and the helper is killed + reaped.
+    #[test]
+    fn handoff_verdict_bounds_wedged_relay_helper() {
+        #[cfg(unix)]
+        {
+            let mut wedged = std::process::Command::new("sleep")
+                .arg("30")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let started = std::time::Instant::now();
+            assert!(!handoff_verdict_bounded(
+                &mut wedged,
+                None,
+                std::time::Duration::from_millis(100),
+            ));
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "wedged relay verdict took {:?}",
+                started.elapsed()
+            );
+            // Killed and reaped, not left running or as a zombie
+            // the caller still has to wait on.
+            assert!(matches!(wedged.try_wait(), Ok(Some(_))));
         }
     }
 
