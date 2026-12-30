@@ -3494,6 +3494,21 @@ pub fn resolved_landing_path(path: &Path) -> Option<PathBuf> {
 /// died between creation and rename.
 const ORPHAN_TMP_MIN_AGE_NANOS: u128 = 3_600_000_000_000;
 
+/// Most directory entries the orphan-tmp sweep will collect and
+/// scan. The sweep runs synchronously at startup (config dir)
+/// and before saves/compiles in arbitrary user directories, so
+/// collecting every entry of a stuffed directory first — as it
+/// once did — let that directory stall the caller and grow
+/// memory without bound before a single candidate was even
+/// examined. Past this many entries the sweep is skipped whole:
+/// the verdict does not depend on `read_dir` order, and nothing
+/// is deleted on a partial view (a symlink past the cap could
+/// name a candidate before it, and that candidate is live
+/// content under the link). The cost is only litter — orphans
+/// in an over-cap directory stay until it shrinks — never data
+/// loss, and ordinary config/save directories sit far below it.
+const MAX_ORPHAN_SWEEP_ENTRIES: usize = 4096;
+
 /// Whether a process with `pid` currently exists. Conservative:
 /// anything short of a definite "no such process" counts as alive,
 /// so the orphan sweep below never deletes a file whose writer
@@ -3786,8 +3801,11 @@ fn create_atomic_tmp(
 /// Anything else — fresh tmp files a concurrent writer may still
 /// rename, this process's own, unrelated user files that merely
 /// contain `.tmp.` — is left alone. Best-effort: unreadable
-/// entries and failed removals are skipped. Returns how many files
-/// were removed.
+/// entries and failed removals are skipped, and a directory
+/// with more than [`MAX_ORPHAN_SWEEP_ENTRIES`] entries is
+/// skipped whole rather than collected and scanned without
+/// bound on this synchronous startup/save path. Returns how
+/// many files were removed.
 ///
 /// Note what the sweep deliberately does NOT do: restore a `.snap`
 /// orphan over its destination. The suffix proves the orphan holds
@@ -3855,13 +3873,27 @@ fn sweep_orphan_tmp_files_filtered(
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
-    let entries: Vec<_> = entries.flatten().collect();
+    // Bounded collection (see [`MAX_ORPHAN_SWEEP_ENTRIES`]):
+    // count raw iterator items, errors included, and stop one
+    // past the cap instead of draining a stuffed directory, so
+    // neither the retained entries nor the scan itself can grow
+    // without bound. Over the cap the sweep is skipped whole.
+    let mut collected = Vec::new();
+    for (seen, entry) in entries.enumerate() {
+        if seen >= MAX_ORPHAN_SWEEP_ENTRIES {
+            return 0;
+        }
+        if let Ok(entry) = entry {
+            collected.push(entry);
+        }
+    }
+    let entries = collected;
     // A tmp-shaped file a symlink in this directory names as
     // its target is live content under that link (a store
     // symlinked onto a tmp-shaped name), not a crash orphan:
     // deleting it would destroy the only copy out from under
     // the link. Keeping it costs only litter.
-    let symlink_targets: Vec<PathBuf> = entries
+    let symlink_targets: std::collections::HashSet<PathBuf> = entries
         .iter()
         .filter(|entry| entry.file_type().is_ok_and(|t| t.is_symlink()))
         .filter_map(|entry| resolve_symlink_target(&entry.path()).ok())
@@ -16059,6 +16091,52 @@ mod tests {
         assert!(!stale_snap.exists());
         for p in [&live_writer, &pid_zero, &fresh, &own, &user, &plain] {
             assert!(p.exists(), "{} must survive the sweep", p.display());
+        }
+    }
+
+    /// The sweep runs synchronously at startup (config dir) and
+    /// before saves/compiles in arbitrary user directories, so a
+    /// stuffed directory must not make it collect or scan an
+    /// unbounded number of entries before it can decide anything.
+    /// Past the entry cap the whole sweep is skipped — verdict
+    /// independent of `read_dir` order, nothing deleted on a
+    /// partial view (a symlink past the cap could name a
+    /// candidate before it) — while a directory at the cap is
+    /// swept exactly as before.
+    #[test]
+    fn sweep_orphan_tmp_files_skips_stuffed_directory_whole() {
+        let now_nanos: u128 = 1_800_000_000_000_000_000;
+        let hour: u128 = 3_600_000_000_000;
+        // (filler count, expected removals): orphan + filler is
+        // the directory size, so 4095 filler sits exactly at the
+        // 4096-entry cap and 4096 filler is one past it.
+        for (name, filler, expected) in [
+            ("orphan-sweep-at-cap", 4095usize, 1usize),
+            ("orphan-sweep-over-cap", 4096usize, 0usize),
+        ] {
+            let dir = temp_file(name).parent().unwrap().to_path_buf();
+            let stale = dir.join(format!(
+                "settings.json.tmp.4242.1a.{}",
+                now_nanos - 2 * hour
+            ));
+            fs::write(&stale, "x").unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&stale)
+                .unwrap()
+                .set_modified(
+                    std::time::UNIX_EPOCH
+                        + std::time::Duration::from_nanos((now_nanos - 2 * hour) as u64),
+                )
+                .unwrap();
+            for i in 0..filler {
+                fs::File::create(dir.join(format!("filler-{i}"))).unwrap();
+            }
+            let removed =
+                sweep_orphan_tmp_files_filtered(&dir, None, now_nanos, &|_| false);
+            assert_eq!(removed, expected, "{name}");
+            assert_eq!(stale.exists(), expected == 0, "{name}");
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 

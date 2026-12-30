@@ -325,25 +325,69 @@ fn forced() -> bool {
 
 fn zenity_in_path() -> bool {
     static FOUND: OnceLock<bool> = OnceLock::new();
-    *FOUND.get_or_init(|| {
-        std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path).any(|dir| {
-                let candidate = dir.join("zenity");
-                candidate.is_file() && is_executable(&candidate)
-            })
-        })
+    *FOUND.get_or_init(|| zenity_in_path_value(std::env::var_os("PATH").as_deref()))
+}
+
+fn zenity_in_path_value(path: Option<&OsStr>) -> bool {
+    path.is_some_and(|path| {
+        zenity_probe_dirs(path)
+            .iter()
+            .any(|candidate| is_executable_file(candidate))
     })
 }
 
+/// Upper bound on unique `PATH` directories probed for
+/// `zenity`. Real values hold a handful of entries (a few dozen
+/// with every toolchain manager installed); 256 is generous
+/// headroom, matching the autostart `TryExec` probe budget.
+const ZENITY_PATH_MAX_DIRS: usize = 256;
+
+/// Upper bound on total `PATH` entries scanned (duplicates
+/// included) while collecting the probe dirs, so a duplicate
+/// flood cannot stall the scan itself.
+const ZENITY_PATH_MAX_ENTRIES: usize = 4096;
+
+/// Candidate `zenity` paths for a `PATH` value, in `PATH`
+/// order. Every candidate is stat'ed synchronously on the
+/// first prompt, so the unique dirs probed are bounded
+/// ([`ZENITY_PATH_MAX_DIRS`]) just like the portal probe dirs,
+/// and the total entries scanned are bounded too
+/// ([`ZENITY_PATH_MAX_ENTRIES`]) so a duplicate flood cannot
+/// stall the scan itself: a huge `PATH` must not stall that
+/// prompt probing dir after dir. Duplicate entries — real
+/// `PATH` values repeat dirs — never change an `any()`
+/// verdict, so they are dropped without consuming the unique
+/// budget. Entries past the caps are dropped (the fallback
+/// prompt answers if no earlier dir held `zenity`, the same
+/// verdict as `zenity` being absent). Relative and empty
+/// entries keep their `PATH` meaning (relative to / the
+/// current directory), exactly as the `zenity` spawn would
+/// resolve them.
+fn zenity_probe_dirs(path: &OsStr) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in std::env::split_paths(path).take(ZENITY_PATH_MAX_ENTRIES) {
+        if dirs.len() >= ZENITY_PATH_MAX_DIRS {
+            break;
+        }
+        let candidate = dir.join("zenity");
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
+/// One metadata call per candidate: an executable regular
+/// file (symlinks followed, as the spawn would).
 #[cfg(unix)]
-fn is_executable(path: &std::path::Path) -> bool {
+fn is_executable_file(path: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(not(unix))]
-fn is_executable(_path: &std::path::Path) -> bool {
-    true
+fn is_executable_file(path: &std::path::Path) -> bool {
+    path.is_file()
 }
 
 /// Upper bound on unique `$XDG_DATA_DIRS` directories probed
@@ -1470,6 +1514,83 @@ mod tests {
                 PathBuf::from("/real/share/dbus-1/services"),
             ]
         );
+    }
+
+    /// The zenity probe runs synchronously on the first prompt
+    /// (message or file), stat'ing every `PATH` entry, so the
+    /// number of entries honoured is bounded just like the
+    /// portal probe dirs: a huge `PATH` must not stall that
+    /// prompt probing dir after dir. Duplicates never change an
+    /// `any()` verdict, so they neither repeat a probe nor eat
+    /// the budget; entries past the caps are dropped and the
+    /// fallback prompt answers, the same verdict as zenity
+    /// being absent.
+    #[test]
+    fn zenity_probe_dirs_bound_path_entries() {
+        // 1000 unique entries: only the first
+        // ZENITY_PATH_MAX_DIRS are probed, the tail is dropped.
+        let path = (0..1000)
+            .map(|i| format!("/bin{i}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let dirs = zenity_probe_dirs(OsStr::new(&path));
+        assert_eq!(dirs.len(), ZENITY_PATH_MAX_DIRS, "{dirs:?}");
+        assert!(dirs.contains(&PathBuf::from(format!(
+            "/bin{}/zenity",
+            ZENITY_PATH_MAX_DIRS - 1
+        ))));
+        assert!(!dirs.contains(&PathBuf::from(format!("/bin{ZENITY_PATH_MAX_DIRS}/zenity"))));
+
+        // Duplicates neither repeat a probe nor eat the budget:
+        // a real dir after a flood of repeats is still honoured.
+        let mut entries = vec!["/usr/bin"; 500];
+        entries.extend(vec!["/opt/bin"; 500]);
+        entries.push("/real/bin");
+        let dirs = zenity_probe_dirs(OsStr::new(&entries.join(":")));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/usr/bin/zenity"),
+                PathBuf::from("/opt/bin/zenity"),
+                PathBuf::from("/real/bin/zenity"),
+            ]
+        );
+
+        // The total entries scanned is bounded too, so an
+        // endless duplicate flood cannot stall the scan itself
+        // before a later real dir is ever reached.
+        let mut entries = vec!["/usr/bin"; ZENITY_PATH_MAX_ENTRIES + 1];
+        entries.push("/real/bin");
+        let dirs = zenity_probe_dirs(OsStr::new(&entries.join(":")));
+        assert_eq!(dirs, vec![PathBuf::from("/usr/bin/zenity")]);
+    }
+
+    /// Verdicts are unchanged for ordinary `PATH` values: an
+    /// executable `zenity` file is found, a non-executable file
+    /// or a directory of that name is not, and no `PATH` at all
+    /// is not found.
+    #[cfg(unix)]
+    #[test]
+    fn zenity_in_path_value_verdicts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base =
+            std::env::temp_dir().join(format!("openrecorder-zenity-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let zenity = bin.join("zenity");
+        std::fs::write(&zenity, "#!/bin/sh\n").unwrap();
+        let path = OsStr::new(bin.as_os_str());
+        assert!(
+            !zenity_in_path_value(Some(path)),
+            "non-executable file does not count"
+        );
+        std::fs::set_permissions(&zenity, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(zenity_in_path_value(Some(path)));
+        assert!(!zenity_in_path_value(None));
+        assert!(!zenity_in_path_value(Some(OsStr::new("/nonexistent/bin"))));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
