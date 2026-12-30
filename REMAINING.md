@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  76136f09, targeted green `-j1` flock on merged head:
+  ui portal_backend_scan 3/0 under Xvfb, engine
+  system_command 5/0; both slices fail-first): the
+  portal backend scan bounded each .portal file but
+  enumerated/read an unbounded number of directory
+  entries synchronously on the first file prompt, so
+  a stuffed per-user portals dir could stall that
+  prompt; directories past 128 entries are now
+  skipped whole (verdict independent of read_dir
+  order, later dirs still checked). The Linux
+  system-tool helper (SHUTDOWN/LOCK/VPN via
+  systemctl/loginctl/nmcli) retained the entire
+  first stderr line unbounded and a non-UTF-8 line
+  killed the drain thread; retention is now capped
+  at 8 KiB of the first non-empty line while
+  draining continues, lossy-decoded, verdicts
+  preserved. RUN CSHARP child output was re-checked
+  and already bounded in every phase. Residuals:
+  XDG_DATA_DIRS directory count, orphan-tmp sweep
+  entry collection, macOS ps output in csharp_runner,
+  real desktop DOC-20, maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   8b7da372, targeted green `-j1` flock on merged head:
   ui portal_ 9/0 under Xvfb, app launchd 14/0;
   both slices fail-first): the xdg-desktop-portal
