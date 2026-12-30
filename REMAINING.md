@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  1a706b50, targeted green `-j1` flock on merged head:
+  engine linux_desktop 7/0, ui csharp 19/0 under Xvfb;
+  both slices fail-first): the RUN CSHARP dialog's
+  Program check was an unmasked substring and its Main
+  scan accepted non-entry-point definitions (instance
+  Main, delegate, wrong return/params, Program only in
+  a comment/string or as Program2/MyProgram), so such
+  macros saved and only failed at runner compile during
+  playback; Program must now be a bounded identifier in
+  code and Main a suitable static entry point. Linux
+  OPEN FILE association lookup read .desktop entries
+  unbounded and mimeapps.list bounded only by metadata
+  length (FIFO reports 0), so an oversized entry loaded
+  whole and a FIFO/device symlink could block playback
+  past stop checks; both now go through a bounded
+  regular-file reader (1 MB, cap re-checked on bytes
+  read) with xdg-open fallback. Residuals: lexical
+  scan cannot resolve aliases/#if-false/local-function
+  Main, >1 MB .desktop entries lose extra args via
+  fallback, real dotnet/desktop DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   2dc99228, targeted green `-j1` flock on merged head:
   engine macro_path:: 29/0, ui csharp 19/0 under Xvfb;
   both slices fail-first): the RUN CSHARP dialog's
