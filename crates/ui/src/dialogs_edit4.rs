@@ -1378,7 +1378,14 @@ impl IfCurIterDraft {
         // untouched field still holds exactly that clamped text, so
         // a no-op OK — or one only toggling MOD — must not silently
         // rewrite it to the bound, like the mouse dialog's
-        // coordinate preservation. Edited text parses and clamps.
+        // coordinate preservation. Edited text parses and clamps,
+        // except below the minimum: the plain clamp turned a typed
+        // 0, negative, or sub-1 fraction into 1, silently storing a
+        // first-iteration match for a value that names no iteration
+        // (and flipping a stored 0 the user retyped verbatim).
+        // Reject it like garbage, as the zero-is-value fields do; a
+        // fraction at or above 1 still truncates and over-max still
+        // clamps.
         let iteration = if !(IF_ITER_MIN..=IF_ITER_MAX).contains(&prev.iteration_number)
             && self.iteration_text
                 == prev
@@ -1388,12 +1395,10 @@ impl IfCurIterDraft {
         {
             prev.iteration_number
         } else {
-            crate::dialogs_edit1::parse_clamped(
-                &self.iteration_text,
-                IF_ITER_MIN,
-                IF_ITER_MAX,
-                "Iteration number",
-            )?
+            openrecorder_engine::parse_updown_decimal(&self.iteration_text)
+                .filter(|v| *v >= IF_ITER_MIN as f64)
+                .map(|v| v.trunc().clamp(IF_ITER_MIN as f64, IF_ITER_MAX as f64) as i64)
+                .ok_or(DialogReject::InvalidNumber("Iteration number"))?
         };
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfCurIter(IfCurIterDialogFields {
             iteration_number: iteration,
@@ -5809,6 +5814,47 @@ mod tests {
         assert!(matches!(
             fields(&cmd),
             EditDialogFields::IfCurIter(ref f) if f.iteration_number == IF_ITER_MAX
+        ));
+    }
+
+    #[test]
+    fn if_cur_iter_typed_below_minimum_rejects_instead_of_clamping_to_one() {
+        // Typed text below the 1..=100000 range must not silently
+        // clamp to 1: that turns a never-matching iteration (or a
+        // stored 0 the user retyped verbatim) into a first-iteration
+        // match. An untouched out-of-range stored value still keeps
+        // via its clamped display text (previous test), a fraction
+        // at or above 1 still truncates, and over-max still clamps.
+        for stored in [3_i64, 0] {
+            for text in ["0", "-5", "0.5", " 0 "] {
+                let cmd = shared(IfCurIterCommand {
+                    iteration_number: stored,
+                    mod_flag: false,
+                });
+                let mut d = IfCurIterDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+                d.iteration_text = text.into();
+                assert_eq!(
+                    d.commit(&cmd),
+                    Err(DialogReject::InvalidNumber("Iteration number")),
+                    "stored {stored}, typed {text:?}"
+                );
+                assert!(matches!(
+                    fields(&cmd),
+                    EditDialogFields::IfCurIter(ref f)
+                        if f.iteration_number == stored
+                ));
+            }
+        }
+        let cmd = shared(IfCurIterCommand {
+            iteration_number: 3,
+            mod_flag: false,
+        });
+        let mut d = IfCurIterDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        d.iteration_text = "1.9".into();
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::IfCurIter(ref f) if f.iteration_number == 1
         ));
     }
 
