@@ -299,7 +299,9 @@ impl MacroCommand for BreakpointCommand {
 /// counter reset) before jumping, innermost first: a jump out of nested
 /// loops leaves no stale repeater behind, and a jump from an inner loop
 /// into the outer loop's body pops only the inner one. Missing label =
-/// no-op.
+/// no-op, but warned about once per label name: a renamed/deleted
+/// LABEL or a typo otherwise fell through silently and the macro ran
+/// the wrong rows with no clue why.
 pub struct GotoCommand {
     pub label_name: String,
 }
@@ -314,7 +316,28 @@ impl MacroCommand for GotoCommand {
         if ctx.playback.is_stopped() {
             return None;
         }
-        let command_index = ctx.label_index(&self.label_name)?;
+        // The warning key carries the label name so distinct
+        // missing labels each warn once (the host gate dedups
+        // repeats, e.g. a GOTO inside a REPEAT), and a jump that
+        // lands re-arms it — the label exists now, so a later
+        // macro missing it again must warn afresh.
+        let warning_key = format!("goto-missing-label:{}", self.label_name);
+        let Some(command_index) = ctx.label_index(&self.label_name) else {
+            ctx.host.queue_backend_warning(
+                &warning_key,
+                format!(
+                    "GOTO label \"{}\" was not found in this macro, \
+                     so the jump was skipped and playback continued \
+                     with the next command",
+                    crate::display_text::bounded_display_line(
+                        &self.label_name,
+                        crate::display_text::BoundedLineMode::EscapeInvisible,
+                    )
+                ),
+            );
+            return None;
+        };
+        ctx.host.forget_backend_warning_key(&warning_key);
         if !ctx.repeaters.is_empty() {
             // The boundary of an active loop is its MATCHING
             // EndRepeatCommand — not any later loop's ENDREPEAT, which
@@ -879,6 +902,87 @@ mod tests {
             &settings,
         );
         assert_eq!(c.process(&mut cx), None);
+    }
+
+    /// Host capturing backend warnings (and re-arms) so a test can
+    /// assert what the user would be told.
+    #[derive(Default)]
+    struct WarningHost {
+        warnings: Mutex<Vec<(String, String)>>,
+        forgotten: Mutex<Vec<String>>,
+    }
+    impl PlatformHost for WarningHost {
+        fn queue_backend_warning(&self, key: &str, msg: String) {
+            self.warnings
+                .lock()
+                .unwrap()
+                .push((key.to_string(), msg));
+        }
+        fn forget_backend_warning_key(&self, key: &str) {
+            self.forgotten.lock().unwrap().push(key.to_string());
+        }
+    }
+
+    #[test]
+    fn goto_missing_label_warns_instead_of_silent_fallthrough() {
+        // A renamed/deleted LABEL (or a typo) left GOTO silently
+        // falling through to the next command: the macro ran the
+        // wrong rows with no clue why. The jump stays a no-op,
+        // but the user is told which label is missing; a later
+        // successful jump to that name re-arms the warning.
+        let commands = vec![cmd(CommandKind::Other), cmd(CommandKind::Label)];
+        let labels = HashMap::from([("start".to_string(), 1usize)]);
+        let mut repeaters = Vec::new();
+        let host = WarningHost::default();
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
+        let settings = Settings::default();
+        let mut missing = GotoCommand {
+            label_name: "strat".into(),
+        };
+        let mut cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(missing.process(&mut cx), None);
+        let warnings = host.warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(
+            warnings[0].0.contains("strat"),
+            "warning key must name the label so distinct missing \
+             labels each warn once: {warnings:?}"
+        );
+        assert!(
+            warnings[0].1.contains("strat"),
+            "warning must name the missing label: {warnings:?}"
+        );
+
+        // A jump that lands warns about nothing and re-arms the
+        // missing-label warning for that name.
+        let mut ok = GotoCommand {
+            label_name: "start".into(),
+        };
+        let mut cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(ok.process(&mut cx), Some(1));
+        assert_eq!(host.warnings.lock().unwrap().len(), 1);
+        let forgotten = host.forgotten.lock().unwrap().clone();
+        assert_eq!(forgotten.len(), 1, "forgotten: {forgotten:?}");
+        assert!(forgotten[0].contains("start"), "forgotten: {forgotten:?}");
     }
 
     #[test]
