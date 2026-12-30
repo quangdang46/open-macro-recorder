@@ -7,6 +7,31 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  80286f88, targeted green `-j1` flock on merged head:
+  engine desktop-entry budget 2/0, ui file_watch 9/0
+  under Xvfb; both slices fail-first): OPEN FILE
+  association candidates (up to 16) each read a
+  .desktop entry bounded only per-file at 1 MB, so
+  declining near-cap entries read ~16 MB aggregate and
+  the same path via two IDs was re-read; candidate
+  reads now share a 4 MB total budget in order with
+  path dedupe, over-budget entries skipped whole,
+  later smaller candidates still launch, direct
+  single entry unchanged. UI file_watch on unix probed
+  metadata then blocking-opened, so a watched macro
+  swapped for a writer-less FIFO/device parked the
+  notify/UI thread; reads, delegated-write verify and
+  in-place write now open O_NONBLOCK and judge the
+  opened file (regular + cap) before any byte moves.
+  Residuals: mimeapps and desktop-entry budgets are
+  separate (~8 MB total per resolution), symlink
+  aliases not deduped (budget-bounded), file_watch
+  snapshot identity/mode from pre-open metadata
+  (fails safe on regular-file swap), macOS/Windows
+  compile of new ui code unverified here, real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   eb70ce7c, targeted green `-j1` flock on merged head:
   engine mimeapps budget 1/0, ui file_watch windows
   file-type 2/0 under Xvfb; both slices fail-first,
