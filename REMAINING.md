@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  0eea5ed5, targeted green `-j1` flock on merged head:
+  engine linux_association 2/0, ui fonts + bin pins
+  17/0 under Xvfb; both slices fail-first): association
+  dedupe was lexical-path only, so symlink/hard-link
+  aliases of a mimeapps.list or candidate entry were
+  re-read and re-charged against the shared 4 MB
+  budget, dropping later real candidates; opened-file
+  identity (dev,inode) is now recorded per phase and
+  aliases decline unread with no budget charge,
+  first-match order and verdicts unchanged. Font
+  registration deduped by canonical path only and the
+  Segoe / MS-Sans batches each had a fresh 64 MiB cap,
+  so hard-link aliases re-registered (~160 duplicates
+  under the cap) and worst case was 2x64 MiB; dedupe
+  is now (dev,inode) on Unix keyed with scope/family
+  (probe and dual-presentation winners preserved) and
+  both batches share one budget via
+  register_startup_fonts. Residuals: cross-phase
+  association alias read twice (different parses),
+  symlinked XDG dirs multiply scan probes, Windows
+  font hard links dedupe by path only (cap-bounded),
+  real Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   0d5fb957, targeted green `-j1` flock on merged head:
   engine share_one 4/0, ui fonts 13/0 under Xvfb; both
   slices fail-first): OPEN FILE association resolution
