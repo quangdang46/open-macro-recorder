@@ -4334,6 +4334,15 @@ enum SystemCommandOutcome {
     Stopped,
 }
 
+/// Most of a system tool's first non-empty stderr line
+/// [`run_system_command_stoppable`] retains for its error
+/// message. A real failure line is a sentence; the cap only
+/// bites a misbehaving or wrapper tool spewing one huge
+/// newline-free line, which must not grow the retained buffer
+/// without bound for the whole wait and then hand the playback
+/// error / GUI warning a multi-megabyte detail string.
+const SYSTEM_COMMAND_STDERR_LINE_MAX_RETAINED_BYTES: usize = 8 * 1024;
+
 /// [`run_system_command`] polling the playback stop flag: these
 /// waits run 10-65 s (lock, shutdown, VPN activation), and a stop
 /// used to be invisible until the tool finished — the strip sat
@@ -4379,17 +4388,76 @@ fn run_system_command_stoppable(
     // inherited stderr (a polkit/secret agent the tool spawned)
     // can delay arbitrarily after the tool itself has exited,
     // hanging playback well past `timeout` on a failure path.
-    let stderr_first_line = child.stderr.take().map(|stderr| {
+    let stderr_first_line = child.stderr.take().map(|mut stderr| {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
-            use std::io::BufRead as _;
+            use std::io::Read as _;
+            // Chunked, not `BufRead::lines`: a line is retained
+            // only up to
+            // [`SYSTEM_COMMAND_STDERR_LINE_MAX_RETAINED_BYTES`]
+            // while draining continues past it, so a spewing
+            // tool never blocks on a full pipe and never grows
+            // this buffer without bound. Bytes are decoded
+            // lossily — a non-UTF-8 failure line still yields a
+            // detail instead of ending the drain (and with it
+            // the pipe) the way `lines` did on its error.
             let mut sent = false;
-            for line in std::io::BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
-                if !sent && !line.trim().is_empty() {
-                    let _ = tx.send(line.trim().to_string());
-                    sent = true;
+            let mut line: Vec<u8> = Vec::new();
+            // Send the retained line if it has non-whitespace
+            // content; returns whether the detail went out. An
+            // all-whitespace buffer is dropped and collection
+            // continues (next line, or the rest of this one
+            // past a capped whitespace run).
+            let offer = |line: &mut Vec<u8>| -> bool {
+                let text = String::from_utf8_lossy(line);
+                let detail = text.trim();
+                let has_detail = !detail.is_empty();
+                if has_detail {
+                    let _ = tx.send(detail.to_string());
                 }
+                line.clear();
+                has_detail
+            };
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if sent {
+                            continue;
+                        }
+                        for &byte in &chunk[..n] {
+                            if byte == b'\n' {
+                                if offer(&mut line) {
+                                    sent = true;
+                                    break;
+                                }
+                            } else if line.len() < SYSTEM_COMMAND_STDERR_LINE_MAX_RETAINED_BYTES {
+                                line.push(byte);
+                            } else if offer(&mut line) {
+                                // The cap is full of real
+                                // content: the retained prefix
+                                // is the detail, sent now
+                                // instead of waiting for a
+                                // newline a spewing tool (or a
+                                // grandchild holding stderr)
+                                // may never send.
+                                sent = true;
+                                break;
+                            } else if !byte.is_ascii_whitespace() {
+                                // The capped buffer was all
+                                // whitespace (leading padding):
+                                // start retaining again from
+                                // this byte so the real detail
+                                // after it is not lost.
+                                line.push(byte);
+                            }
+                        }
+                    }
+                }
+            }
+            if !sent {
+                offer(&mut line);
             }
         });
         rx
@@ -11016,6 +11084,65 @@ mod tests {
             "failure report waited on grandchild stderr: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn system_command_caps_retained_stderr_line() {
+        // Regression: the stderr drain retained the whole first
+        // line (`BufReader::lines`), so a misbehaving or wrapper
+        // `systemctl`/`loginctl`/`nmcli` spewing one huge
+        // newline-free line grew the retained buffer without
+        // bound for the whole wait (up to 65 s) and then handed
+        // the playback error / GUI warning a multi-megabyte
+        // detail string. Retention is capped while draining
+        // continues, so the verdict and the start of the real
+        // failure line survive.
+        let err = run_system_command(
+            &[
+                "/bin/sh",
+                "-c",
+                "head -c 1048576 /dev/zero | tr '\\0' 'x' >&2; \
+                 echo ' tail' >&2; exit 3",
+            ],
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("exit status: 3"),
+            "{}",
+            &err[..err.len().min(200)]
+        );
+        assert!(err.contains("xxxx"), "{}", &err[..err.len().min(200)]);
+        assert!(
+            err.len() <= 8 * 1024 + 128,
+            "retained error detail is {} bytes, over the cap",
+            err.len()
+        );
+        // A huge whitespace-only first line is still skipped, not
+        // mistaken for the failure detail once capped.
+        let err = run_system_command(
+            &[
+                "/bin/sh",
+                "-c",
+                "head -c 65536 /dev/zero | tr '\\0' ' ' >&2; echo >&2; \
+                 echo 'real failure' >&2; exit 3",
+            ],
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(err.contains("real failure"), "{err}");
+        // Non-UTF-8 stderr still yields a detail instead of
+        // killing the drain (and with it, the pipe).
+        let err = run_system_command(
+            &[
+                "/bin/sh",
+                "-c",
+                "printf '\\377\\376 bad bytes\\n' >&2; exit 3",
+            ],
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(err.contains("bad bytes"), "{err}");
     }
 
     #[test]
