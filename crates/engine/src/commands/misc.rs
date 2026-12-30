@@ -693,13 +693,15 @@ impl MacroCommand for RasCommand {
         }
         // The edit dialog rejects a blank name, but a hand-edited
         // macro file can still carry one (or an embedded NUL).
-        // Dialing it anyway is never right: the helper tools fail
-        // with a cryptic message, and the Windows dial dialog
-        // truncates at the NUL and would dial the prefix — a
-        // different connection than the file names. Fail clearly
-        // before any backend is touched.
-        if self.connection_name.is_empty() {
-            panic!("DIAL-UP/VPN: connection name is empty");
+        // Blank is the shared gate, not just empty: a name of only
+        // zero-width / bidi-control / blank-placeholder chars
+        // names no connection. Dialing it anyway is never right:
+        // the helper tools fail with a cryptic message, and the
+        // Windows dial dialog truncates at the NUL and would dial
+        // the prefix — a different connection than the file
+        // names. Fail clearly before any backend is touched.
+        if window_caption_is_blank(&self.connection_name) {
+            panic!("DIAL-UP/VPN: connection name is blank");
         }
         if self.connection_name.contains('\0') {
             panic!("DIAL-UP/VPN: connection name contains a NUL character");
@@ -2611,7 +2613,13 @@ mod tests {
         // command's entry gate.
         let host = MockHost::new(10, 10);
         let mut pb = playback();
-        for name in ["", "Office\0Other"] {
+        for name in [
+            "",
+            "Office\0Other",
+            " \u{200B} ",
+            "\u{202A}\u{FEFF}",
+            "\u{2800}",
+        ] {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run(
                     &mut RasCommand {
