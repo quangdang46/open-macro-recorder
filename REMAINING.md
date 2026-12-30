@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  56767262, targeted green `-j1` flock on merged head:
+  ui fonts:: 11/0 under Xvfb, app capture_argv 4/0;
+  both slices fail-first): the startup font-dir scan
+  bounded depth and symlink cycles but not breadth, so
+  a huge/pathological font dir (or /Applications) could
+  hang or OOM startup before the first window; the scan
+  now has a shared budget (65,536 entries, 4,096 dirs,
+  128 matches, /Applications capped at 2,048 entries)
+  and stops gracefully past it, normal installs
+  unchanged. The launchctl print-disabled probe already
+  inherited capture bounds, but over-bound scheduler
+  probes still drained until the full 10s kill bound
+  per entry and abandoned drains consumed a spewing
+  grandchild forever; over-bound probes now stop early
+  (verdict stays unknown) and abandoned readers exit,
+  dropping the pipe. Residuals: silent grandchild
+  holding stdout, post-kill wait, capture stdin
+  inheritance, fallback helper wait, real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   58facdde, targeted green `-j1` flock on merged head:
   engine ps_scan 3/0, ui ras_ 20/0 under Xvfb; both
   slices fail-first): the macOS `ps` scan on the RUN
