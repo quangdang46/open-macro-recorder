@@ -410,15 +410,56 @@ fn portal_backend_declares_file_chooser() -> bool {
         std::env::var_os("XDG_DATA_DIRS").as_deref(),
         std::env::var_os("HOME").as_deref(),
     );
+    portal_backend_declares_file_chooser_in(&dirs)
+}
+
+fn portal_backend_declares_file_chooser_in(dirs: &[PathBuf]) -> bool {
     dirs.iter().any(|dir| {
         std::fs::read_dir(dir).is_ok_and(|entries| {
             entries.flatten().any(|entry| {
                 entry.path().extension().is_some_and(|e| e == "portal")
-                    && std::fs::read_to_string(entry.path())
-                        .is_ok_and(|text| portal_file_declares_file_chooser(&text))
+                    && read_portal_backend_file(&entry.path())
+                        .is_some_and(|text| portal_file_declares_file_chooser(&text))
             })
         })
     })
+}
+
+/// Upper bound on bytes read from one `.portal` backend file.
+/// Real backend files are a few hundred bytes; 256 KiB is
+/// generous headroom (the same cap the autostart-entry and
+/// theme-file readers use).
+const PORTAL_BACKEND_FILE_MAX_BYTES: usize = 256 * 1024;
+
+/// Read one `.portal` backend file, bounded: the scan runs
+/// synchronously on the first file prompt, so a huge/corrupt
+/// file must not be loaded whole, and a FIFO/device squatting
+/// on a `.portal` path (the per-user portals dir is writable)
+/// must not block that prompt on open — metadata follows
+/// symlinks without opening, so non-regular files are rejected
+/// before a blocking open. Oversized, non-regular, non-UTF-8
+/// and unreadable files all read as `None`, the existing
+/// verdict for a file that cannot be read: that entry is
+/// skipped and the scan continues with the next backend. An
+/// oversized file is rejected whole rather than parsed from a
+/// truncated prefix, so a declaration is never taken from a
+/// file that was not read in full.
+fn read_portal_backend_file(path: &Path) -> Option<String> {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    // One byte past the cap distinguishes "exactly cap" from
+    // "oversized" without reading the rest of a huge file (or
+    // one still growing after the metadata check).
+    file.take((PORTAL_BACKEND_FILE_MAX_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > PORTAL_BACKEND_FILE_MAX_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// Parse one `.portal` file's `Interfaces=` list for FileChooser.
@@ -999,6 +1040,58 @@ mod tests {
             "[portal]\nInterfaces=org.freedesktop.impl.portal.ScreenCast;\n"
         ));
         assert!(!portal_file_declares_file_chooser(""));
+    }
+
+    /// The backend scan runs synchronously on the first file
+    /// prompt. A huge/corrupt `.portal` file must not be loaded
+    /// whole: past the cap it counts as unreadable (the existing
+    /// verdict for a file that cannot be read), rejected whole
+    /// rather than parsed from a prefix.
+    #[test]
+    fn portal_backend_scan_rejects_oversized_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-portal-oversized-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gtk.portal");
+        let declares = "[portal]\nInterfaces=org.freedesktop.impl.portal.FileChooser;\n";
+        std::fs::write(&path, declares).unwrap();
+        assert!(portal_backend_declares_file_chooser_in(
+            std::slice::from_ref(&dir)
+        ));
+        let mut oversized = String::from(declares);
+        oversized.push_str(&"#".repeat(300 * 1024));
+        std::fs::write(&path, oversized).unwrap();
+        assert!(
+            !portal_backend_declares_file_chooser_in(std::slice::from_ref(&dir)),
+            "oversized .portal file is rejected whole, not parsed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A FIFO squatting on a `.portal` path (e.g. in the per-user
+    /// portals dir) must not block the first file prompt waiting
+    /// for a writer; it counts as unreadable, like a directory.
+    #[cfg(unix)]
+    #[test]
+    fn portal_backend_scan_skips_fifo() {
+        let dir =
+            std::env::temp_dir().join(format!("openrecorder-portal-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gtk.portal");
+        if std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert!(!portal_backend_declares_file_chooser_in(
+                std::slice::from_ref(&dir)
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Probe against a private bus: a fake portal answering the
