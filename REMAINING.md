@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  d0733f8d, targeted green `-j1` flock on merged head:
+  ui url_ 15/0, ui accessible_name 2/0; both
+  fail-first): OPEN WEBSITE judged the host as
+  written, so percent-encoded blank hosts
+  (`%E2%80%8B.example`, `%20`/`%09`/`%FF` hosts) and
+  blank-looking user names saved, then failed or hid
+  credentials at playback; host and user name are now
+  judged after strict percent-decoding via the shared
+  blank gate, encoded real host chars/IDN/userinfo,
+  blank password under a real user, IPv6 unchanged.
+  The command-list placeholder row (command mutex
+  held during playback/edit) had an empty accessible
+  name, so screen readers announced nothing (or only
+  the nesting suffix); it now announces "Command
+  (details unavailable)" plus nesting level, visual
+  rendering unchanged. Residuals: percent-encoded
+  forbidden host punctuation and literal `< > ^ |`
+  in host still save, empty userinfo accepted,
+  Test-launch does no host validation by design,
+  accessible-description column boundaries ambiguous,
+  real Windows/macOS/desktop DOC-20 (incl. real AT
+  announcement); maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   3cec0c74, targeted green `-j1` flock on merged head:
   engine goto_missing_label_warns 1/0, ui
   url_requires_http 1/0; both fail-first): OPEN
