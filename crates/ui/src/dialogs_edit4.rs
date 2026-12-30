@@ -2707,9 +2707,16 @@ impl UrlDraft {
         // blank-looking user name (literal or encoded) hid that
         // credentials were being sent at all, so both are judged
         // after percent-decoding, like the browser judges them.
-        // Spaces later in the address (path/query) stay
-        // accepted, as do real userinfo, an empty port and a
-        // bracketed IPv6 host.
+        // The same decoding exposes forbidden host punctuation:
+        // a browser refuses `< > ^ |` in a host literally, and
+        // the encoded authority delimiters (`%23`, `%2F`,
+        // `%3A`, `%40`, …) decode to chars no host may carry,
+        // as do the fullwidth/small forms IDNA maps onto that
+        // punctuation. Spaces later in the address (path/query)
+        // stay accepted, as do real userinfo, empty userinfo
+        // (browsers normalise the bare `@` away and keep a
+        // `:pass@` password, so nothing is hidden or lost), an
+        // empty port and a bracketed IPv6 host.
         fn authority_names_a_host(rest: &str) -> bool {
             // Strict percent-decoding: a malformed escape or
             // non-UTF-8 bytes name no host in a browser. Real
@@ -2741,6 +2748,26 @@ impl UrlDraft {
             // which an encoded host/user name does not have).
             fn names_nothing(text: &str) -> bool {
                 !text.is_empty() && window_caption_is_blank(&text.replace('\0', ""))
+            }
+            // Punctuation no host may carry once decoded (the
+            // browser's forbidden host/domain set), plus the
+            // fullwidth and small forms IDNA maps onto it.
+            // Punctuation browsers do allow in a host
+            // (underscore, braces, backtick, …) is not listed.
+            // A bracketed host keeps its IPv6 colon; the mapped
+            // colon forms are still forbidden there.
+            fn has_forbidden_host_punctuation(host: &str, bracketed: bool) -> bool {
+                host.chars().any(|c| match c {
+                    ':' if bracketed => false,
+                    '#' | '%' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']'
+                    | '^' | '|' => true,
+                    '\u{FF03}' | '\u{FF05}' | '\u{FF0F}' | '\u{FF1A}' | '\u{FF1C}'
+                    | '\u{FF1E}' | '\u{FF1F}' | '\u{FF20}' | '\u{FF3B}' | '\u{FF3C}'
+                    | '\u{FF3D}' | '\u{FF3E}' | '\u{FF5C}' => true,
+                    '\u{FE55}' | '\u{FE56}' | '\u{FE5F}' | '\u{FE64}' | '\u{FE65}'
+                    | '\u{FE67}' | '\u{FE68}' | '\u{FE6A}' | '\u{FE6B}' => true,
+                    _ => false,
+                })
             }
             let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
             if authority.is_empty() || authority.chars().any(char::is_whitespace) {
@@ -2775,6 +2802,7 @@ impl UrlDraft {
                 };
                 if host.is_empty()
                     || names_nothing(&host)
+                    || has_forbidden_host_punctuation(&host, true)
                     || host.chars().any(|c| c.is_whitespace() || c.is_control())
                 {
                     return false;
@@ -2806,8 +2834,8 @@ impl UrlDraft {
                 .any(|label| !label.is_empty() && window_caption_is_blank(label));
             !host.is_empty()
                 && !blank_label
+                && !has_forbidden_host_punctuation(&host, false)
                 && !host.chars().any(|c| c.is_whitespace() || c.is_control())
-                && !host.contains(['[', ']'])
                 && port_ok(port)
         }
         let web_address =
@@ -7555,6 +7583,28 @@ mod tests {
                 "https://user:%20@example.com/",
             ),
             ("https://example.com\\a", "https://example.com\\a"),
+            // Empty userinfo is a form browsers accept and
+            // normalise (the bare `@`/`:@` drops away, `:pass@`
+            // keeps its password under an empty user name), and
+            // no credential is hidden or lost, so it stays
+            // accepted like an empty port. Host punctuation a
+            // browser's URL parser does allow (underscore,
+            // braces, backtick, literal or encoded) likewise
+            // stays accepted; only the forbidden set below
+            // rejects.
+            ("https://@example.com/", "https://@example.com/"),
+            ("https://:@example.com/", "https://:@example.com/"),
+            ("https://:pass@example.com/", "https://:pass@example.com/"),
+            ("https://exa_mple.example/", "https://exa_mple.example/"),
+            ("https://exa{mple}.example/", "https://exa{mple}.example/"),
+            (
+                "https://example%5Fhost.example/",
+                "https://example%5Fhost.example/",
+            ),
+            (
+                "https://example%60host.example/",
+                "https://example%60host.example/",
+            ),
             // A quote inside the URL is data: kept, padding aside.
             (
                 "  https://example.com/?q=\"x\"  ",
@@ -7648,6 +7698,39 @@ mod tests {
             "https://%C2%A0@example.com/",
             "https://%00@example.com/",
             "https://\u{2800}:pass@example.com/",
+            // Forbidden host punctuation, literal or
+            // percent-encoded: a browser's URL parser refuses
+            // `< > ^ |` in a host outright, and percent-decodes
+            // the host before judging it, so the encoded
+            // spellings of the authority delimiters
+            // (`# % / : ? @ [ \ ]`) name no host either, even
+            // though they look like an ordinary named host in
+            // the field. The fullwidth/small forms IDNA maps
+            // onto the same punctuation fail the same way.
+            // Bracketed hosts are judged the same, the IPv6
+            // colon aside.
+            "https://exa<mple.com/",
+            "https://exa>mple.com/",
+            "https://exa^mple.com/",
+            "https://exa|mple.com/",
+            "https://example%3Chost.com/",
+            "https://example%3Ehost.com/",
+            "https://example%5Ehost.com/",
+            "https://example%7Chost.com/",
+            "https://example%23host.com/",
+            "https://example%25host.com/",
+            "https://example%2Fhost.com/",
+            "https://example%3Ahost.com/",
+            "https://example%3Fhost.com/",
+            "https://example%40host.com/",
+            "https://example%5Bhost.com/",
+            "https://example%5Chost.com/",
+            "https://example%5Dhost.com/",
+            "https://example\u{FF1C}host.com/",
+            "https://example%EF%BC%9Chost.com/",
+            "https://example\u{FE64}host.com/",
+            "https://[exa<mple]/",
+            "https://[exa%3Emple]/",
             "https://exa mple.com/path",
             "https://example.com:abc/path",
             "https://example.com:99999/path",

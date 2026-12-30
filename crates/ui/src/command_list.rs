@@ -2311,6 +2311,32 @@ mod tests {
     }
 
     #[test]
+    fn row_accessible_description_marks_column_boundaries() {
+        // The detail columns were joined with a single space for the
+        // accessible description — the same character the values
+        // themselves contain. COPY FILE from "a b" to "c" and from
+        // "a" to "b c" both announced as "a b c", OPEN FILE's
+        // filename ran into its arguments, and a WAIT FOR WINDOW
+        // caption ending in "appear" was indistinguishable from the
+        // appear/disappear column that follows it; empty columns
+        // added stray spaces (a placeholder row's description was
+        // two spaces). Sighted users see the column grid; the
+        // description must mark each boundary with a separator a
+        // screen reader pauses on, and skip empty columns so no
+        // phantom boundary is announced.
+        let list = include_str!("../ui/command_list.slint");
+        assert!(
+            list.contains(
+                "accessible-description: row.col2 \
+                 + (row.col2 != \"\" && row.col3 != \"\" ? \"; \" : \"\") + row.col3 \
+                 + ((row.col2 != \"\" || row.col3 != \"\") && row.col4 != \"\" ? \"; \" : \"\") \
+                 + row.col4;"
+            ),
+            "command row accessible description must separate detail columns"
+        );
+    }
+
+    #[test]
     fn click_selection_out_of_range_drops_phantom_rows() {
         // A click for a row that no longer exists is ignored, but
         // stale/duplicate selection entries must not survive it
