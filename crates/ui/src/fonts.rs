@@ -326,6 +326,36 @@ fn register_files(files: &[PathBuf], family_override: Option<&str>) -> usize {
     register_files_into(&mut collection, files, family_override)
 }
 
+/// Aggregate bytes one startup registration may read and parse.
+/// The walk caps matches at 128 and [`read_font_file`] caps each
+/// file at 32 MiB, but nothing capped the total: a font dir full
+/// of large matching copies was read and parsed in full before
+/// the first window (128 x 32 MiB worst case). This sits far
+/// above any real set — the whole Segoe family including emoji
+/// is well under it, a substitute tier is a handful of faces —
+/// and past it later files are skipped, keeping what registered.
+const MAX_FONT_REGISTRATION_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Shared registration budget: aggregate bytes plus the canonical
+/// paths already attempted, so the same underlying file reached
+/// through several names (symlinked font dirs, a real-face file
+/// that is also a substitute candidate) is read and registered
+/// once, not once per alias. Shared across the real-face probe
+/// and every substitute tier in [`register_ms_sans_serif_into`].
+struct RegistrationBudget {
+    remaining_bytes: u64,
+    seen: std::collections::HashSet<PathBuf>,
+}
+
+impl RegistrationBudget {
+    fn new() -> Self {
+        Self {
+            remaining_bytes: MAX_FONT_REGISTRATION_BYTES,
+            seen: std::collections::HashSet::new(),
+        }
+    }
+}
+
 /// [`register_files`] against an explicit collection (split out so
 /// tests can use a private collection instead of initialising the
 /// platform backend via the shared one).
@@ -334,12 +364,48 @@ fn register_files_into(
     files: &[PathBuf],
     family_override: Option<&str>,
 ) -> usize {
+    register_files_into_with_budget(
+        collection,
+        files,
+        family_override,
+        &mut RegistrationBudget::new(),
+    )
+}
+
+/// [`register_files_into`] against a shared [`RegistrationBudget`].
+fn register_files_into_with_budget(
+    collection: &mut slint::fontique_011::fontique::Collection,
+    files: &[PathBuf],
+    family_override: Option<&str>,
+    budget: &mut RegistrationBudget,
+) -> usize {
     use slint::fontique_011::fontique::{self, FontInfoOverride};
     let mut registered = 0;
     for path in files {
+        // Drop aliases of a file already attempted; a path that
+        // cannot be canonicalised falls back to itself (the read
+        // below then fails as before).
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        if !budget.seen.insert(canonical) {
+            continue;
+        }
+        // Skip (without reading) a file that no longer fits the
+        // aggregate budget; a smaller later face still can.
+        if std::fs::metadata(path)
+            .map(|m| m.len() > budget.remaining_bytes)
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let Some(data) = read_font_file(path) else {
             continue;
         };
+        // The file may have grown since the metadata check.
+        let len = data.len() as u64;
+        if len > budget.remaining_bytes {
+            continue;
+        }
+        budget.remaining_bytes -= len;
         let blob = fontique::Blob::new(Arc::new(data));
         let override_info = family_override.map(|family_name| FontInfoOverride {
             family_name: Some(family_name),
@@ -423,6 +489,7 @@ fn register_ms_sans_serif_into(
             tiers[priority].push(file.clone());
         }
     }
+    let mut budget = RegistrationBudget::new();
     if !real.is_empty() {
         // Only a candidate that actually contributes a face counts
         // as the real face being present. Validate in a throwaway
@@ -435,12 +502,17 @@ fn register_ms_sans_serif_into(
             shared: false,
             system_fonts: false,
         });
-        if register_files_into(&mut probe, &real, None) > 0 {
+        if register_files_into_with_budget(&mut probe, &real, None, &mut budget) > 0 {
             return 0;
         }
     }
     for tier in &tiers {
-        let registered = register_files_into(collection, tier, Some("Microsoft Sans Serif"));
+        let registered = register_files_into_with_budget(
+            collection,
+            tier,
+            Some("Microsoft Sans Serif"),
+            &mut budget,
+        );
         if registered > 0 {
             return registered;
         }
@@ -694,6 +766,72 @@ mod tests {
         // Neighbouring families sharing the stem prefix stay out.
         assert_eq!(substitute_priority("liberationsansnarrow.ttf"), None);
         assert_eq!(substitute_priority("arimobold.ttf"), None);
+    }
+
+    #[test]
+    fn register_files_bounds_aggregate_bytes_and_drops_duplicates() {
+        // The walk caps matches (128) and each file (32 MiB), but
+        // nothing capped the aggregate: a font dir full of large
+        // matching copies/aliases was read and parsed in full
+        // before the first window (128 x 32 MiB worst case), and
+        // the same underlying file under several names was read
+        // and registered once per alias.
+        use slint::fontique_011::fontique::{Collection, CollectionOptions};
+        let real = Path::new("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf");
+        if !real.exists() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "openrecorder-fonts-aggregate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // Hard links to one local copy: many matching paths, no
+        // data copies (temp dir may be another filesystem).
+        let local = root.join("source.ttf");
+        std::fs::copy(real, &local).unwrap();
+        let mut files = Vec::new();
+        for i in 0..200 {
+            let path = root.join(format!("segoe{i:03}.ttf"));
+            std::fs::hard_link(&local, &path).unwrap();
+            files.push(path);
+        }
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        let registered = register_files_into(&mut collection, &files, None);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(registered > 0, "registered {registered}");
+        assert!(
+            registered < files.len(),
+            "registered all {} copies with no aggregate bound",
+            files.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn register_files_drops_symlink_aliases_of_same_file() {
+        use slint::fontique_011::fontique::{Collection, CollectionOptions};
+        let real = Path::new("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf");
+        if !real.exists() {
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("openrecorder-fonts-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let alias = root.join("segoeui.ttf");
+        std::os::unix::fs::symlink(real, &alias).unwrap();
+        let mut collection = Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        });
+        let registered = register_files_into(&mut collection, &[real.to_path_buf(), alias], None);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(registered, 1);
     }
 
     #[test]
