@@ -745,6 +745,48 @@ fn linux_config_dir_from(
         })
 }
 
+/// Upper bound on bytes retained from a GTK/KDE theme config file
+/// (`settings.ini`, `kdeglobals`). Real files are a few KiB; the
+/// keys the probes read sit near the top, so 256 KiB is generous
+/// headroom while keeping a huge or corrupt file from being loaded
+/// whole on startup and every theme-refresh tick.
+#[cfg(any(target_os = "linux", test))]
+const THEME_FILE_MAX_BYTES: usize = 256 * 1024;
+
+/// Read a theme config file, retaining at most `cap` bytes.
+/// Only regular files are read: a FIFO, device, or directory at
+/// the config path (or symlinked there) would block on open or
+/// stream without end, hanging startup / a theme-refresh tick;
+/// metadata follows symlinks without opening, so it rejects
+/// those up front. A file past the cap keeps its prefix with
+/// the partial final line dropped, so a truncated value cannot
+/// parse as a complete one. Non-UTF-8 bytes decode lossily
+/// instead of discarding the whole file, so parseable lines
+/// around them still count. Missing/unreadable reads as `None`,
+/// exactly like the previous `read_to_string(..).ok()`.
+#[cfg(any(target_os = "linux", test))]
+fn read_theme_file_capped(path: &std::path::Path, cap: usize) -> Option<String> {
+    use std::io::Read as _;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    // One byte past the cap distinguishes "exactly cap" from
+    // "truncated" without reading the rest of a huge file.
+    file.take((cap as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > cap {
+        bytes.truncate(cap);
+        match bytes.iter().rposition(|b| *b == b'\n') {
+            Some(last_newline) => bytes.truncate(last_newline + 1),
+            None => bytes.clear(),
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Linux has no single dark-mode API: GNOME exposes
 /// `org.gnome.desktop.interface color-scheme`, GTK honours the
 /// `GTK_THEME` override and `gtk-application-prefer-dark-theme` in
@@ -768,13 +810,13 @@ fn linux_dark_mode() -> bool {
         return false;
     };
     for ini in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
-        if let Ok(text) = std::fs::read_to_string(config.join(ini)) {
+        if let Some(text) = read_theme_file_capped(&config.join(ini), THEME_FILE_MAX_BYTES) {
             if gtk_settings_ini_prefers_dark(&text) {
                 return true;
             }
         }
     }
-    if let Ok(text) = std::fs::read_to_string(config.join("kdeglobals")) {
+    if let Some(text) = read_theme_file_capped(&config.join("kdeglobals"), THEME_FILE_MAX_BYTES) {
         if kdeglobals_is_dark(&text) {
             return true;
         }
@@ -925,7 +967,7 @@ fn linux_high_contrast() -> Option<bool> {
     let config = linux_config_dir();
     let config = config?;
     for ini in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
-        if let Ok(text) = std::fs::read_to_string(config.join(ini)) {
+        if let Some(text) = read_theme_file_capped(&config.join(ini), THEME_FILE_MAX_BYTES) {
             if let Some(dark) = gtk_settings_ini_theme_name(&text)
                 .and_then(|name| gtk_theme_name_high_contrast(&name))
             {
@@ -933,7 +975,7 @@ fn linux_high_contrast() -> Option<bool> {
             }
         }
     }
-    if let Ok(text) = std::fs::read_to_string(config.join("kdeglobals")) {
+    if let Some(text) = read_theme_file_capped(&config.join("kdeglobals"), THEME_FILE_MAX_BYTES) {
         if let Some(dark) = kdeglobals_high_contrast(&text) {
             return Some(dark);
         }
@@ -4244,6 +4286,58 @@ mod tests {
                 .is_some_and(|out| out.starts_with("'prefer-dark'\n")),
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn theme_file_read_is_capped_and_prefix_still_parses() {
+        // A huge/corrupt settings.ini or kdeglobals must not be
+        // loaded whole on startup or a theme-refresh tick: only a
+        // bounded prefix is retained, and the keys near the top
+        // (where GTK/KDE write them) still parse from it. A key
+        // past the cap is missed — the accepted tradeoff for a
+        // generous cap real files never approach.
+        let dir =
+            std::env::temp_dir().join(format!("openrecorder-theme-capped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("settings.ini");
+        let mut text = String::from("[Settings]\ngtk-theme-name=HighContrast\n");
+        text.push_str(&"x".repeat(10_000));
+        text.push_str("\ngtk-application-prefer-dark-theme=true\n");
+        std::fs::write(&ini, &text).unwrap();
+        let got = read_theme_file_capped(&ini, 64).expect("prefix retained");
+        assert!(got.len() <= 64, "retained {} bytes over cap", got.len());
+        assert_eq!(
+            gtk_settings_ini_theme_name(&got).as_deref(),
+            Some("HighContrast")
+        );
+        assert!(!gtk_settings_ini_prefers_dark(&got));
+        // Missing file and a directory both read as absent, and
+        // non-UTF-8 bytes do not discard the parseable lines.
+        assert_eq!(read_theme_file_capped(&dir.join("missing"), 64), None);
+        assert_eq!(read_theme_file_capped(&dir, 64), None);
+        let bad = dir.join("kdeglobals");
+        std::fs::write(
+            &bad,
+            b"\xff\xfe\n[General]\nColorScheme=BreezeDark\n".as_slice(),
+        )
+        .unwrap();
+        let got = read_theme_file_capped(&bad, THEME_FILE_MAX_BYTES).expect("lossy prefix");
+        assert!(kdeglobals_is_dark(&got));
+        // A FIFO at the config path must read as absent at once,
+        // not block on open waiting for a writer.
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo");
+            if std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                assert_eq!(read_theme_file_capped(&fifo, 64), None);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1473,6 +1473,14 @@ fn native_vpn_connections() -> Vec<String> {
     }
 }
 
+/// Most listing output [`capture_tool`] retains. A real
+/// connection list is a few KiB (thousands of connections stay
+/// well under this); the cap only bites a misbehaving or
+/// wrapper tool spewing stdout, which must not grow the
+/// retained buffer without bound and OOM the app.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CAPTURE_TOOL_MAX_RETAINED_BYTES: usize = 256 * 1024;
+
 /// Run a short listing tool with a hard timeout so a wedged
 /// NetworkManager/`scutil` cannot hang the dialog opening.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1496,7 +1504,9 @@ fn capture_tool(argv: &[&str]) -> Option<String> {
     // has exited — hanging the dialog opening past the timeout
     // this function exists to enforce.
     let stdout = child.stdout.take()?;
-    let drained = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    // (retained bytes, whether anything was discarded past the
+    // retention cap)
+    let drained = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), false)));
     let drain_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let drained = std::sync::Arc::clone(&drained);
@@ -1508,10 +1518,20 @@ fn capture_tool(argv: &[&str]) -> Option<String> {
             loop {
                 match stdout.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => drained
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        // Retain only up to the cap, but keep
+                        // draining and discarding past it so a
+                        // spewing tool never blocks on a full
+                        // pipe (and a grandchild that inherited
+                        // stdout cannot grow this buffer forever
+                        // after the tool itself has exited).
+                        let mut drained = drained.lock().unwrap_or_else(|e| e.into_inner());
+                        let room = CAPTURE_TOOL_MAX_RETAINED_BYTES.saturating_sub(drained.0.len());
+                        if n > room {
+                            drained.1 = true;
+                        }
+                        drained.0.extend_from_slice(&chunk[..room.min(n)]);
+                    }
                 }
             }
             drain_done.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1531,8 +1551,21 @@ fn capture_tool(argv: &[&str]) -> Option<String> {
                 {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                let out = drained.lock().unwrap_or_else(|e| e.into_inner());
-                return Some(String::from_utf8_lossy(&out).into_owned());
+                let drained = drained.lock().unwrap_or_else(|e| e.into_inner());
+                let (out, truncated) = &*drained;
+                // When the cap cut the listing, the final line
+                // is incomplete (possibly mid-UTF-8): drop it
+                // rather than let a parser read a truncated
+                // name as a real connection.
+                let out: &[u8] = if *truncated {
+                    match out.iter().rposition(|&b| b == b'\n') {
+                        Some(end) => &out[..=end],
+                        None => &[],
+                    }
+                } else {
+                    out
+                };
+                return Some(String::from_utf8_lossy(out).into_owned());
             }
             Ok(Some(_)) => return None,
             Ok(None) if std::time::Instant::now() < deadline => {
@@ -7253,6 +7286,40 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "waited on grandchild stdout: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ras_capture_tool_caps_retained_output() {
+        // Regression: the drain thread retained every byte the
+        // tool printed, so a misbehaving/wrapper tool spewing
+        // stdout could grow the buffer without bound (gigabytes
+        // inside the 3 s timeout, or forever via a grandchild
+        // that inherited stdout) and OOM the app while the RAS
+        // dialog enumerates connections. Retention is capped at
+        // 256 KiB — far more than any real connection list —
+        // while draining continues so the tool never blocks on
+        // a full pipe, and a truncated final line is dropped
+        // rather than parsed as a bogus connection.
+        let started = std::time::Instant::now();
+        let out = capture_tool(&[
+            "/bin/sh",
+            "-c",
+            "echo 'Office VPN:vpn'; \
+             head -c 1048576 /dev/zero | tr '\\0' 'x'",
+        ])
+        .expect("listing captured");
+        assert!(
+            out.len() <= 256 * 1024,
+            "retained {} bytes, over the cap",
+            out.len()
+        );
+        assert_eq!(out, "Office VPN:vpn\n");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "spewing tool blocked or timed out: {:?}",
             started.elapsed()
         );
     }
