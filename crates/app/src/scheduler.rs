@@ -6456,7 +6456,7 @@ impl ScheduledMacros {
                 return false;
             }
             let path = Self::plist_path(m, &env.launchd_dir);
-            match fs::read(&path) {
+            match read_launchd_plist(&path) {
                 Ok(bytes) => match launchd_plist_drift(
                     &bytes,
                     m,
@@ -7104,7 +7104,7 @@ impl ScheduledMacros {
             .or_else(|| {
                 // Legacy macOS: the plist is the boundary record.
                 if cfg!(target_os = "macos") && env.launchd_dir.is_absolute() {
-                    fs::read(Self::plist_path(m, &env.launchd_dir))
+                    read_launchd_plist(&Self::plist_path(m, &env.launchd_dir))
                         .ok()
                         .and_then(|bytes| decode_schtasks_xml(&bytes))
                         .and_then(|plist| plist_onetime_boundary(&plist))
@@ -7638,7 +7638,14 @@ impl ScheduledMacros {
             }
             Ok(())
         };
-        let existing = fs::read(&path).ok();
+        let existing_read = read_launchd_plist(&path);
+        // An oversized plist is present with an unproven label
+        // (see `label_changed` below); a non-regular node is
+        // not — it was never a loaded agent, and unloading it
+        // could block `launchctl` resolving a label from it.
+        let existing_oversized =
+            matches!(&existing_read, Err(e) if e.kind() == io::ErrorKind::InvalidData);
+        let existing = existing_read.ok();
         if existing
             .as_deref()
             .is_some_and(|bytes| bytes == plist.as_bytes())
@@ -7686,7 +7693,7 @@ impl ScheduledMacros {
         // not leave the previous agent unloaded. The label is read
         // semantically, so an entity/CDATA spelling or `plutil`
         // layout of the SAME label does not read as a change.
-        let label_changed = existing.is_some()
+        let label_changed = (existing.is_some() || existing_oversized)
             && !existing_entries.as_deref().is_some_and(|entries| {
                 let labels: Vec<&PlistValue> = entries
                     .iter()
@@ -10967,6 +10974,52 @@ fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
 /// canonical registration is ~1 KB; user extras can grow it, but a
 /// multi-megabyte file is not a shape to judge at startup.
 const LAUNCHD_PLIST_PROBE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Read the on-disk LaunchAgent plist, bounded at
+/// [`LAUNCHD_PLIST_PROBE_MAX_BYTES`]: the startup heal probe,
+/// the legacy OneTime boundary probe and the rewrite path all
+/// read this file, and only bytes up to the cap were ever
+/// judged — but the plain `fs::read` loaded a huge/corrupt
+/// plist whole into memory before the probe rejected it, and
+/// a FIFO/device squatting on the plist path (metadata
+/// follows symlinks without opening, so it is rejected before
+/// a blocking open) blocked startup or the schedule dialog
+/// waiting for a writer. Missing stays the OS `NotFound`
+/// (user-deleted agent); an oversized regular file is
+/// `InvalidData`, rejected whole rather than parsed from a
+/// prefix (duplicate keys are last-wins, so a `Disabled` or
+/// `Label` past the cap could flip the verdict); a
+/// non-regular node is `InvalidInput`. Callers keep their
+/// existing present-but-unreadable verdicts for both. The
+/// `take` bound also covers a file that grows between the
+/// metadata check and the read.
+fn read_launchd_plist(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let md = fs::metadata(path)?;
+    if !md.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "launchd plist is not a regular file",
+        ));
+    }
+    if md.len() > LAUNCHD_PLIST_PROBE_MAX_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "launchd plist exceeds size limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(LAUNCHD_PLIST_PROBE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > LAUNCHD_PLIST_PROBE_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "launchd plist exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
 
 /// Top-level keys this app owns in the LaunchAgent plist. A rewrite
 /// replaces these (plus `Disabled`, whose removal is what
@@ -22593,6 +22646,103 @@ mod tests {
         assert_eq!(
             calls[0].0,
             format!("launchctl unload '{p}' 2>/dev/null; launchctl load '{p}'")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The on-disk LaunchAgent plist is read on every startup
+    /// heal probe and before every rewrite, but only its first
+    /// [`LAUNCHD_PLIST_PROBE_MAX_BYTES`] were ever judged — the
+    /// read itself was unbounded, so a huge/corrupt plist was
+    /// loaded whole into memory before the probe rejected it.
+    /// An oversized plist is now rejected whole (never parsed
+    /// from a prefix: duplicate keys are last-wins, so a
+    /// `Disabled` or `Label` past the cap could flip the
+    /// verdict) while keeping the old rewrite verdicts: it
+    /// still counts as a present plist with an unproven label,
+    /// so the old agent is unloaded before the replace, and
+    /// the canonical registration lands in its place.
+    #[test]
+    fn write_launchd_oversized_plist_rejected_whole_and_replaced() {
+        let dir = tmpdir("launchd_oversized_plist");
+        let _ = fs::remove_dir_all(&dir);
+        let launchd = dir.join("LaunchAgents");
+        fs::create_dir_all(&launchd).unwrap();
+        let plist_path = launchd.join("test.mcr - Macro.plist");
+        let mut oversized = launchd_plist(
+            &entry(Frequency::Daily),
+            "/usr/local/bin/openrecorder",
+            14,
+            30,
+        );
+        oversized.push_str(&" ".repeat(LAUNCHD_PLIST_PROBE_MAX_BYTES));
+        fs::write(&plist_path, &oversized).unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store
+            .write_launchd(&entry(Frequency::Daily), 14, 30, &env, None, false)
+            .unwrap();
+
+        let calls = rec.calls();
+        let p = plist_path.to_string_lossy();
+        assert_eq!(
+            calls,
+            vec![
+                ("launchctl".to_string(), format!("unload '{p}' 2>/dev/null")),
+                ("launchctl".to_string(), format!("load '{p}'")),
+            ],
+            "oversized plist keeps the unproven-label unload-then-load"
+        );
+        let written = fs::read_to_string(&plist_path).unwrap();
+        assert!(
+            written.len() <= LAUNCHD_PLIST_PROBE_MAX_BYTES
+                && written.contains("<string>test.mcr - Macro</string>"),
+            "canonical plist replaced the oversized one"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A FIFO squatting on the plist path must not block the
+    /// startup heal probe or a schedule rewrite waiting for a
+    /// writer: it reads as present-but-unreadable at once, the
+    /// rewrite then fails cleanly on the non-regular
+    /// destination (leaving the FIFO exactly as found), and no
+    /// `launchctl unload` is issued against it — launchctl
+    /// resolves the label from the file, so unloading a FIFO
+    /// could block there instead.
+    #[cfg(unix)]
+    #[test]
+    fn write_launchd_fifo_plist_fails_fast_untouched() {
+        let dir = tmpdir("launchd_fifo_plist");
+        let _ = fs::remove_dir_all(&dir);
+        let launchd = dir.join("LaunchAgents");
+        fs::create_dir_all(&launchd).unwrap();
+        let plist_path = launchd.join("test.mcr - Macro.plist");
+        if !std::process::Command::new("mkfifo")
+            .arg(&plist_path)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let result =
+            store.write_launchd(&entry(Frequency::Daily), 14, 30, &env, None, false);
+        assert!(result.is_err(), "FIFO plist rewrite fails, not hangs");
+        assert!(
+            rec.calls().is_empty(),
+            "no launchctl call against a FIFO plist: {:?}",
+            rec.calls()
+        );
+        assert!(
+            !fs::metadata(&plist_path).unwrap().is_file(),
+            "FIFO left exactly as found"
         );
         let _ = fs::remove_dir_all(&dir);
     }
