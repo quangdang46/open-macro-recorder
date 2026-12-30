@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  7ed0ccf4, targeted green `-j1` flock on merged head:
+  engine xdg-alias 2/0, ui fonts 16/0; both fail-first,
+  windows-gnu ui check green in slice): XDG dirs deduped
+  by path string only, so symlink/bind-mount aliases of
+  one data/config dir re-scanned the same applications/
+  root per alias, charging the shared scan budget and
+  honoured-dir cap repeatedly until scan-only entries
+  fell back to xdg-open losing macro arguments; dirs,
+  mimeapps probe roots and scan roots now dedupe by
+  (dev,inode) at first occurrence, precedence preserved.
+  Windows font registration deduped hard links by path
+  only; it now keys by volume serial + file index
+  (regular files only, full-share attribute handle),
+  falling back to canonical path on any failure or zero
+  index, scope/family keying unchanged. Residuals:
+  symlinked subdirs inside applications/ still recursed
+  per alias (derived IDs differ, budget-bounded),
+  cross-phase association reads once per phase by
+  design, real Windows/macOS/desktop DOC-20 (incl.
+  NTFS hard-link fonts); maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   0eea5ed5, targeted green `-j1` flock on merged head:
   engine linux_association 2/0, ui fonts + bin pins
   17/0 under Xvfb; both slices fail-first): association
