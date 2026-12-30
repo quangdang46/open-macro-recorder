@@ -732,7 +732,8 @@ fn centered_prompt_position(
 }
 
 /// Apply [`centered_prompt_position`] to a shown dialog. No-op when
-/// the working area is unavailable (Linux/headless — OS placement).
+/// the working area is unavailable (Wayland-native/headless — OS
+/// placement).
 fn center_prompt_dialog(dlg: &RunnerPromptDialog, mode: i32, text: &str) {
     if let Some(wa) = crate::playback_strip::primary_working_area() {
         // Working-area units are physical exactly where
