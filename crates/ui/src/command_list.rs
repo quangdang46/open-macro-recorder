@@ -2257,6 +2257,27 @@ mod tests {
     }
 
     #[test]
+    fn row_accessible_name_carries_nesting_level() {
+        // Indent is the only visible sign that a row sits inside an
+        // IF/REPEAT body (runs conditionally / repeatedly) rather
+        // than at top level. The row's accessible name was just the
+        // command name, so a screen-reader user inspecting a macro
+        // heard nested and top-level rows identically and had to
+        // count IF/ENDIF announcements to reconstruct the structure
+        // sighted users see at a glance. Slint has no item-level
+        // accessible property, so the level rides in the name;
+        // top-level rows keep the plain name.
+        let list = include_str!("../ui/command_list.slint");
+        assert!(
+            list.contains(
+                "accessible-label: row.indent > 0 \
+                 ? row.name + \", nesting level \" + row.indent : row.name;"
+            ),
+            "command row accessible name must carry its nesting level"
+        );
+    }
+
+    #[test]
     fn click_selection_out_of_range_drops_phantom_rows() {
         // A click for a row that no longer exists is ignored, but
         // stale/duplicate selection entries must not survive it

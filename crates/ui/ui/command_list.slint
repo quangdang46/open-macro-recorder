@@ -452,7 +452,12 @@ export component CommandList inherits Rectangle {
                 ? (fs.has-focus ? (root.high-contrast ? root.hc-highlight : #3e89f3) : (root.high-contrast ? root.hc-face : #f0f0f0))
                 : transparent;
             accessible-role: list-item;
-            accessible-label: row.name;
+            // Indent is the only visible sign a row sits inside an
+            // IF/REPEAT body; with no item-level accessible property
+            // in Slint, the nesting level rides in the name so a
+            // screen reader does not announce nested and top-level
+            // rows identically. Top-level rows keep the plain name.
+            accessible-label: row.indent > 0 ? row.name + ", nesting level " + row.indent : row.name;
             accessible-description: row.col2 + " " + row.col3 + " " + row.col4;
             accessible-item-index: i;
             accessible-item-count: root.rows.length;
