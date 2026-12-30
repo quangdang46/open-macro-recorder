@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  ad00c02c + b9628fee, targeted green `-j1` flock on
+  merged head: engine macro_path 25/0, ui gsettings_
+  2/0 under Xvfb; both slices fail-first): the Linux
+  theme probe bounded only gsettings' exit, then read
+  stdout to EOF, so a wrapper whose grandchild held
+  stdout froze startup/theme-refresh far past the
+  bound; stdout is now drained concurrently (4 KiB
+  retained) with bounded post-exit grace. Windows
+  namespace alias prefixes (`??\`, `GLOBALROOT\`, …)
+  were walked recursively, so a hand-edited macro
+  repeating an alias tens of thousands of times
+  overflowed the playback stack and aborted the
+  process; the walk is now iterative with identical
+  verdicts. Residuals: GTK/KDE theme files read
+  unbounded, capture_tool retains drained output
+  unbounded, real Windows/DOC-20, maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   851f63f9, targeted green `-j1` flock on merged head:
   engine linux_xdg_mime_query 1/0, ui url_test_launch
   3/0 under Xvfb; both slices fail-first): OPEN URL
