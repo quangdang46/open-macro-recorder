@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  ca07b324, targeted green `-j1` flock on merged head:
+  app capture_argv/stdin_is_null/reap_bounded, ui
+  fallback_prompt 26/0 under Xvfb; app slice
+  fail-first): every scheduler ProcessRunner spawn
+  inherited the app's stdin, so a probe/tool reading
+  stdin could steal terminal input or block to the
+  kill bound, and post-kill `wait()` was unbounded;
+  all five spawns now null stdin (no caller feeds it)
+  and kill reaps are bounded (2s grace, then unknown
+  verdict, never success). The fallback-prompt helper
+  retained stdout/stderr unbounded via
+  `wait_with_output` while waiting on the user; both
+  pipes now drain concurrently with capped retention
+  (stdout 1 MiB, stderr 64 KiB head), over-cap stdout
+  is a helper failure, prompt still waits for the
+  user with no timeout. Residuals: silent grandchild
+  holding scheduler stdout (reader thread), given-up
+  reap may leave a zombie, helper-side request read
+  unbounded by design (parent already holds text),
+  real Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   56767262, targeted green `-j1` flock on merged head:
   ui fonts:: 11/0 under Xvfb, app capture_argv 4/0;
   both slices fail-first): the startup font-dir scan
