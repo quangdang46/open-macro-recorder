@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  2dc99228, targeted green `-j1` flock on merged head:
+  engine macro_path:: 29/0, ui csharp 19/0 under Xvfb;
+  both slices fail-first): the RUN CSHARP dialog's
+  lexical Main scan accepted a Main existing only in a
+  comment/string literal or as a bare/member call, so
+  the macro saved and only failed at runner compile
+  during playback; comments/literals are now masked
+  (incl. verbatim/raw/interpolated) and a return-type
+  token before Main is required. OPEN FILE env
+  expansion still allocated per occurrence (probe key +
+  value clone) and distinct undefined %VAR% spellings
+  each scanned the whole environment; repeats now
+  allocate nothing and undefined lookup is a hash probe
+  over a folded-name index, semantics unchanged. COPY
+  source " : " re-proven format-unrepresentable (any
+  escape changes existing files); dialog rejection
+  stays the guard. Residuals: non-entry-point Main
+  definitions still pass lexically, Program substring
+  check unmasked, real dotnet/desktop DOC-20,
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   0a4a51fc, targeted green `-j1` flock on merged head:
   ui raw_fields_reject_field_separator 2/0 under Xvfb,
   engine macro_path:: 27/0; both slices fail-first):
