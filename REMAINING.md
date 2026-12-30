@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  c446bfb2, targeted green `-j1` flock on merged head:
+  engine settings_save_lock_drop 1/0, app
+  database_refresh_helper 1/0; engine slice fail-first):
+  the settings save-lock release verified ownership with
+  an unbounded read, so a lock file swapped for a FIFO
+  mid-save hung the save after the store was written;
+  release now opens non-blocking, requires a regular
+  file, and reads at most token+1 bytes. Linux .mcr
+  association registration waited unbounded (inherited
+  stdin) on update-mime-database/update-desktop-database
+  at startup before the first window; both helpers now
+  run with null stdio and a 5s bound plus bounded reap,
+  still best-effort. Residuals: read_in_place_backup
+  unbounded read_to_end after stat cap check, wedged
+  helpers can still delay startup ~10s, real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   0b31afdb, targeted green `-j1` flock on merged head:
   app capture_argv 6/0, engine restore_token 2/0;
   both slices fail-first): a scheduler probe whose
