@@ -1089,6 +1089,39 @@ pub fn show_fallback_file(title: &str, hint: &str, initial_path: &str) -> Option
 // Helper side: `--fallback-prompt` process entry.
 // ---------------------------------------------------------------------------
 
+/// Upper bound on the request read from stdin. The parent bounds
+/// the title/body it sends (see `MAX_TITLE_CHARS`/`MAX_BODY_CHARS`;
+/// wire-escaped they stay well under 64 KiB together), so the only
+/// large field is the initial path — and a path the user could
+/// return is already bounded by the parent's answer cap
+/// ([`HELPER_STDOUT_CAP`]). The cap is that plus the display-field
+/// slack: every request the parent can legitimately send fits,
+/// while a huge or never-ending stdin stream (a broken/hostile
+/// writer squatting on the helper's stdin) cannot grow the helper
+/// without bound or park it reading forever. Over-cap requests
+/// are rejected whole, never truncated — a shortened initial
+/// path could open or save the wrong file.
+const HELPER_REQUEST_CAP: usize = HELPER_STDOUT_CAP + 64 * 1024;
+
+fn read_helper_request<R: Read>(reader: R) -> std::io::Result<String> {
+    let mut bytes = Vec::new();
+    // One byte past the cap distinguishes "exactly cap" from
+    // "oversized" without consuming (or retaining) the rest of a
+    // huge/never-ending stream: the helper then exits and the
+    // parent's write, if it is still going, breaks instead of
+    // feeding a reader that will never answer.
+    reader
+        .take((HELPER_REQUEST_CAP as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > HELPER_REQUEST_CAP {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("fallback prompt request exceeds {HELPER_REQUEST_CAP} bytes"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// If this process was spawned as the fallback-prompt helper, run
 /// the prompt and return the exit code; otherwise `None`. Both
 /// binaries call this first in `main`, before the single-instance
@@ -1097,11 +1130,15 @@ pub fn run_helper_if_requested() -> Option<i32> {
     if std::env::args_os().nth(1).is_none_or(|a| a != HELPER_FLAG) {
         return None;
     }
-    let mut input = String::new();
-    if let Err(e) = std::io::stdin().read_to_string(&mut input) {
-        openrecorder_engine::err_line!("openrecorder: cannot read fallback prompt request: {e}");
-        return Some(2);
-    }
+    let input = match read_helper_request(std::io::stdin()) {
+        Ok(input) => input,
+        Err(e) => {
+            openrecorder_engine::err_line!(
+                "openrecorder: cannot read fallback prompt request: {e}"
+            );
+            return Some(2);
+        }
+    };
     let Some(req) = decode_request(&input) else {
         openrecorder_engine::err_line!("openrecorder: malformed fallback prompt request");
         return Some(2);
@@ -2045,5 +2082,52 @@ mod tests {
         // Every byte was consumed: the writer never blocks on a
         // full pipe just because retention stopped.
         assert_eq!(consumed.get(), 1_000_000);
+    }
+
+    #[test]
+    fn helper_request_read_is_bounded() {
+        // A huge/never-ending stdin must not be retained whole or
+        // consumed to EOF: the read stops just past the cap and
+        // the request is rejected, so the helper exits instead of
+        // OOMing or parking on stdin forever.
+        let consumed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let result = read_helper_request(SpewReader {
+            remaining: HELPER_REQUEST_CAP + 1_000_000,
+            consumed: consumed.clone(),
+        });
+        assert_eq!(
+            result.map(|input| input.len()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(
+            consumed.get() <= HELPER_REQUEST_CAP + 1,
+            "consumed {} bytes, cap is {HELPER_REQUEST_CAP}",
+            consumed.get()
+        );
+    }
+
+    #[test]
+    fn helper_request_read_preserves_legitimate_requests() {
+        // Normal request: unchanged, decodes to the same value.
+        let req = file_request("Open", "hint", "/tmp/macro.mcr");
+        let wire = encode_request(&req);
+        let input = read_helper_request(std::io::Cursor::new(wire.as_bytes())).unwrap();
+        assert_eq!(input, wire);
+        assert_eq!(decode_request(&input), Some(req));
+        // Exactly at the cap still fits (a ~1 MiB initial path is
+        // the largest the parent's answer cap lets back through);
+        // one byte past it is rejected whole, not truncated.
+        let base = encode_request(&file_request("Open", "hint", ""));
+        let pad = HELPER_REQUEST_CAP - base.len();
+        let at_cap = encode_request(&file_request("Open", "hint", &"d".repeat(pad)));
+        assert_eq!(at_cap.len(), HELPER_REQUEST_CAP);
+        assert_eq!(
+            read_helper_request(std::io::Cursor::new(at_cap.as_bytes())).unwrap(),
+            at_cap
+        );
+        let over_cap = encode_request(&file_request("Open", "hint", &"d".repeat(pad + 1)));
+        assert!(read_helper_request(std::io::Cursor::new(over_cap.as_bytes())).is_err());
+        // Non-UTF-8 stdin keeps failing as before.
+        assert!(read_helper_request(std::io::Cursor::new([0xff, 0xfe])).is_err());
     }
 }
