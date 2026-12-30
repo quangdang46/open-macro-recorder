@@ -1089,13 +1089,70 @@ fn xdg_home_from(
 /// file is read back for the comparison; anything else (missing,
 /// different size, non-regular, unreadable) falls through to the
 /// atomic write, which reports the real error.
+///
+/// The comparison must not trust the path check: the file can be
+/// swapped between it and the read (a sync tool or cleanup
+/// racing startup), and a plain `fs::read` then blocking-opens a
+/// swapped-in FIFO — parking registration before the first
+/// window until a writer appears — or streams a swapped-in
+/// device / grown file into memory without bound. So the open
+/// itself is non-blocking, the OPENED fd is judged regular and
+/// exactly the expected size before any byte is read, and the
+/// read is bounded to one byte past the expected length (the
+/// extra byte is what catches growth after the fd check). A
+/// symlink to a regular file still qualifies, as before; a
+/// non-regular replacement falls through to the atomic writer,
+/// which refuses it exactly as it refuses one that was already
+/// there. (`write_if_changed` is Linux-only, so there is no
+/// non-unix variant to keep in step; the flag value is declared
+/// directly, as elsewhere in this crate, which has no libc
+/// dependency.)
 #[cfg(target_os = "linux")]
 fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_if_changed_with(path, bytes, &mut || {})
+}
+
+/// [`write_if_changed`] with a seam invoked between the
+/// same-size regular-file check and the comparison open, so
+/// tests can swap the file at exactly that point.
+#[cfg(target_os = "linux")]
+fn write_if_changed_with(
+    path: &Path,
+    bytes: &[u8],
+    before_compare_read: &mut dyn FnMut(),
+) -> io::Result<()> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // Linux `O_NONBLOCK`: generic value, with the mips and
+    // sparc exceptions (same table libc uses).
+    #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
+    const O_NONBLOCK: i32 = 0o200;
+    #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+    const O_NONBLOCK: i32 = 0x4000;
+    #[cfg(not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )))]
+    const O_NONBLOCK: i32 = 0o4000;
     if let Ok(md) = std::fs::metadata(path) {
         if md.is_file() && md.len() == bytes.len() as u64 {
-            if let Ok(existing) = std::fs::read(path) {
-                if existing == bytes {
-                    return Ok(());
+            before_compare_read();
+            let opened = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NONBLOCK)
+                .open(path);
+            if let Ok(file) = opened {
+                let judged = file
+                    .metadata()
+                    .is_ok_and(|md| md.is_file() && md.len() == bytes.len() as u64);
+                if judged {
+                    let mut existing = Vec::new();
+                    let bound = (bytes.len() as u64).saturating_add(1);
+                    if file.take(bound).read_to_end(&mut existing).is_ok() && existing == bytes {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -2832,6 +2889,123 @@ mod tests {
                     .join(MCR_MIME_PACKAGE_FILE)
                     .exists());
             }
+        }
+
+        #[test]
+        fn write_if_changed_fifo_swapped_in_after_check_does_not_hang() {
+            // Registration runs before the first window. The
+            // comparison used to stat the path, see a same-size
+            // regular file, then blocking-open it by name: a
+            // file swapped for a FIFO between the check and the
+            // read (sync tool, cleanup racing startup) parked
+            // that open until a writer appeared — startup hung
+            // before any window. The swapped-in FIFO must fail
+            // fast through the atomic writer's non-regular
+            // refusal, exactly as a FIFO already there does,
+            // and the node must survive.
+            use std::os::unix::fs::FileTypeExt as _;
+            let (dir, _guard) = tmp_dir("write-if-changed-fifo-swap");
+            let path = dir.join("mimeapps.list");
+            std::fs::write(&path, b"same-size!").unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let writer_path = path.clone();
+            std::thread::spawn(move || {
+                let swap_path = writer_path.clone();
+                let result = write_if_changed_with(&writer_path, b"same-size?", &mut || {
+                    std::fs::remove_file(&swap_path).unwrap();
+                    let status = std::process::Command::new("mkfifo")
+                        .arg(&swap_path)
+                        .status()
+                        .unwrap();
+                    assert!(status.success(), "mkfifo failed: {status}");
+                });
+                let _ = tx.send(result);
+            });
+            let result = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(result) => result,
+                Err(_) => {
+                    // Unblock a reader parked in the FIFO open
+                    // (the pre-fix hang) so this test fails in
+                    // bounded time instead of wedging the suite:
+                    // pair a writer with it, then close for EOF.
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    for _ in 0..50 {
+                        match std::fs::OpenOptions::new()
+                            .write(true)
+                            .custom_flags(0o4000) // O_NONBLOCK
+                            .open(&path)
+                        {
+                            Ok(writer) => {
+                                drop(writer);
+                                break;
+                            }
+                            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                        }
+                    }
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                    panic!("write_if_changed hung on a FIFO swapped in after the check");
+                }
+            };
+            let err = result.expect_err("a FIFO destination must be refused, not written");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+            assert!(
+                std::fs::metadata(&path).unwrap().file_type().is_fifo(),
+                "the FIFO node must survive the refused write"
+            );
+        }
+
+        #[test]
+        fn write_if_changed_device_and_grown_swaps_are_bounded() {
+            // Same swap window, other replacements: a symlink
+            // to an endless device must not stream into memory,
+            // and a regular file grown far past the expected
+            // size must not be read whole just to discover the
+            // mismatch — the changed content is then written
+            // exactly, as for any changed file.
+            let (dir, _guard) = tmp_dir("write-if-changed-swaps");
+            let device = dir.join("desktop-entry");
+            std::fs::write(&device, b"same-size!").unwrap();
+            let swap = device.clone();
+            let err = write_if_changed_with(&device, b"same-size?", &mut || {
+                std::fs::remove_file(&swap).unwrap();
+                std::os::unix::fs::symlink("/dev/zero", &swap).unwrap();
+            })
+            .expect_err("a device destination must be refused, not read");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+
+            let grown = dir.join("mime-package.xml");
+            std::fs::write(&grown, b"same-size!").unwrap();
+            let swap = grown.clone();
+            write_if_changed_with(&grown, b"same-size?", &mut || {
+                std::fs::write(&swap, vec![b'x'; 1024 * 1024]).unwrap();
+            })
+            .unwrap();
+            assert_eq!(std::fs::read(&grown).unwrap(), b"same-size?");
+        }
+
+        #[test]
+        fn write_if_changed_unchanged_readonly_and_changed_same_size() {
+            // The comparison's contract, unchanged by the swap
+            // guard: identical content is not rewritten (inode
+            // and mtime kept, read-only still succeeds), and
+            // same-size different content is replaced exactly.
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            let (dir, _guard) = tmp_dir("write-if-changed-contract");
+            let path = dir.join("mimeapps.list");
+            std::fs::write(&path, b"already-correct").unwrap();
+            let before = std::fs::metadata(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            write_if_changed(&path, b"already-correct").unwrap();
+            let after = std::fs::metadata(&path).unwrap();
+            assert_eq!(after.ino(), before.ino(), "unchanged file was rewritten");
+            assert_eq!(
+                after.modified().unwrap(),
+                before.modified().unwrap(),
+                "unchanged file's mtime moved"
+            );
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_if_changed(&path, b"changed-content").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"changed-content");
         }
     }
 }
