@@ -653,7 +653,10 @@ pub fn read_text_csharp_path(path: &std::path::Path) -> std::io::Result<String> 
     // (no writer, a terminal waiting for input) and the GUI open path
     // has no cancel once the read starts — fail fast instead. Regular
     // files and symlinks to them are unaffected; a missing path falls
-    // through to the read so its error stays the OS "not found".
+    // through to the read so its error stays the OS "not found". The
+    // probe alone is not the guard: the path can be swapped between
+    // it and the open, so the loader below opens non-blocking on
+    // unix and judges the opened file itself.
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
@@ -672,10 +675,15 @@ pub fn read_text_csharp_path(path: &std::path::Path) -> std::io::Result<String> 
 }
 
 /// [`read_text_csharp`] with an explicit byte cap (the seam its tests
-/// use, so they need no huge file). The size is checked from metadata
-/// before reading and again on the bytes actually read, so a file
-/// that grows between the two still fails with a clear error instead
-/// of being loaded whole.
+/// use, so they need no huge file). The path can be swapped between
+/// any path-metadata check and the open — a sync tool or stray
+/// cleanup racing an open — so on unix the open itself is
+/// non-blocking (a swapped-in FIFO/device cannot park it) and the
+/// opened file is judged regular and within the cap before any byte
+/// is read. The size is checked again on the bytes actually read,
+/// so a file that grows after the check still fails with a clear
+/// error instead of being loaded whole. A missing path fails at the
+/// open, so its error stays the OS "not found".
 fn read_text_csharp_capped(path: &std::path::Path, cap: u64) -> std::io::Result<String> {
     let too_large = |len: u64| {
         std::io::Error::new(
@@ -686,16 +694,27 @@ fn read_text_csharp_capped(path: &std::path::Path, cap: u64) -> std::io::Result<
             ),
         )
     };
-    if let Ok(meta) = std::fs::metadata(path) {
-        if meta.is_file() && meta.len() > cap {
-            return Err(too_large(meta.len()));
-        }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    if meta.len() > cap {
+        return Err(too_large(meta.len()));
     }
     use std::io::Read;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(cap.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > cap {
         return Err(too_large(bytes.len() as u64));
     }
@@ -2036,6 +2055,90 @@ mod tests {
         assert!(err.to_string().contains("too large"), "{err}");
         assert!(read_text_csharp_capped(std::path::Path::new(&path_str), 1_000).is_ok());
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The path can be swapped between the caller's metadata probe
+    /// and the open (a sync tool or stray cleanup racing an open):
+    /// the loader that actually opens must not park on a FIFO with
+    /// no writer. Exercised through the capped seam, which is where
+    /// the open happens — the public wrapper's probe saw a regular
+    /// file a moment ago in the swap case.
+    #[cfg(unix)]
+    #[test]
+    fn read_macro_file_swapped_to_fifo_fails_fast() {
+        let dir = std::env::temp_dir().join(format!(
+            "omr-mcr-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("macro.mcr");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let result = read_text_csharp_capped(&fifo, MAX_MACRO_FILE_BYTES);
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = result.expect_err("FIFO must be rejected, not read");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    /// A character device swapped in the same way (`/dev/null`
+    /// reads as an empty macro, a terminal waits for input) is
+    /// rejected from the opened file, not read.
+    #[cfg(unix)]
+    #[test]
+    fn read_macro_file_swapped_to_device_fails_fast() {
+        let err = read_text_csharp_capped(std::path::Path::new("/dev/null"), MAX_MACRO_FILE_BYTES)
+            .expect_err("device must be rejected, not read");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn read_macro_file_directory_and_missing_errors() {
+        let err = read_text_csharp_path(&std::env::temp_dir())
+            .expect_err("directory must be rejected, not read");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        let missing = std::env::temp_dir().join(format!(
+            "omr-mcr-missing-{}-{}.mcr",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let err = read_text_csharp_path(&missing).expect_err("missing file must error");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// A symlink to a regular macro still loads (the opened file is
+    /// judged, and following the link lands on a regular file).
+    #[cfg(unix)]
+    #[test]
+    fn read_macro_file_symlink_to_regular_still_loads() {
+        let dir = std::env::temp_dir().join(format!(
+            "omr-mcr-link-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.mcr");
+        std::fs::write(&target, "ENDIF\n").unwrap();
+        let link = dir.join("link.mcr");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let text = read_text_csharp_path(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text.unwrap(), "ENDIF\n");
     }
 
     #[test]
