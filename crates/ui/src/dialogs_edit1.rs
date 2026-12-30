@@ -1580,13 +1580,33 @@ impl MouseDraft {
             mouse_event_code,
             MouseEventCodes::Wheel | MouseEventCodes::HorizontalWheel
         ) {
-            resolve_bounded(
+            let delta = resolve_bounded(
                 &self.wheel_delta_text,
                 prev.wheel_delta,
                 -WHEEL_DELTA_MAX,
                 WHEEL_DELTA_MAX,
                 "Wheel",
-            )?
+            )?;
+            // A zero delta injects a zero scroll at playback —
+            // the whole command does nothing, like the
+            // INCREMENT CLIPBOARD 0 and MOVE WINDOW zero size
+            // the other dialogs refuse. Reject a typed 0 (or a
+            // sub-1 fraction truncating to it) and switching to
+            // a wheel event while the stored delta is still the
+            // 0 default. A stored wheel command already carrying
+            // delta 0 stays saveable while the field is
+            // untouched, like a stored INCREMENT CLIPBOARD 0, so
+            // a sibling edit is not trapped.
+            let untouched_stored_zero = prev.wheel_delta == 0
+                && matches!(
+                    prev.mouse_event_code,
+                    MouseEventCodes::Wheel | MouseEventCodes::HorizontalWheel
+                )
+                && self.wheel_delta_text == "0";
+            if delta == 0 && !untouched_stored_zero {
+                return Err(DialogReject::Message("Enter a valid wheel delta please"));
+            }
+            delta
         } else {
             prev.wheel_delta
         };
@@ -3501,6 +3521,63 @@ mod tests {
             assert_eq!(cmd.mouse_event_code, MouseEventCodes::Wheel);
             assert_eq!(cmd.wheel_delta, 4, "event_text={event_text:?}");
         }
+    }
+
+    #[test]
+    fn mouse_wheel_zero_delta_rejects_instead_of_saving_a_no_op() {
+        // A Wheel/HorizontalWheel delta of 0 injects a zero scroll
+        // at playback — the whole command does nothing, like the
+        // INCREMENT CLIPBOARD 0 and MOVE WINDOW zero size the other
+        // dialogs already refuse. Switching to a wheel event with
+        // the fresh-insert delta still at 0, typing 0, and typing
+        // a sub-1 fraction that truncates to 0 must all reject and
+        // leave the command untouched.
+        for (event_text, delta_text) in [
+            ("Wheel", "0"),
+            ("HorizontalWheel", "0"),
+            ("Wheel", "0.5"),
+            ("Wheel", "-0.5"),
+        ] {
+            let mut cmd = MouseCommand {
+                wheel_delta: 7,
+                ..Default::default()
+            };
+            let mut draft = MouseDraft::load(&cmd).unwrap();
+            draft.event_text = event_text.to_string();
+            draft.wheel_delta_text = delta_text.to_string();
+            assert_eq!(
+                draft.apply(&mut cmd),
+                Err(DialogReject::Message("Enter a valid wheel delta please")),
+                "event_text={event_text:?} delta_text={delta_text:?}"
+            );
+            assert_eq!(cmd.wheel_delta, 7);
+        }
+
+        // Switching a non-wheel command to Wheel while its stored
+        // delta is still the 0 default rejects too: the amount was
+        // never chosen for a wheel event.
+        let mut cmd = MouseCommand::default();
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        draft.event_text = "Wheel".to_string();
+        assert_eq!(
+            draft.apply(&mut cmd),
+            Err(DialogReject::Message("Enter a valid wheel delta please"))
+        );
+
+        // A stored wheel command already carrying delta 0 stays
+        // saveable untouched (or with a sibling edit), like a
+        // stored INCREMENT CLIPBOARD 0: rejecting it would trap
+        // the dialog on a value the user never touched.
+        let mut cmd = MouseCommand {
+            mouse_event_code: MouseEventCodes::Wheel,
+            wheel_delta: 0,
+            ..Default::default()
+        };
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        draft.x_text = "42".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.mouse_x, 42);
+        assert_eq!(cmd.wheel_delta, 0);
     }
 
     #[test]
