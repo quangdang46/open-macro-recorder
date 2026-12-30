@@ -462,7 +462,11 @@ export component CommandList inherits Rectangle {
             // placeholder row; its accessible name must still say
             // a command is there instead of announcing nothing.
             accessible-label: (row.name == "" ? "Command (details unavailable)" : row.name) + (row.indent > 0 ? ", nesting level " + row.indent : "");
-            accessible-description: row.col2 + " " + row.col3 + " " + row.col4;
+            // Detail columns are separated by "; " (skipping empty
+            // ones), not a bare space: values contain spaces, so a
+            // space join made column boundaries inaudible (COPY FILE
+            // from "a b" to "c" announced the same as "a" to "b c").
+            accessible-description: row.col2 + (row.col2 != "" && row.col3 != "" ? "; " : "") + row.col3 + ((row.col2 != "" || row.col3 != "") && row.col4 != "" ? "; " : "") + row.col4;
             accessible-item-index: i;
             accessible-item-count: root.rows.length;
             accessible-item-selectable: true;
