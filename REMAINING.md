@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  e91780ea, targeted green `-j1` flock on merged head:
+  engine blank 15/0, ui row_accessible 1/0; both
+  fail-first): blank-looking window captions outside
+  the collation-ignorable set (braille blank U+2800,
+  Hangul fillers, U+2065, control-only) rendered as an
+  empty dialog field, saved, then silently matched no
+  title — CLOSE/SWITCH/MOVE no-opped, WAIT FOR WINDOW
+  waited out its timeout; the shared blank gate now
+  covers the invisible/blank-placeholder union and
+  non-NUL controls, so dialogs, playback, matchers
+  and WAIT/IF agree, real captions and `*`/`.*`
+  unchanged. Command-row nesting indent was
+  visible-only, so screen readers announced IF/REPEAT
+  body rows identically to top-level rows; the
+  accessible name now carries ", nesting level N"
+  for nested rows (Slint has no item-level property).
+  Residuals: accessible description column boundaries
+  ambiguous, playback placeholder row has empty
+  accessible name, Linux window list can include
+  empty-title windows, real Windows/macOS/desktop
+  DOC-20 (incl. real AT announcement); maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   c83ab5ca, targeted green `-j1` flock on merged head:
   app play_detached_equals 1/0, ui if_dialogs blank
   1/0; both fail-first): IF PROCESS EXISTS edit dialog
