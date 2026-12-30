@@ -7,6 +7,33 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-30 (merged head
+  dcc785f3, targeted green `-j1` flock on merged head:
+  engine PATH-bound 1/0, app file_assoc 37/0; both
+  slices fail-first): OPEN FILE program resolution
+  scanned PATH unbounded at three sites (bare program,
+  associated Exec= program incl. behind env, TryExec
+  guard), stat'ing every duplicate up to ~4 scans per
+  OPEN, so a flooded PATH stalled playback; all three
+  now share a bounded search (256 unique dirs probed,
+  4096 entries scanned, duplicates dropped, order and
+  empty/relative entries preserved, past-cap degrades
+  exactly like not-found). The Linux association
+  write_if_changed judged regular/size from path
+  metadata then read blocking and unbounded, so a
+  mime/desktop/icon/mimeapps file swapped for a FIFO
+  hung startup registration and a device/grown swap
+  streamed unbounded; it now opens non-blocking,
+  judges the opened fd, and bounds the comparison
+  read at expected+1, unchanged files still not
+  rewritten. Residuals: unbounded PATH scans in
+  csharp_runner dotnet lookup, macOS program search
+  (backends/mod.rs) and launcher autostart PATH
+  collection, fallback_prompt helper-side stdin read,
+  desktop budget not shared across candidate IDs,
+  non-unix named-pipe macro open, real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-30 (merged head
   34fe5126, targeted green `-j1` flock on merged head:
   engine 9/0; both slices fail-first): the desktop
   association text read judged regular-file/size from
