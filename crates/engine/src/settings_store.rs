@@ -7323,9 +7323,45 @@ fn acquire_settings_save_lock(path: &Path) -> SettingsSaveLock {
     }
 }
 
+/// Whether the entry at `path` is still our lock file: a regular
+/// file holding exactly `token`. The check must never hang or
+/// grow without bound — the lock file can be replaced while the
+/// save runs (a sync tool, a stray cleanup), and reading the
+/// replacement back whole would block forever on a swapped-in
+/// FIFO/device (or a symlink to one) and load a huge regular
+/// replacement into memory just to compare it against a token
+/// of known length. On unix the open is non-blocking so even a
+/// swap landing between any metadata check and the open cannot
+/// park it; the opened fd is then judged regular before a
+/// bounded read of at most `token.len() + 1` bytes (the extra
+/// byte is what distinguishes "exactly the token" from "the
+/// token plus a tail"). Anything else — missing, non-regular,
+/// unreadable, different content — is not ours and is left in
+/// place, exactly as a mismatched token was before.
+fn settings_save_lock_is_ours(path: &Path, token: &str) -> bool {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let Ok(file) = opts.open(path) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|md| md.is_file()) {
+        return false;
+    }
+    let mut content = Vec::new();
+    file.take(token.len() as u64 + 1)
+        .read_to_end(&mut content)
+        .is_ok()
+        && content == token.as_bytes()
+}
+
 impl Drop for SettingsSaveLock {
     fn drop(&mut self) {
-        if self.held && fs::read_to_string(&self.path).is_ok_and(|content| content == self.token) {
+        if self.held && settings_save_lock_is_ours(&self.path, &self.token) {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -10580,6 +10616,52 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    /// Regression: releasing the settings save lock read the lock
+    /// path back with an unbounded `read_to_string` to check the
+    /// token. If the lock file was replaced while the save ran —
+    /// a sync tool or stray cleanup swapping in a FIFO (or a
+    /// symlink to one, or an endless device) — the drop blocked
+    /// forever opening/reading it, hanging the save (and the UI
+    /// thread driving it) after the store itself was already
+    /// written. The release must judge only a regular file
+    /// holding exactly our token, bounded to the token's size,
+    /// and leave anything else in place.
+    #[cfg(unix)]
+    #[test]
+    fn settings_save_lock_drop_does_not_block_on_swapped_fifo() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        let path = temp_file("lock-drop-fifo");
+        // Normal release still removes our own lock file.
+        let lock = acquire_settings_save_lock(&path);
+        assert!(lock.held);
+        let lock_path = lock.path.clone();
+        drop(lock);
+        assert!(!lock_path.exists(), "own lock file not removed on drop");
+
+        let lock = acquire_settings_save_lock(&path);
+        assert!(lock.held);
+        fs::remove_file(&lock_path).unwrap();
+        let c_path = std::ffi::CString::new(lock_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        // Drop on a thread so a regression fails this test in
+        // seconds instead of wedging the whole suite.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            drop(lock);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("lock drop blocked on a swapped-in FIFO");
+        assert!(
+            fs::symlink_metadata(&lock_path)
+                .unwrap()
+                .file_type()
+                .is_fifo(),
+            "swapped-in FIFO must be left in place"
+        );
     }
 
     #[test]

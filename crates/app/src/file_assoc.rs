@@ -1404,26 +1404,71 @@ pub fn register_linux_association(
     }
 }
 
+/// How long registration waits for one database-refresh helper.
+/// The refresh is best-effort cache maintenance over a per-user
+/// directory and normally finishes in milliseconds; the bound only
+/// caps the startup delay when a helper wedges (a hung filesystem
+/// under the data home, a wrapper script on `PATH` that never
+/// exits), which previously blocked the first window forever.
+#[cfg(target_os = "linux")]
+const DATABASE_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Best-effort: `update-mime-database <mime_dir>`; missing binary or
 /// non-zero exit is ignored (the package file is already in place).
 #[cfg(target_os = "linux")]
 fn refresh_linux_mime_database(mime_dir: &Path) {
-    let _ = std::process::Command::new("update-mime-database")
-        .arg(mime_dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    refresh_database_with_timeout("update-mime-database", mime_dir, DATABASE_REFRESH_TIMEOUT);
 }
 
 /// Best-effort: `update-desktop-database <apps_dir>`; missing binary or
 /// non-zero exit is ignored.
 #[cfg(target_os = "linux")]
 fn refresh_linux_desktop_database(apps_dir: &Path) {
-    let _ = std::process::Command::new("update-desktop-database")
-        .arg(apps_dir)
+    refresh_database_with_timeout(
+        "update-desktop-database",
+        apps_dir,
+        DATABASE_REFRESH_TIMEOUT,
+    );
+}
+
+/// Run one database-refresh helper, ignoring every outcome exactly
+/// as the previous `.status()` calls did, but with the wait bounded:
+/// registration runs synchronously before the first window, so a
+/// helper that never exits must not hang startup. Stdin is null —
+/// neither helper reads it, and an inherited stdin only let a
+/// wrapper steal terminal input or block reading it. Past
+/// `timeout` the child is killed and reaped with a bounded grace
+/// (a plain `wait()` after the kill would re-open the hang for a
+/// child stuck uninterruptible); giving up leaves at most a zombie
+/// once it does die, and the refresh simply retries next launch.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn refresh_database_with_timeout(program: &str, dir: &Path, timeout: std::time::Duration) {
+    let Ok(mut child) = std::process::Command::new(program)
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() >= deadline => break,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+    let _ = child.kill();
+    let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() >= reap_deadline => return,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1577,6 +1622,49 @@ mod tests {
             fn drop(&mut self) {
                 std::fs::remove_dir_all(&self.0).ok();
             }
+        }
+
+        #[test]
+        fn database_refresh_helper_wait_is_bounded() {
+            // Registration runs before the first window and refreshes
+            // both databases synchronously: a helper that never exits
+            // (wedged filesystem, wrapper script on PATH) used to hang
+            // startup forever via an unbounded `.status()` wait. The
+            // refresh must give up at the bound, kill the helper, and
+            // still ignore the outcome.
+            use std::os::unix::fs::PermissionsExt as _;
+            let (dir, _guard) = tmp_dir("refresh-timeout");
+            let helper = dir.join("wedged-helper");
+            std::fs::write(
+                &helper,
+                "#!/bin/sh\nprintf '%s' \"$$\" > \"$1/helper.pid\"\nexec sleep 30\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let started = std::time::Instant::now();
+            refresh_database_with_timeout(
+                helper.to_str().unwrap(),
+                &dir,
+                std::time::Duration::from_millis(100),
+            );
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(5),
+                "wedged helper blocked refresh for {elapsed:?}"
+            );
+            // The helper was killed and reaped, not left running:
+            // its pid no longer exists (a zombie would still show).
+            let pid = std::fs::read_to_string(dir.join("helper.pid")).unwrap();
+            assert!(
+                !Path::new(&format!("/proc/{}", pid.trim())).exists(),
+                "helper pid {pid} still present after bounded refresh"
+            );
+            // A missing helper stays a silent no-op, as before.
+            refresh_database_with_timeout(
+                "openrecorder-no-such-helper",
+                &dir,
+                std::time::Duration::from_millis(100),
+            );
         }
 
         #[test]
