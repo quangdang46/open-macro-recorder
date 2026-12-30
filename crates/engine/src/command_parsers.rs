@@ -602,13 +602,12 @@ impl CommandParser for WaitParser {
                     mcr::shared_command(c)
                 }
                 // `WAIT FOR USER : <key> : <mods> : <anything> : <ms>` —
-                // when anything==1 the key/modifier fields are present but
-                // NOT parsed (the defaults are kept). `Modifiers` stores
-                // the raw int and the timeout is abs'd at parse time.
-                // Like the window/process tail it is `i64`-stored, so a
-                // finite value past `i32` is kept (saturating past
-                // `i64`) instead of aborting the whole load; a malformed
-                // spelling is still a parse error.
+                // `Modifiers` stores the raw int and the timeout is
+                // abs'd at parse time. Like the window/process tail
+                // it is `i64`-stored, so a finite value past `i32`
+                // is kept (saturating past `i64`) instead of
+                // aborting the whole load; a malformed spelling is
+                // still a parse error.
                 "WAIT FOR USER" => {
                     let mut c = WaitForUserCommand::new();
                     if let Some(raw) = fields.get(4) {
@@ -616,6 +615,24 @@ impl CommandParser for WaitParser {
                     }
                     if flag_field(&fields, 3) {
                         c.wait_for_anything = true;
+                        // The dormant resume chord is stored state:
+                        // switching to wait-for-any-input keeps it in
+                        // the command (the edit-dialog apply guard)
+                        // and `to_line` writes it, so a numeric
+                        // key/modifier pair must reload as written —
+                        // discarding it reset the chord to the
+                        // X + Alt+Ctrl default, and switching back
+                        // to hotkey mode after reopening the macro
+                        // silently resumed on that default. Garbage
+                        // or missing fields keep BOTH defaults (the
+                        // hand-edited-line leniency), never a mix.
+                        if let (Some(key), Some(mods)) = (
+                            fields.get(1).and_then(|f| parse_int(f).ok()),
+                            fields.get(2).and_then(|f| parse_int(f).ok()),
+                        ) {
+                            c.key = key;
+                            c.modifiers = HotkeyModifiers(mods);
+                        }
                     } else {
                         c.wait_for_anything = false;
                         c.key = parse_int(field(&fields, 1)?)?;
@@ -1778,5 +1795,56 @@ mod tests {
             );
         }
         assert_eq!(key_code_strict("keycode65"), Ok(0));
+    }
+
+    #[test]
+    fn wait_for_user_any_input_keeps_dormant_resume_chord() {
+        // Switching a WAIT FOR USER from hotkey mode to
+        // wait-for-any-input keeps the stored resume chord in the
+        // command (the edit-dialog apply guard) and `to_line`
+        // writes it (`WAIT FOR USER : 120 : 4 : 1 : 5000` = F9 +
+        // Shift, dormant). Reloading must keep that chord, or
+        // switching back to hotkey mode after reopening the macro
+        // silently resumes on the X + Alt+Ctrl default instead of
+        // the chord the user configured. Garbage or missing
+        // key/modifier fields in any-input mode keep the defaults
+        // (the pinned hand-edited-line leniency), and hotkey mode
+        // parses exactly as before.
+        let round_trip = |line: &str| -> String {
+            let cmds = crate::mcr::parse_commands(line).unwrap();
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        assert_eq!(
+            round_trip("WAIT FOR USER : 120 : 4 : 1 : 5000"),
+            "WAIT FOR USER : 120 : 4 : 1 : 5000"
+        );
+        // A dormant empty chord and stray modifier bits are stored
+        // values too, like in hotkey mode.
+        assert_eq!(
+            round_trip("WAIT FOR USER : 0 : 999 : 1 : 0"),
+            "WAIT FOR USER : 0 : 999 : 1 : 0"
+        );
+        // Garbage in either field keeps BOTH defaults; a missing
+        // timeout still loads.
+        assert_eq!(
+            round_trip("WAIT FOR USER : garbage : 4 : 1 : 5000"),
+            "WAIT FOR USER : 88 : 3 : 1 : 5000"
+        );
+        assert_eq!(
+            round_trip("WAIT FOR USER : 120 : garbage : 1 : 5000"),
+            "WAIT FOR USER : 88 : 3 : 1 : 5000"
+        );
+        assert_eq!(
+            round_trip("WAIT FOR USER : 120 : 4 : 1"),
+            "WAIT FOR USER : 120 : 4 : 1 : 0"
+        );
+        // Hotkey mode unchanged, including its parse errors.
+        assert_eq!(
+            round_trip("WAIT FOR USER : 120 : 4 : 0 : 5000"),
+            "WAIT FOR USER : 120 : 4 : 0 : 5000"
+        );
+        assert!(crate::mcr::parse_commands("WAIT FOR USER : garbage : 4 : 0 : 5000").is_err());
     }
 }
