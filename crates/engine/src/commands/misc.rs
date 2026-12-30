@@ -1639,9 +1639,16 @@ impl CommandParser for MiscCommandParser {
                     message_text: crate::unescape_text(&fields[1..].join(" : ")),
                 })
             }
-            "OPEN WEBSITE" => mcr::shared_command(UrlCommand {
-                url: field(&fields, 1)?.to_string(),
-            }),
+            // Single raw text field: re-join the tail (like
+            // MESSAGE BOX above) so a value containing the raw
+            // `" : "` separator is not truncated at `fields[1]`
+            // on reload.
+            "OPEN WEBSITE" => {
+                field(&fields, 1)?;
+                mcr::shared_command(UrlCommand {
+                    url: fields[1..].join(" : "),
+                })
+            }
             "OPEN FILE" => {
                 // `OPEN FILE : <filename> : <arguments> : <adminFlag>`
                 // — the arguments are a raw middle field followed
@@ -1693,19 +1700,37 @@ impl CommandParser for MiscCommandParser {
                     run_as_administrator,
                 })
             }
-            "DELETE FILE" => mcr::shared_command(DeleteFileCommand {
-                filename: field(&fields, 1)?.to_string(),
-            }),
-            "COPY FILE" => mcr::shared_command(CopyFileCommand {
-                from_filename: field(&fields, 1)?.to_string(),
-                to_filename: field(&fields, 2)?.to_string(),
-            }),
+            // Single raw text field: re-join the tail like OPEN
+            // WEBSITE, so a path containing `" : "` deletes that
+            // file instead of its truncated namesake.
+            "DELETE FILE" => {
+                field(&fields, 1)?;
+                mcr::shared_command(DeleteFileCommand {
+                    filename: fields[1..].join(" : "),
+                })
+            }
+            // The destination is the raw last field: re-join its
+            // tail so a destination path containing `" : "` is
+            // written in full instead of truncating at
+            // `fields[2]`.
+            "COPY FILE" => {
+                field(&fields, 2)?;
+                mcr::shared_command(CopyFileCommand {
+                    from_filename: field(&fields, 1)?.to_string(),
+                    to_filename: fields[2..].join(" : "),
+                })
+            }
             "SHUTDOWN" => mcr::shared_command(ShutdownCommand {
                 shut_type: parse_int(field(&fields, 1)?)?,
             }),
-            "RASCONNECT" => mcr::shared_command(RasCommand {
-                connection_name: field(&fields, 1)?.to_string(),
-            }),
+            // Single raw text field: re-join the tail like OPEN
+            // WEBSITE.
+            "RASCONNECT" => {
+                field(&fields, 1)?;
+                mcr::shared_command(RasCommand {
+                    connection_name: fields[1..].join(" : "),
+                })
+            }
             "CLOSE WINDOW" => {
                 let (window_caption, treat_as_regex) = caption_and_regex_flag(&fields, false)?;
                 mcr::shared_command(CloseWindowCommand {

@@ -471,11 +471,13 @@ pub struct CSharpDraft {
 }
 
 /// Entry-point check for `SaveCommand`: a `Main` identifier followed
-/// by optional whitespace and `(`. The literal-substring check this
+/// by optional trivia (whitespace and comments, which C# treats
+/// alike there) and `(`. The literal-substring check this
 /// replaces rejected the standard `Main(string[] args)` (and
 /// `Main ()`) even though the runner executes both fine — valid
-/// code the dialog refused to save. Identifier boundary matters:
-/// `DoMain(` is not an entry point.
+/// code the dialog refused to save; a comment between the name
+/// and the paren (`Main /* entry */ ()`) is the same shape.
+/// Identifier boundary matters: `DoMain(` is not an entry point.
 fn has_main_entry(code: &str) -> bool {
     let bytes = code.as_bytes();
     let mut from = 0;
@@ -483,7 +485,27 @@ fn has_main_entry(code: &str) -> bool {
         let at = from + rel;
         let boundary_before =
             at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
-        let rest = code[at + 4..].trim_start();
+        let mut rest = &code[at + 4..];
+        loop {
+            rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix("//") {
+                // Line comment: trivia up to (not including) the
+                // newline, which the whitespace trim then eats.
+                rest = after.find(['\r', '\n']).map_or("", |end| &after[end..]);
+            } else if let Some(after) = rest.strip_prefix("/*") {
+                // Block comments do not nest in C#; an unterminated
+                // one swallows the rest (the code is invalid anyway).
+                match after.find("*/") {
+                    Some(end) => rest = &after[end + 2..],
+                    None => {
+                        rest = "";
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
         if boundary_before && rest.starts_with('(') {
             return true;
         }
@@ -4305,13 +4327,26 @@ mod tests {
         for good in [
             "class Program { static void Main(string[] args) {} }",
             "class Program { static void Main () {} }",
+            // Comments are trivia between the name and the paren,
+            // exactly like the whitespace above: valid C# the
+            // runner executes fine.
+            "class Program { static void Main /* entry */ () {} }",
+            "class Program { static void Main // entry\n () {} }",
         ] {
             let d = CSharpDraft { code: good.into() };
             let mut guard = lock_command(&cmd).unwrap();
             assert!(d.apply(&mut *guard).is_ok(), "code {good:?} rejected");
         }
 
-        for bad in ["", "   ", "class Foo {}", "class Program {}"] {
+        for bad in [
+            "",
+            "   ",
+            "class Foo {}",
+            "class Program {}",
+            // A paren inside the comment is not the entry point's.
+            "class Program { static void Main /* () */ }",
+            "class Program { static void Main // ()\n }",
+        ] {
             let d = CSharpDraft { code: bad.into() };
             let mut guard = lock_command(&cmd).unwrap();
             assert_eq!(

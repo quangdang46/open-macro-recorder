@@ -1392,6 +1392,38 @@ mod tests {
     }
 
     #[test]
+    fn misc_last_field_separator_text_not_truncated() {
+        // DELETE FILE / OPEN WEBSITE / RASCONNECT emit their only
+        // text field raw and COPY FILE emits its destination raw
+        // as the last field, like GOTO / PLAY MACRO / IF FILE
+        // EXISTS: a value containing the raw `" : "` separator
+        // (a Unix path such as `/tmp/report : final.txt`, a
+        // hand-edited macro line) must survive save/reload
+        // instead of truncating at the first separator — DELETE
+        // FILE otherwise deletes the truncated namesake, COPY
+        // FILE writes to the truncated destination. Plain and
+        // trailing-colon forms parse exactly as before.
+        let round_trip = |line: &str| -> String {
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        for line in [
+            "DELETE FILE : /tmp/report : final.txt",
+            "DELETE FILE : plain.txt",
+            "OPEN WEBSITE : https://example.com/?q=a : b",
+            "RASCONNECT : office : vpn",
+            "COPY FILE : from.txt : /tmp/report : final.txt",
+            "COPY FILE : from.txt : plain.txt",
+        ] {
+            assert_eq!(round_trip(line), line, "`{line}`");
+            assert_eq!(round_trip(&round_trip(line)), line, "`{line}`");
+        }
+    }
+
+    #[test]
     fn raw_text_fields_trailing_colon_and_padding_survive_save_reload() {
         // Every free-text field outside the escaped TYPE TEXT /
         // MESSAGE BOX / IF MESSAGE / clipboard-text family: a
@@ -1442,16 +1474,17 @@ mod tests {
                 assert_eq!(round_trip(&round_trip(&line)), line, "`{line}`");
             }
         }
-        // Non-re-joined raw last fields: tail shapes exact via the
-        // sacrificial suffix; interior " : " stays unrepresentable
-        // (dialogs refuse it — pinned in the UI tests).
+        // The misc family's raw last fields re-join their tail
+        // too (see `misc_last_field_separator_text_not_truncated`),
+        // so interior separators are exact alongside the
+        // sacrificial-suffix tail shapes.
         for kw in ["DELETE FILE", "OPEN WEBSITE", "RASCONNECT"] {
-            for value in [":", "a :", "a :: b", "x{#crlf#}y", " pad "] {
+            for value in [":", "a :", "a : b", "a :: b", "x{#crlf#}y", " pad "] {
                 let line = format!("{kw} : {}", canon(value));
                 assert_eq!(round_trip(&line), line, "`{line}`");
             }
         }
-        for value in [":", "a :", "a :: b", " pad "] {
+        for value in [":", "a :", "a : b", "a :: b", " pad "] {
             let line = format!("COPY FILE : from.txt : {}", canon(value));
             assert_eq!(round_trip(&line), line, "`{line}`");
             // SET CLIPBOARD prompt text is a re-joined raw last
