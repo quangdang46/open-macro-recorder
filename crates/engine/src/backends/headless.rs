@@ -2099,12 +2099,31 @@ fn tokenize_desktop_exec(exec: &str) -> Option<Vec<DesktopExecToken>> {
 /// as a binary and left for the kernel/`binfmt_misc`; an
 /// unreadable or missing file is left alone too (the launch
 /// reports that failure itself).
+///
+/// Only a regular file is probed. Every caller confirms one
+/// first (the launch plan, the associated-program resolver, a
+/// spawn that just failed ENOEXEC), but the program can be
+/// swapped between that check and this probe — a sync tool or
+/// cleanup replacing it mid-launch — and a plain blocking open
+/// of a swapped-in FIFO/device (or a symlink to one) would park
+/// playback forever, with no stop flag polled here. The open is
+/// non-blocking so even a swap landing between any metadata
+/// check and the open cannot park it, and the opened fd is
+/// judged regular before any byte is read, like the settings
+/// store's in-place backup source. A symlink to a regular file
+/// still qualifies, as before.
 #[cfg(target_os = "linux")]
 fn needs_shell_interpreter(program: &std::path::Path) -> bool {
     use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(program) else {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).custom_flags(libc::O_NONBLOCK);
+    let Ok(mut file) = opts.open(program) else {
         return false;
     };
+    if !file.metadata().is_ok_and(|md| md.is_file()) {
+        return false;
+    }
     let mut head = [0u8; 8192];
     let Ok(n) = file.read(&mut head) else {
         return false;
@@ -3975,6 +3994,55 @@ mod tests {
         );
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!out.exists(), "the binary was parsed as a shell script");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: the shell-interpreter probe opened the program
+    /// with a plain blocking `File::open`. Every caller confirms a
+    /// regular executable first (the launch plan, the associated
+    /// program resolver, a spawn that just failed ENOEXEC), but a
+    /// program swapped for a FIFO or device between that check and
+    /// the probe — a sync tool or cleanup replacing the file
+    /// mid-launch — parked playback in the open forever, with no
+    /// stop flag polled on that path. A non-regular program must
+    /// decline at once, like a missing or unreadable one, while
+    /// regular scripts keep their verdicts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_shell_interpreter_probe_declines_non_regular_program() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-shell-probe-non-regular-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fifo = dir.join("swapped-in-fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o755) }, 0);
+        assert!(
+            !needs_shell_interpreter(&fifo),
+            "FIFO program must decline instead of blocking the open"
+        );
+        let device = dir.join("device-link");
+        std::os::unix::fs::symlink("/dev/zero", &device).unwrap();
+        assert!(
+            !needs_shell_interpreter(&device),
+            "device program must decline instead of being read"
+        );
+
+        // Regular files keep the probe's verdicts.
+        let script = dir.join("no-shebang");
+        std::fs::write(&script, "echo hi\n").unwrap();
+        assert!(needs_shell_interpreter(&script));
+        let shebang = dir.join("with-shebang");
+        std::fs::write(&shebang, "#!/bin/sh\necho hi\n").unwrap();
+        assert!(!needs_shell_interpreter(&shebang));
+        let binary = dir.join("binary");
+        std::fs::write(&binary, b"\x7fELF\0\0\0\0").unwrap();
+        assert!(!needs_shell_interpreter(&binary));
+        assert!(!needs_shell_interpreter(&dir.join("missing")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
