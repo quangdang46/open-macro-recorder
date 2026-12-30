@@ -326,22 +326,129 @@ pub(crate) fn read_font_file(path: &Path) -> Option<Vec<u8>> {
 const MAX_FONT_REGISTRATION_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Identity of an underlying font file for dedupe. Canonical
-/// paths collapse symlinks but not hard links: the same inode
+/// paths collapse symlinks but not hard links: the same file
 /// under several names (a font dir full of hard-linked copies)
 /// has a distinct canonical path per alias, so each alias was
 /// re-read and re-registered, burning the aggregate budget that
 /// later distinct faces needed. On Unix the (device, inode)
-/// pair identifies the file itself; elsewhere (Windows) the
-/// canonical path remains the key, so hard-link aliases there
-/// still rely on the aggregate byte cap alone.
+/// pair identifies the file itself; on Windows the (volume
+/// serial, file index) pair from `GetFileInformationByHandle`
+/// does the same. Where no identity can be read (missing file,
+/// a filesystem reporting a zero Windows file index, any other
+/// failure) the canonical path remains the key, exactly as
+/// before identity dedupe.
 #[derive(PartialEq, Eq, Hash)]
 enum FontFileKey {
-    #[cfg(unix)]
-    Inode {
-        dev: u64,
-        ino: u64,
+    #[cfg(any(unix, windows, test))]
+    Identity {
+        /// Device (Unix) or volume serial (Windows).
+        scope: u64,
+        /// Inode (Unix) or file index (Windows).
+        id: u64,
     },
     Path(PathBuf),
+}
+
+/// Dedupe key for one registration attempt: the file identity
+/// plus the collection scope and family presentation, so the
+/// same file presented differently is a distinct registration
+/// (see [`RegistrationBudget`]).
+fn registration_key(
+    file_key: FontFileKey,
+    scope: &'static str,
+    family_override: Option<&str>,
+) -> (FontFileKey, &'static str, Option<String>) {
+    (file_key, scope, family_override.map(str::to_string))
+}
+
+/// Windows identity key from a `BY_HANDLE_FILE_INFORMATION`
+/// volume serial and file index. A zero file index is how
+/// filesystems without file indices (FAT) report: unknown, not
+/// an identity every file on the volume shares, so it yields
+/// `None` and the caller falls back to path dedupe. Pure (raw
+/// `u32`s, no Win32 types) so the alias-dedupe decision is
+/// testable on any platform.
+#[cfg(any(windows, test))]
+fn windows_font_file_key(
+    volume_serial_number: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+) -> Option<FontFileKey> {
+    let index = (u64::from(file_index_high) << 32) | u64::from(file_index_low);
+    (index != 0).then_some(FontFileKey::Identity {
+        scope: u64::from(volume_serial_number),
+        id: index,
+    })
+}
+
+/// Windows file identity of the regular file at `canonical`
+/// (already canonicalised, so symlinks are resolved and the
+/// verbatim path form also covers names past `MAX_PATH`), or
+/// `None` on any failure. Only regular files are opened: a
+/// directory, pipe or device carrying a font file name must
+/// not be opened here any more than in [`read_font_file`], and
+/// the metadata check keeps that gate ahead of the open. The
+/// handle asks for attribute access only (identity needs no
+/// data read, so an unreadable or write-only face still
+/// dedupes) with full sharing, so probing never blocks or is
+/// blocked by a concurrent reader/writer/deleter; a failure
+/// (locked file, access denied, zero file index) simply
+/// leaves the caller on path dedupe.
+#[cfg(windows)]
+fn windows_font_file_key_for_path(canonical: &Path) -> Option<FontFileKey> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    if !std::fs::metadata(canonical)
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let wide: Vec<u16> = canonical
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call;
+    // the remaining arguments are plain values/null pointers as
+    // CreateFileW documents. The handle is closed on every path
+    // below.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data; zeroed
+    // is a valid initial value and the call fills it on success.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is a live file handle and `info` is a
+    // valid, writable BY_HANDLE_FILE_INFORMATION.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) } != 0;
+    // SAFETY: `handle` came from the successful CreateFileW
+    // above and is owned solely by this function.
+    unsafe { CloseHandle(handle) };
+    if !ok {
+        return None;
+    }
+    windows_font_file_key(
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    )
 }
 
 fn font_file_key(path: &Path) -> FontFileKey {
@@ -351,10 +458,21 @@ fn font_file_key(path: &Path) -> FontFileKey {
         // `metadata` follows symlinks, so symlink and hard-link
         // aliases of one file share a key.
         if let Ok(metadata) = std::fs::metadata(path) {
-            return FontFileKey::Inode {
-                dev: metadata.dev(),
-                ino: metadata.ino(),
+            return FontFileKey::Identity {
+                scope: metadata.dev(),
+                id: metadata.ino(),
             };
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Canonicalise first (as the path key always did), then
+        // upgrade to the file identity where one can be read;
+        // hard-link aliases share an identity although their
+        // canonical paths differ.
+        if let Ok(canonical) = std::fs::canonicalize(path) {
+            return windows_font_file_key_for_path(&canonical)
+                .unwrap_or(FontFileKey::Path(canonical));
         }
     }
     // A path that cannot be canonicalised falls back to itself
@@ -429,11 +547,7 @@ fn register_files_into_with_budget(
     for path in files {
         // Drop aliases of a file already attempted under the
         // same family presentation.
-        let key = (
-            font_file_key(path),
-            scope,
-            family_override.map(str::to_string),
-        );
+        let key = registration_key(font_file_key(path), scope, family_override);
         if !budget.seen.insert(key) {
             continue;
         }
@@ -1015,6 +1129,57 @@ mod tests {
         );
         assert_eq!(counts, (1, 1));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_font_identity_dedupes_hard_link_aliases() {
+        // Windows hard links have distinct canonical paths, so
+        // path-based dedupe re-read and re-registered the same
+        // underlying font file once per alias, burning the shared
+        // aggregate budget. The (volume serial, file index) pair
+        // from GetFileInformationByHandle identifies the file
+        // itself: two aliases report the same pair and must
+        // collapse under the same scope/family presentation,
+        // while a different presentation of the same file stays
+        // a distinct registration.
+        let mut budget = RegistrationBudget::new();
+        let alias_a = windows_font_file_key(0x1234_5678, 0, 42).unwrap();
+        assert!(budget.seen.insert(registration_key(alias_a, "main", None)));
+        // Second hard-link alias: same identity, same
+        // presentation -> dropped.
+        let alias_b = windows_font_file_key(0x1234_5678, 0, 42).unwrap();
+        assert!(!budget.seen.insert(registration_key(alias_b, "main", None)));
+        // Same file under a family override, and in the probe
+        // scope, are distinct registrations (see
+        // RegistrationBudget).
+        let alias_c = windows_font_file_key(0x1234_5678, 0, 42).unwrap();
+        assert!(budget.seen.insert(registration_key(
+            alias_c,
+            "main",
+            Some("Microsoft Sans Serif")
+        )));
+        let alias_d = windows_font_file_key(0x1234_5678, 0, 42).unwrap();
+        assert!(budget.seen.insert(registration_key(alias_d, "probe", None)));
+        // A different volume or a different file index is a
+        // different file, however the index splits across the
+        // high/low DWORDs.
+        for (volume, high, low) in [
+            (0x8765_4321, 0, 42),
+            (0x1234_5678, 0, 43),
+            (0x1234_5678, 1, 42),
+            (0x1234_5678, 42, 0),
+        ] {
+            let other = windows_font_file_key(volume, high, low).unwrap();
+            assert!(
+                budget.seen.insert(registration_key(other, "main", None)),
+                "volume {volume:#x} index {high}:{low}"
+            );
+        }
+        // A zero file index is how filesystems without file
+        // indices (FAT) report: unknown, not an identity every
+        // file on the volume shares, so the caller falls back
+        // to path dedupe.
+        assert!(windows_font_file_key(0x1234_5678, 0, 0).is_none());
     }
 
     #[test]
