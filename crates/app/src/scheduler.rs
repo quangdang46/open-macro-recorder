@@ -1190,11 +1190,28 @@ impl CommandRunner for ProcessRunner {
         };
         let mut stdout = child.stdout.take()?;
         let (tx, rx) = std::sync::mpsc::channel::<(Vec<u8>, bool)>();
+        // `over_bound` lets the wait below stop a spewing probe
+        // as soon as its verdict is already unknown, instead of
+        // draining it until the full 10s kill bound (paid per
+        // entry by the Windows drift probe). `abandoned` stops
+        // the reader once the capture is given up on: draining
+        // a spewing grandchild forever burned a thread's CPU
+        // for the life of the process, while dropping the pipe
+        // lets the writer die on SIGPIPE/EPIPE. A silent
+        // grandchild holding the pipe still leaves the reader
+        // blocked until EOF — no CPU, retention capped.
+        let over_bound = Arc::new(AtomicBool::new(false));
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let reader_over = Arc::clone(&over_bound);
+        let reader_abandoned = Arc::clone(&abandoned);
         std::thread::spawn(move || {
             let mut kept = Vec::new();
             let mut buf = [0u8; 8192];
             let mut over = false;
             loop {
+                if reader_abandoned.load(Ordering::Relaxed) {
+                    return;
+                }
                 match stdout.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
@@ -1202,16 +1219,38 @@ impl CommandRunner for ProcessRunner {
                             kept.extend_from_slice(&buf[..n]);
                         } else {
                             over = true;
+                            reader_over.store(true, Ordering::Relaxed);
                         }
                     }
                 }
             }
-            // Receiver gone (capture abandoned below): the
-            // result is simply dropped; draining above already
-            // kept the writer unblocked while it ran.
             let _ = tx.send((kept, over));
         });
-        wait_exit_timeout(&mut child);
+        // `wait_exit_timeout`'s 10s bound, plus the over-bound
+        // early stop: past the bound the capture reports `None`
+        // whatever the child does next, so killing it then
+        // cannot change the verdict (every capture caller is a
+        // read-only probe: schtasks /query, crontab -l,
+        // launchctl print-disabled).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None)
+                    if over_bound.load(Ordering::Relaxed)
+                        || std::time::Instant::now() >= deadline =>
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+        if over_bound.load(Ordering::Relaxed) {
+            abandoned.store(true, Ordering::Relaxed);
+            return None;
+        }
         let success = child.try_wait().ok()??.success();
         // Bounded post-exit grace for the reader's EOF: the
         // kill bound above covers the child only, so a
@@ -1222,13 +1261,18 @@ impl CommandRunner for ProcessRunner {
         // No EOF within the grace means more output could
         // still arrive, so the capture is unknown (`None` —
         // trust the applied marker), never a truncated
-        // verdict, exactly like the over-bound case. The
-        // detached reader keeps draining (retention still
-        // capped) until the pipe finally closes.
-        let (kept, over) = rx
-            .recv_timeout(std::time::Duration::from_millis(500))
-            .ok()?;
+        // verdict, exactly like the over-bound case. Giving up
+        // also abandons the reader (see `abandoned` above), so
+        // a spewing grandchild is not drained forever.
+        let (kept, over) = match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(got) => got,
+            Err(_) => {
+                abandoned.store(true, Ordering::Relaxed);
+                return None;
+            }
+        };
         if over {
+            abandoned.store(true, Ordering::Relaxed);
             return None;
         }
         Some((success, kept))
@@ -17360,6 +17404,80 @@ mod tests {
             &["-c".to_string(), "printf probe-output".to_string()],
         );
         assert_eq!(got, Some((true, b"probe-output".to_vec())));
+    }
+
+    /// Once captured output passes the bound the verdict is
+    /// already unknown (`None`), so a probe that spews past the
+    /// bound and then hangs must be stopped then — not drained
+    /// until the full 10s kill bound, which the per-entry
+    /// Windows probe paid for every schedule at startup.
+    #[cfg(unix)]
+    #[test]
+    fn capture_argv_over_bound_child_is_stopped_early() {
+        let started = std::time::Instant::now();
+        let got = ProcessRunner.capture_argv(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "yes probe | head -c 2097152; sleep 30".to_string(),
+            ],
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(got, None);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "over-bound capture took {elapsed:?}"
+        );
+    }
+
+    /// An abandoned capture (post-exit grace expired) must stop
+    /// draining: the detached reader otherwise kept consuming a
+    /// spewing grandchild's output forever, burning a thread's
+    /// CPU for the life of the process. Dropping the pipe lets
+    /// the writer die on SIGPIPE instead.
+    #[cfg(unix)]
+    #[test]
+    fn capture_argv_abandoned_drain_stops_spewing_grandchild() {
+        let pid_file =
+            std::env::temp_dir().join(format!("or_sched_capture_spew_{}.pid", std::process::id()));
+        let _ = fs::remove_file(&pid_file);
+        let got = ProcessRunner.capture_argv(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                format!("yes probe & echo $! > '{}'; exit 0", pid_file.display()),
+            ],
+        );
+        assert_eq!(got, None);
+        let pid = fs::read_to_string(&pid_file)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let _ = fs::remove_file(&pid_file);
+        assert!(!pid.is_empty(), "spewing grandchild pid not recorded");
+        let alive = |pid: &str| {
+            std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while alive(&pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let still_alive = alive(&pid);
+        // Never leak the spewer, pass or fail.
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        assert!(
+            !still_alive,
+            "spewing grandchild {pid} still draining after capture was abandoned"
+        );
     }
 
     /// Injected command runner — records `(program, args)` instead of

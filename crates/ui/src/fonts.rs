@@ -23,13 +23,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Most `/Applications` entries scanned for bundled Wine font dirs
+/// at startup (see [`candidate_dirs`]).
+const MAX_APPLICATION_ENTRIES: usize = 2048;
+
 /// Directories that may contain Windows font files, in probe order.
 fn candidate_dirs() -> Vec<PathBuf> {
     // Bundled Wine builds keep Windows fonts under share/wine/fonts
     // inside the .app (e.g. MetaTrader's shared Wine ships segoeui.ttf).
     let mut app_dirs = Vec::new();
     if let Ok(apps) = std::fs::read_dir("/Applications") {
-        for app in apps.flatten() {
+        // Bound the scan: this runs before the first window, and
+        // every `.app` found adds two probe dirs to the walk. No
+        // real /Applications approaches this many entries.
+        for app in apps.take(MAX_APPLICATION_ENTRIES).flatten() {
             let path = app.path();
             if path.extension().and_then(|e| e.to_str()) != Some("app") {
                 continue;
@@ -90,10 +97,58 @@ fn candidate_dirs_from(
     dirs
 }
 
-/// All font files under `dirs` (walked recursively, bounded depth so a
-/// huge system font tree stays cheap) whose lowercase file name
-/// satisfies `pred`, in deterministic order.
+/// Breadth bounds for one [`font_files_matching`] scan, shared
+/// across every candidate dir. Depth (4) and symlink cycles were
+/// already bounded, but breadth was not: a huge or pathological
+/// font dir (tens of thousands of entries per level, many matching
+/// copies, symlink fan-out to distinct trees) was scanned and
+/// collected in full before the first window, and every match was
+/// then read and registered. These caps sit far above any real
+/// install — a full Linux font tree is a few thousand files, the
+/// Segoe family is ~20 faces, the substitute tiers a handful —
+/// and past them the scan simply stops, keeping what it found.
+#[derive(Clone, Copy)]
+struct FontWalkLimits {
+    /// Directory entries examined, error entries included.
+    max_entries: usize,
+    /// Directories attempted (canonicalize calls), so a long list
+    /// of nonexistent probe dirs is bounded too, and the visited
+    /// map can never outgrow this.
+    max_dirs: usize,
+    /// Matching files collected.
+    max_matches: usize,
+}
+
+const FONT_WALK_LIMITS: FontWalkLimits = FontWalkLimits {
+    max_entries: 65_536,
+    max_dirs: 4_096,
+    max_matches: 128,
+};
+
+/// All font files under `dirs` (walked recursively, bounded depth
+/// and breadth so a huge system font tree stays cheap) whose
+/// lowercase file name satisfies `pred`, in deterministic order.
 fn font_files_matching(dirs: &[PathBuf], pred: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    font_files_matching_with_limits(dirs, pred, FONT_WALK_LIMITS)
+}
+
+/// [`font_files_matching`] with explicit limits (split out so
+/// tests can exercise the entry/dir caps on small fixtures).
+fn font_files_matching_with_limits(
+    dirs: &[PathBuf],
+    pred: impl Fn(&str) -> bool,
+    limits: FontWalkLimits,
+) -> Vec<PathBuf> {
+    struct Budget {
+        limits: FontWalkLimits,
+        entries_scanned: usize,
+        dirs_attempted: usize,
+    }
+    impl Budget {
+        fn exhausted(&self, matches: usize) -> bool {
+            self.entries_scanned >= self.limits.max_entries || matches >= self.limits.max_matches
+        }
+    }
     fn walk(
         dir: &std::path::Path,
         depth: usize,
@@ -105,8 +160,13 @@ fn font_files_matching(dirs: &[PathBuf], pred: impl Fn(&str) -> bool) -> Vec<Pat
         // branching multiplies the scan and registers the same
         // faces many times over at startup.
         visited: &mut std::collections::HashMap<PathBuf, usize>,
+        budget: &mut Budget,
         out: &mut Vec<PathBuf>,
     ) {
+        if budget.exhausted(out.len()) || budget.dirs_attempted >= budget.limits.max_dirs {
+            return;
+        }
+        budget.dirs_attempted += 1;
         let Ok(canonical) = std::fs::canonicalize(dir) else {
             return;
         };
@@ -117,11 +177,30 @@ fn font_files_matching(dirs: &[PathBuf], pred: impl Fn(&str) -> bool) -> Vec<Pat
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            if budget.exhausted(out.len()) {
+                return;
+            }
+            // Count error entries too: a failing iterator must not
+            // spin past the bound.
+            budget.entries_scanned += 1;
+            let Ok(entry) = entry else {
+                continue;
+            };
             let path = entry.path();
-            if path.is_dir() {
+            // `file_type` comes from the directory entry itself;
+            // only symlinks need a stat to learn whether they
+            // point at a directory. Statting every entry made a
+            // huge font dir (or one on a slow/network mount) a
+            // startup hang even when nothing matched.
+            let is_dir = match entry.file_type() {
+                Ok(file_type) if file_type.is_symlink() => path.is_dir(),
+                Ok(file_type) => file_type.is_dir(),
+                Err(_) => path.is_dir(),
+            };
+            if is_dir {
                 if depth > 0 {
-                    walk(&path, depth - 1, pred, visited, out);
+                    walk(&path, depth - 1, pred, visited, budget, out);
                 }
             } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 if pred(&name.to_ascii_lowercase()) {
@@ -132,8 +211,16 @@ fn font_files_matching(dirs: &[PathBuf], pred: impl Fn(&str) -> bool) -> Vec<Pat
     }
     let mut out = Vec::new();
     let mut visited = std::collections::HashMap::new();
+    let mut budget = Budget {
+        limits,
+        entries_scanned: 0,
+        dirs_attempted: 0,
+    };
     for dir in dirs {
-        walk(dir, 4, &pred, &mut visited, &mut out);
+        if budget.exhausted(out.len()) {
+            break;
+        }
+        walk(dir, 4, &pred, &mut visited, &mut budget, &mut out);
     }
     out.sort();
     out.dedup();
@@ -503,6 +590,76 @@ mod tests {
         std::fs::write(&small, b"font bytes").unwrap();
         assert_eq!(read_font_file(&small).as_deref(), Some(&b"font bytes"[..]));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn font_files_matching_bounds_collected_matches() {
+        // Depth and symlink cycles were already bounded, but the
+        // breadth was not: a font dir stuffed with matching files
+        // (duplicated Segoe/Tahoma copies, a pathological user font
+        // dir) was collected in full at startup, then every file
+        // was read and registered. The walk must stop collecting
+        // past a generous bound no real Segoe/substitute set
+        // approaches.
+        let root =
+            std::env::temp_dir().join(format!("openrecorder-fonts-breadth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..200 {
+            std::fs::write(root.join(format!("segoe{i:03}.ttf")), b"x").unwrap();
+        }
+        let files = font_files_matching(std::slice::from_ref(&root), is_segoe_file);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!files.is_empty(), "{files:?}");
+        assert!(files.len() <= 128, "collected {} matches", files.len());
+    }
+
+    #[test]
+    fn font_files_matching_bounds_entries_and_dirs_scanned() {
+        // The entry and dir caps, exercised at small limits: a
+        // font tree with far more entries/subdirs than the budget
+        // must stop scanning instead of walking it all at startup,
+        // while still returning what it found within the budget.
+        let root =
+            std::env::temp_dir().join(format!("openrecorder-fonts-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..20 {
+            std::fs::write(root.join(format!("segoe{i:02}.ttf")), b"x").unwrap();
+        }
+        // Every entry matches, so the entry cap is directly
+        // visible in the result count.
+        let files = font_files_matching_with_limits(
+            std::slice::from_ref(&root),
+            is_segoe_file,
+            FontWalkLimits {
+                max_entries: 5,
+                max_dirs: 100,
+                max_matches: 100,
+            },
+        );
+        assert_eq!(files.len(), 5, "{files:?}");
+
+        // One matching file per subdir: the dir cap (root counts
+        // as the first attempted dir) bounds how many subdirs are
+        // entered, however many exist.
+        let _ = std::fs::remove_dir_all(&root);
+        for i in 0..20 {
+            let sub = root.join(format!("family{i:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join("segoeui.ttf"), b"x").unwrap();
+        }
+        let files = font_files_matching_with_limits(
+            std::slice::from_ref(&root),
+            is_segoe_file,
+            FontWalkLimits {
+                max_entries: 10_000,
+                max_dirs: 3,
+                max_matches: 100,
+            },
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(files.len(), 2, "{files:?}");
     }
 
     #[cfg(unix)]
