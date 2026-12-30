@@ -346,6 +346,12 @@ fn is_executable(_path: &std::path::Path) -> bool {
     true
 }
 
+/// Upper bound on unique `$XDG_DATA_DIRS` directories probed
+/// for portal files. Real values hold a handful of entries
+/// (system, Flatpak, Snap, a Nix/Guix profile); 64 is generous
+/// headroom.
+const PORTAL_PROBE_XDG_MAX_DIRS: usize = 64;
+
 /// Directories probed for a portal `suffix` (`dbus-1/services`,
 /// `xdg-desktop-portal/portals`): the system data dirs, then
 /// `$XDG_DATA_DIRS` entries, then the per-user
@@ -354,6 +360,21 @@ fn is_executable(_path: &std::path::Path) -> bool {
 /// and a relative (or empty) `HOME` would root the probe under
 /// whatever directory the app was launched from, where a stray
 /// service/portal file could flip the detection.
+///
+/// Every directory returned is probed synchronously on the
+/// first file prompt — a stat for the service file, and for
+/// the backend scan an enumeration of up to
+/// [`PORTAL_BACKEND_DIR_MAX_ENTRIES`] entries — so the number
+/// of `$XDG_DATA_DIRS` dirs honoured is bounded
+/// ([`PORTAL_PROBE_XDG_MAX_DIRS`]) just like each directory's
+/// contents: a huge list must not stall that prompt probing
+/// dir after dir. Entries past the cap are dropped (the
+/// fallback prompt answers if nothing earlier declared a
+/// backend, the same verdict as a backend that cannot be
+/// read); duplicate entries — real `XDG_DATA_DIRS` values
+/// repeat the hardcoded system dirs — never change an `any()`
+/// verdict, so they are dropped without consuming the budget.
+/// The per-user dir is always retained, however long the list.
 fn portal_probe_dirs(
     suffix: &str,
     xdg_data_dirs: Option<&OsStr>,
@@ -364,11 +385,17 @@ fn portal_probe_dirs(
         PathBuf::from("/usr/local/share").join(suffix),
     ];
     if let Some(xdg) = xdg_data_dirs {
-        dirs.extend(
-            std::env::split_paths(xdg)
-                .filter(|d| d.is_absolute())
-                .map(|d| d.join(suffix)),
-        );
+        let mut added = 0;
+        for dir in std::env::split_paths(xdg).filter(|d| d.is_absolute()) {
+            if added >= PORTAL_PROBE_XDG_MAX_DIRS {
+                break;
+            }
+            let candidate = dir.join(suffix);
+            if !dirs.contains(&candidate) {
+                dirs.push(candidate);
+                added += 1;
+            }
+        }
     }
     if let Some(home) = home.filter(|h| Path::new(h).is_absolute()) {
         dirs.push(PathBuf::from(home).join(".local/share").join(suffix));
@@ -1389,6 +1416,59 @@ mod tests {
         assert_eq!(
             dirs.last(),
             Some(&PathBuf::from("/home/tester/.local/share/dbus-1/services"))
+        );
+    }
+
+    /// Every probe dir is stat'ed — and, for the backend scan,
+    /// enumerated — synchronously on the first file prompt, so
+    /// the number of `$XDG_DATA_DIRS` dirs honoured is bounded
+    /// just like each directory's entries: a huge list must not
+    /// stall that prompt probing dir after dir. Duplicates
+    /// (including of the hardcoded system dirs, which real
+    /// `XDG_DATA_DIRS` values repeat) never change an `any()`
+    /// verdict, so they do not consume the budget; the per-user
+    /// dir is always retained, however long the list is.
+    #[test]
+    fn portal_probe_dirs_bound_xdg_dir_count() {
+        // 200 unique entries: the first 64 are honoured, the
+        // tail is dropped, and HOME still comes last.
+        let xdg = (0..200)
+            .map(|i| format!("/data{i}/share"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let dirs = portal_probe_dirs(
+            "xdg-desktop-portal/portals",
+            Some(OsStr::new(&xdg)),
+            Some(OsStr::new("/home/tester")),
+        );
+        assert_eq!(dirs.len(), 2 + 64 + 1, "{dirs:?}");
+        assert!(dirs.contains(&PathBuf::from("/data63/share/xdg-desktop-portal/portals")));
+        assert!(!dirs.contains(&PathBuf::from("/data64/share/xdg-desktop-portal/portals")));
+        assert_eq!(
+            dirs.last(),
+            Some(&PathBuf::from(
+                "/home/tester/.local/share/xdg-desktop-portal/portals"
+            ))
+        );
+
+        // Duplicates neither repeat a probe nor eat the budget:
+        // a real dir after a flood of repeats is still honoured.
+        let mut entries = vec!["/usr/share"; 500];
+        entries.extend(vec!["/opt/share"; 500]);
+        entries.push("/real/share");
+        let dirs = portal_probe_dirs(
+            "dbus-1/services",
+            Some(OsStr::new(&entries.join(":"))),
+            None,
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/usr/share/dbus-1/services"),
+                PathBuf::from("/usr/local/share/dbus-1/services"),
+                PathBuf::from("/opt/share/dbus-1/services"),
+                PathBuf::from("/real/share/dbus-1/services"),
+            ]
         );
     }
 
