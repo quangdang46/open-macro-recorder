@@ -1119,9 +1119,32 @@ fn associated_candidate_paths(
         return Vec::new();
     }
     let files = mimeapps_list_files(&xdg_config_dirs(), &data_dirs, &current_desktop_prefixes());
-    added_association_ids(mime, &files)
-        .iter()
-        .filter_map(|id| find_desktop_file(id, &data_dirs))
+    desktop_candidate_paths(
+        &added_association_ids(mime, &files),
+        &data_dirs,
+        DESKTOP_FILE_SCAN_MAX_ENTRIES,
+    )
+}
+
+/// Resolve candidate desktop-file `ids` to entry paths, in
+/// listed order, under one shared scan budget: the budget is
+/// for the whole OPEN FILE resolution, not per candidate, so
+/// a list of stale IDs cannot multiply it by re-scanning the
+/// same applications directories once per ID (up to the
+/// `[Added Associations]` candidate cap). Candidates are
+/// still tried in order and a direct-ID entry still resolves
+/// after the budget is spent (see [`find_desktop_file`]), so
+/// only a scan-only entry behind enough stale scans to spend
+/// the budget drops out, to the `xdg-open` fallback.
+#[cfg(target_os = "linux")]
+fn desktop_candidate_paths(
+    ids: &[String],
+    data_dirs: &[std::path::PathBuf],
+    scan_budget: usize,
+) -> Vec<std::path::PathBuf> {
+    let mut budget = scan_budget;
+    ids.iter()
+        .filter_map(|id| find_desktop_file_with_budget(id, data_dirs, &mut budget))
         .collect()
 }
 
@@ -1674,10 +1697,12 @@ fn added_association_ids(mime: &str, files: &[std::path::PathBuf]) -> Vec<String
     ids
 }
 
-/// Upper bound on directory entries examined by one
-/// [`find_desktop_file`] lookup, shared across every root and
-/// subdirectory it recurses into. Real applications directories
-/// hold at most a few thousand entries in total (system, flatpak
+/// Upper bound on directory entries examined by one OPEN
+/// FILE association resolution, shared across every candidate
+/// ID it tries (see [`desktop_candidate_paths`]) and every
+/// root and subdirectory a lookup recurses into. Real
+/// applications directories hold at most a few thousand
+/// entries in total (system, flatpak
 /// exports and per-user combined); 16384 is generous headroom
 /// while keeping a huge or hostile directory — millions of
 /// entries, or a slow filesystem — from stalling OPEN playback
@@ -1697,18 +1722,30 @@ const DESKTOP_FILE_SCAN_MAX_ENTRIES: usize = 16384;
 /// match in the same directory. The id comes from `xdg-mime`
 /// or `mimeapps.list`; anything path-shaped is rejected
 /// rather than followed outside the applications dirs. The
-/// recursive scan is bounded by
-/// [`DESKTOP_FILE_SCAN_MAX_ENTRIES`] (see
-/// [`find_desktop_file_in`]); the direct-ID check in each root
-/// is a single stat and is never budgeted away, so the common
-/// association still resolves however large a sibling
-/// directory grows.
+/// recursive scan is bounded by the caller's remaining scan
+/// budget (see [`find_desktop_file_in`]); the direct-ID check
+/// in each root is a single stat and is never budgeted away,
+/// so the common association still resolves however large a
+/// sibling directory grows, and however much of a shared
+/// candidate budget earlier IDs spent.
 #[cfg(target_os = "linux")]
 fn find_desktop_file(id: &str, data_dirs: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    let mut budget = DESKTOP_FILE_SCAN_MAX_ENTRIES;
+    find_desktop_file_with_budget(id, data_dirs, &mut budget)
+}
+
+/// [`find_desktop_file`] against a caller-owned remaining
+/// scan `budget`, so one resolution trying several candidate
+/// IDs shares a single allowance across all of them.
+#[cfg(target_os = "linux")]
+fn find_desktop_file_with_budget(
+    id: &str,
+    data_dirs: &[std::path::PathBuf],
+    budget: &mut usize,
+) -> Option<std::path::PathBuf> {
     if !id.ends_with(".desktop") || id.contains('/') || id.contains('\\') {
         return None;
     }
-    let mut budget = DESKTOP_FILE_SCAN_MAX_ENTRIES;
     for dir in data_dirs {
         for subdir in ["applications", "applnk"] {
             let root = dir.join(subdir);
@@ -1718,7 +1755,7 @@ fn find_desktop_file(id: &str, data_dirs: &[std::path::PathBuf]) -> Option<std::
             }
             let mut basename_match = None;
             if let Some(found) =
-                find_desktop_file_in(&root, &root, id, 0, &mut basename_match, &mut budget)
+                find_desktop_file_in(&root, &root, id, 0, &mut basename_match, budget)
             {
                 return Some(found);
             }
@@ -5329,6 +5366,69 @@ mod tests {
             );
             assert_eq!(basename_match, None, "budget {budget}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: the scan budget above was per candidate ID,
+    /// so `[Added Associations]` could multiply it by the
+    /// candidate cap (16 fresh 16384-entry scans of the same
+    /// applications directories, re-enumerating, sorting and
+    /// stat-ing them for every stale ID) and stall OPEN
+    /// playback. One resolution now shares one budget across
+    /// every candidate, in listed order; a direct-ID entry
+    /// still resolves after the budget is spent, exactly as it
+    /// does within a single lookup.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_candidate_scan_budget_is_shared_across_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-desktop-candidate-budget-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let apps = dir.join("share/applications");
+        std::fs::create_dir_all(apps.join("foo")).unwrap();
+        let nested = apps.join("foo/bar.desktop");
+        std::fs::write(&nested, b"[Desktop Entry]\n").unwrap();
+        let direct = apps.join("direct.desktop");
+        std::fs::write(&direct, b"[Desktop Entry]\n").unwrap();
+        // Each missing-ID scan examines ~1200 entries, so the
+        // 14 stale IDs below spend the shared 16384-entry
+        // budget between them; with a fresh budget per ID the
+        // nested candidate after them was still reached by
+        // scanning the same directory yet again.
+        for i in 0..1_200 {
+            std::fs::File::create(apps.join(format!("filler-{i}"))).unwrap();
+        }
+        let data_dirs = vec![dir.join("share")];
+        let ids = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        // Within the budget, candidate order and verdicts are
+        // unchanged: nested exact-ID match, then direct entry.
+        assert_eq!(
+            desktop_candidate_paths(
+                &ids(&["foo-bar.desktop", "direct.desktop"]),
+                &data_dirs,
+                DESKTOP_FILE_SCAN_MAX_ENTRIES,
+            ),
+            vec![nested, direct.clone()]
+        );
+        // The candidate cap's worth of IDs: stale ones first,
+        // then a scan-only nested entry, then a direct entry.
+        // The shared budget is spent by the stale scans, so
+        // the nested entry is no longer reached — but the
+        // direct-ID check is never budgeted away.
+        let mut flood: Vec<String> = (0..14).map(|i| format!("missing-{i}.desktop")).collect();
+        flood.push("foo-bar.desktop".to_string());
+        flood.push("direct.desktop".to_string());
+        assert_eq!(
+            desktop_candidate_paths(&flood, &data_dirs, DESKTOP_FILE_SCAN_MAX_ENTRIES),
+            vec![direct]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
