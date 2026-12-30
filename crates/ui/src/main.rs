@@ -535,6 +535,24 @@ fn main_inner() -> ExitCode {
         None => {}
     }
 
+    // A detached `=value` after `--play` (`--play =x.mcr`, a space
+    // inside the `--play=<file>` spelling) is a usage error naming
+    // the token, like the compile tool's value options — it used
+    // to play a file literally called `=x.mcr`. Checked before
+    // the missing-file branch below, which it also satisfies.
+    if let Some(detached) = cli.headless_play_detached_equals_arg() {
+        let rendered = ui::file_drop::path_notice_line(Path::new(detached));
+        openrecorder_engine::err_line!(
+            "openrecorder: `--play` value `{rendered}` looks like a detached \
+             `=value` (a space inside the `--play=...` spelling); use \
+             `--play=<file>` or `--play <file>` — or `--play -- {rendered}` \
+             for a file literally named `{rendered}`"
+        );
+        openrecorder_engine::err_line!(
+            "usage: openrecorder --play <file.mcr|file.mcrpack|file.exe>"
+        );
+        return ExitCode::FAILURE;
+    }
     // Bare `--play` (no file) is a usage error, not a GUI launch: a
     // scheduled `--play` whose file argument expanded away must fail
     // loudly (exit 1) instead of opening the GUI / forwarding to the

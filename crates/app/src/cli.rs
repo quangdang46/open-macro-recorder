@@ -31,7 +31,12 @@
 //!   `args[0] == "--play"` (ordinal) and `args[1]` is the file; the
 //!   `--play=file.mcr` spelling is accepted too (the compile tool's
 //!   long options take `--name=value`, so scripts reach for it here —
-//!   it used to fall through to an interactive GUI launch). A bare
+//!   it used to fall through to an interactive GUI launch). A detached
+//!   `=value` token after the space form (`--play =file.mcr`, a space
+//!   inside that spelling) is a usage error instead of playing a file
+//!   literally called `=file.mcr`, like the compile tool's value
+//!   options; such a file still plays via `--play==file.mcr` or
+//!   `--play -- =file.mcr`. A bare
 //!   `--play` with no file is a usage error ([`CliArgs::headless_play_missing_file`]),
 //!   not an interactive launch, and so are extra arguments after the
 //!   file ([`CliArgs::headless_play_extra_args`], named by
@@ -142,6 +147,33 @@ impl CliArgs {
             .and_then(|f| strip_ascii_prefix_os(f, "--play="))
             .is_some_and(|v| strip_surrounding_quote_pair(&v).is_empty());
         (first == Some(OsStr::new("--play")) || equals_empty) && self.headless_play.is_none()
+    }
+
+    /// The detached `=value` token after a bare `--play`
+    /// (`--play =x.mcr`, `="x.mcr"`, `"=x.mcr"` — a space inside
+    /// the documented `--play=<file>` spelling), if any. It is a
+    /// usage error the caller must report (exit 1, naming the
+    /// token) instead of playing a file literally called
+    /// `=x.mcr`, the same guard the compile tool's value options
+    /// already apply to their detached tail; `parse_cli_args`
+    /// therefore leaves `headless_play` unset for it, so it also
+    /// reads as [`CliArgs::headless_play_missing_file`] for a
+    /// caller that only checks that. A file genuinely starting
+    /// with `=` still plays via the inline spelling
+    /// (`--play==x.mcr`), after the `--` separator, or with a
+    /// directory prefix — none of those reach here.
+    pub fn headless_play_detached_equals_arg(&self) -> Option<&OsStr> {
+        if self.raw.first().map(OsString::as_os_str) != Some(OsStr::new("--play")) {
+            return None;
+        }
+        let arg = self.raw.get(1)?.as_os_str();
+        if arg == OsStr::new("--") {
+            return None;
+        }
+        // Judge the spelling `main` will open: one surrounding
+        // quote pair is stripped there, so `"=x.mcr"` lands as
+        // `=x.mcr`; `="x.mcr"` already starts with the `=`.
+        (strip_surrounding_quote_pair(arg).as_encoded_bytes().first() == Some(&b'=')).then_some(arg)
     }
 
     /// Arguments after the `--play` file (`--play a.mcr b.mcr`,
@@ -513,6 +545,15 @@ where
             };
             raw.get(file_index)
                 .filter(|v| !strip_surrounding_quote_pair(v).is_empty())
+                // A detached `=value` tail in the space form
+                // (`--play =x.mcr`) is the spacing mistake
+                // `headless_play_detached_equals_arg` names, not
+                // a file called `=x.mcr`; after `--` it is the
+                // literal file again.
+                .filter(|v| {
+                    file_index != 1
+                        || strip_surrounding_quote_pair(v).as_encoded_bytes().first() != Some(&b'=')
+                })
                 .cloned()
         }
         Some(first) => strip_ascii_prefix_os(first, "--play=")
@@ -1388,6 +1429,53 @@ mod tests {
             Some(OsStr::new("\"\"x.mcr\"\""))
         );
         assert!(!a.headless_play_missing_file());
+    }
+
+    #[test]
+    fn play_detached_equals_value_is_a_usage_error_not_a_file() {
+        // `--play =x.mcr` (a space inside the documented
+        // `--play=<file>` spelling) used to play a file literally
+        // named `=x.mcr` — or fail with a bare cannot-read for
+        // that name — instead of the usage error the compile
+        // tool's value options already give for their detached
+        // `=value` tail. The quoted spellings compose the same
+        // way (`="x.mcr"`, `"=x.mcr"`), and a bare `=` names no
+        // file at all.
+        for args in [
+            vec!["--play", "=x.mcr"],
+            vec!["--play", "=\"x.mcr\""],
+            vec!["--play", "\"=x.mcr\""],
+            vec!["--play", "="],
+        ] {
+            let a = parse_cli_args(args.clone());
+            assert_eq!(a.headless_play, None, "{args:?}");
+            assert!(a.headless_play_missing_file(), "{args:?}");
+            assert_eq!(
+                a.headless_play_detached_equals_arg(),
+                Some(OsStr::new(args[1])),
+                "{args:?}"
+            );
+            assert!(!a.headless_play_extra_args(), "{args:?}");
+            assert_eq!(a.unknown_arg(), None, "{args:?}");
+        }
+        // A file genuinely starting with `=` still plays via the
+        // inline spelling, after the `--` separator, or with a
+        // directory prefix; `=` later in a name is untouched.
+        for (args, want) in [
+            (vec!["--play==x.mcr"], "=x.mcr"),
+            (vec!["--play", "--", "=x.mcr"], "=x.mcr"),
+            (vec!["--play", "./=x.mcr"], "./=x.mcr"),
+            (vec!["--play", "x=1.mcr"], "x=1.mcr"),
+        ] {
+            let a = parse_cli_args(args.clone());
+            assert_eq!(
+                a.headless_play.as_deref(),
+                Some(OsStr::new(want)),
+                "{args:?}"
+            );
+            assert!(!a.headless_play_missing_file(), "{args:?}");
+            assert_eq!(a.headless_play_detached_equals_arg(), None, "{args:?}");
+        }
     }
 
     #[test]
