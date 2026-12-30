@@ -1142,6 +1142,58 @@ fn kill_and_reap_bounded(child: &mut std::process::Child) {
     let _ = reap_bounded(child, std::time::Duration::from_secs(2));
 }
 
+/// Wait up to 100ms for `stdout` to become readable (data or
+/// EOF), returning whether a `read` should proceed now. A poll
+/// error other than interruption also proceeds to the read,
+/// preserving the plain blocking-read behaviour rather than
+/// inventing an EOF verdict. Used by the capture reader so an
+/// abandoned capture is noticed even when a silent grandchild
+/// holds the pipe open without writing.
+#[cfg(unix)]
+fn wait_pipe_readable(stdout: &std::process::ChildStdout) -> bool {
+    use std::os::unix::io::AsRawFd;
+    // POSIX `struct pollfd` layout and `POLLIN` value are
+    // stable across Linux and macOS; declared locally like
+    // `getuid` elsewhere in this file so the app crate needs
+    // no libc dependency for one call.
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    // `nfds_t` is `unsigned long` on Linux, `unsigned int`
+    // on macOS.
+    #[cfg(target_os = "macos")]
+    type Nfds = u32;
+    #[cfg(not(target_os = "macos"))]
+    type Nfds = u64;
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: Nfds, timeout_ms: i32) -> i32;
+    }
+    const POLLIN: i16 = 0x1;
+    loop {
+        let mut pfd = PollFd {
+            fd: stdout.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid single-element pollfd array
+        // for the call, and the fd stays open because `stdout`
+        // outlives it.
+        let rc = unsafe { poll(&mut pfd, 1, 100) };
+        if rc > 0 {
+            return true;
+        }
+        if rc == 0 {
+            return false;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return true;
+        }
+    }
+}
+
 /// Real runner: `cmd /c` on Windows, `sh -c` elsewhere for [`run`];
 /// [`run_argv`] spawns the program directly like `ProcessStartInfo`.
 /// Errors are swallowed exactly like the specified `catch { }`.
@@ -1250,9 +1302,17 @@ impl CommandRunner for ProcessRunner {
         // the reader once the capture is given up on: draining
         // a spewing grandchild forever burned a thread's CPU
         // for the life of the process, while dropping the pipe
-        // lets the writer die on SIGPIPE/EPIPE. A silent
-        // grandchild holding the pipe still leaves the reader
-        // blocked until EOF — no CPU, retention capped.
+        // lets the writer die on SIGPIPE/EPIPE. The unix reader
+        // polls the pipe with a short timeout instead of
+        // blocking in `read`, so a SILENT grandchild holding
+        // stdout open also lets the reader notice the
+        // abandonment and drop the pipe — a plain blocking
+        // read leaked one thread and fd per abandoned probe
+        // for as long as the grandchild lived, and `apply_all`
+        // probes again on every launch. (Windows has no
+        // pollable pipe fd here, so its reader still blocks
+        // until EOF or the next write in that case; the
+        // capture verdict itself is bounded either way.)
         let over_bound = Arc::new(AtomicBool::new(false));
         let abandoned = Arc::new(AtomicBool::new(false));
         let reader_over = Arc::clone(&over_bound);
@@ -1264,6 +1324,13 @@ impl CommandRunner for ProcessRunner {
             loop {
                 if reader_abandoned.load(Ordering::Relaxed) {
                     return;
+                }
+                #[cfg(unix)]
+                if !wait_pipe_readable(&stdout) {
+                    // Poll timed out with no data: re-check
+                    // `abandoned` above instead of blocking in
+                    // `read` past the give-up.
+                    continue;
                 }
                 match stdout.read(&mut buf) {
                     Ok(0) | Err(_) => break,
@@ -17632,6 +17699,52 @@ mod tests {
         assert!(
             !still_alive,
             "spewing grandchild {pid} still draining after capture was abandoned"
+        );
+    }
+
+    /// A SILENT grandchild is the other half of the abandoned
+    /// drain: it holds stdout open without writing, so the
+    /// reader never returns from `read` to notice the capture
+    /// was given up on — one blocked thread and pipe fd leak
+    /// per probe for as long as the grandchild lives, and
+    /// `apply_all` probes again on every launch. The reader
+    /// must wake periodically, see the abandonment, and drop
+    /// the pipe; the grandchild's next write then fails with
+    /// EPIPE instead of being silently drained.
+    #[cfg(unix)]
+    #[test]
+    fn capture_argv_abandoned_reader_drops_pipe_held_by_silent_grandchild() {
+        let base =
+            std::env::temp_dir().join(format!("or_sched_capture_silent_{}", std::process::id()));
+        let epipe_file = base.with_extension("epipe");
+        let done_file = base.with_extension("done");
+        let _ = fs::remove_file(&epipe_file);
+        let _ = fs::remove_file(&done_file);
+        let got = ProcessRunner.capture_argv(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                format!(
+                    "(sleep 2; /bin/echo x || touch '{}'; touch '{}') & exit 0",
+                    epipe_file.display(),
+                    done_file.display()
+                ),
+            ],
+        );
+        assert_eq!(got, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while !done_file.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let epipe_seen = epipe_file.exists();
+        let done_seen = done_file.exists();
+        let _ = fs::remove_file(&epipe_file);
+        let _ = fs::remove_file(&done_file);
+        assert!(done_seen, "silent grandchild never finished");
+        assert!(
+            epipe_seen,
+            "grandchild write was drained after capture was abandoned \
+             (reader thread still blocked holding the pipe)"
         );
     }
 
