@@ -2231,16 +2231,20 @@ impl RasDraft {
 
     /// `SaveCommand` — the combo text stored verbatim; a blank name
     /// rejects (it dials nothing at playback, and every other
-    /// name/path dialog gates blank input the same way).
+    /// name/path dialog gates blank input the same way). Blank is
+    /// the shared engine gate, not a plain trim: a name of only
+    /// zero-width / bidi-control / blank-placeholder chars renders
+    /// as an empty field and names no connection, so saving it
+    /// would store a dial playback errors on.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
         let prev = match cmd.edit_dialog_fields() {
             Some(EditDialogFields::Ras(f)) => f,
             _ => return Err(DialogReject::WrongCommand),
         };
-        if self.connection_name.trim().is_empty() {
+        let name = preserved_text_field(&prev.connection_name, &self.connection_name);
+        if window_caption_is_blank(&name.normalized) {
             return Err(DialogReject::Message("Enter a connection name please"));
         }
-        let name = preserved_text_field(&prev.connection_name, &self.connection_name);
         if name.needs_representability_check() {
             reject_field_line_break(
                 &self.connection_name,
@@ -6849,12 +6853,33 @@ mod tests {
 
         // A blank name rejects instead of storing a no-op dial target;
         // a non-blank name still stores verbatim (spaces included).
-        assert!(RasDraft {
-            connection_name: "  ".into(),
-            connection_index: 2,
+        // Blank is the shared engine gate, not a plain trim: a name of
+        // only zero-width / bidi-control / blank-placeholder chars
+        // renders as an empty field, names no connection, and dials
+        // nothing — the old trim check let it save.
+        for blank in [
+            "  ",
+            "\u{200B}",
+            " \u{200B}\u{FEFF} ",
+            "\u{202A}\u{2066}",
+            "\u{AD}",
+            "\u{2800}",
+            "\u{3164}",
+        ] {
+            assert!(
+                RasDraft {
+                    connection_name: blank.into(),
+                    connection_index: 2,
+                }
+                .commit(&cmd)
+                .is_err(),
+                "blank-looking name {blank:?} must reject"
+            );
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::Ras(ref f) if f.connection_name == "VPN"
+            ));
         }
-        .commit(&cmd)
-        .is_err());
         RasDraft {
             connection_name: " VPN ".into(),
             connection_index: 2,
@@ -6865,6 +6890,19 @@ mod tests {
             fields(&cmd),
             EditDialogFields::Ras(ref f) if f.connection_name == " VPN "
         ));
+        // Real names with internal spaces / non-ASCII still save.
+        for real in ["Office VPN 2", "Kết nối nhà", "\u{2800}VPN"] {
+            RasDraft {
+                connection_name: real.into(),
+                connection_index: -1,
+            }
+            .commit(&cmd)
+            .unwrap();
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::Ras(ref f) if f.connection_name == real
+            ));
+        }
     }
 
     #[test]
