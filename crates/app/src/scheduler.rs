@@ -11147,25 +11147,92 @@ fn plist_onetime_boundary(plist: &str) -> Option<NaiveDateTime> {
 /// multi-megabyte file is not a shape to judge at startup.
 const LAUNCHD_PLIST_PROBE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
+/// Open `path` for reading without ever parking in the open
+/// itself: on unix `O_NONBLOCK` makes a FIFO open succeed at
+/// once (the caller then judges the opened fd and refuses
+/// non-regular nodes before reading a byte), where a plain
+/// blocking open of a FIFO swapped in after a path-metadata
+/// check waited for a writer forever. The flag is inert on
+/// the regular files callers accept. Off unix there is no
+/// FIFO-open park to avoid, so this is a plain open and the
+/// caller's fd judgement still applies. (The app crate has
+/// no libc dependency, so the flag value is declared
+/// directly, as in `file_assoc`.)
+fn open_without_blocking(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Linux generic value, with the mips and sparc
+        // exceptions (same table libc uses); 0x0004 on
+        // macOS/BSD.
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "mips", target_arch = "mips64")
+        ))]
+        const O_NONBLOCK: i32 = 0o200;
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "sparc", target_arch = "sparc64")
+        ))]
+        const O_NONBLOCK: i32 = 0x4000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NONBLOCK: i32 = 0x0004;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::File::open(path)
+    }
+}
+
 /// Read the on-disk LaunchAgent plist, bounded at
 /// [`LAUNCHD_PLIST_PROBE_MAX_BYTES`]: the startup heal probe,
 /// the legacy OneTime boundary probe and the rewrite path all
 /// read this file, and only bytes up to the cap were ever
 /// judged — but the plain `fs::read` loaded a huge/corrupt
 /// plist whole into memory before the probe rejected it, and
-/// a FIFO/device squatting on the plist path (metadata
-/// follows symlinks without opening, so it is rejected before
-/// a blocking open) blocked startup or the schedule dialog
-/// waiting for a writer. Missing stays the OS `NotFound`
-/// (user-deleted agent); an oversized regular file is
-/// `InvalidData`, rejected whole rather than parsed from a
-/// prefix (duplicate keys are last-wins, so a `Disabled` or
-/// `Label` past the cap could flip the verdict); a
-/// non-regular node is `InvalidInput`. Callers keep their
-/// existing present-but-unreadable verdicts for both. The
-/// `take` bound also covers a file that grows between the
-/// metadata check and the read.
+/// a FIFO/device squatting on the plist path blocked startup
+/// or the schedule dialog waiting for a writer. Missing
+/// stays the OS `NotFound` (user-deleted agent); an
+/// oversized regular file is `InvalidData`, rejected whole
+/// rather than parsed from a prefix (duplicate keys are
+/// last-wins, so a `Disabled` or `Label` past the cap could
+/// flip the verdict); a non-regular node is `InvalidInput`.
+/// Callers keep their existing present-but-unreadable
+/// verdicts for both. The path-metadata check alone does not
+/// cover a swap between it and the open (a sync tool or
+/// cleanup racing startup): the open is non-blocking
+/// ([`open_without_blocking`]) and the OPENED fd is judged
+/// regular and within the cap before any byte is read, so a
+/// swapped-in FIFO fails fast instead of parking the open,
+/// and a swapped-in device reads non-regular rather than
+/// streaming cap-many bytes into an oversized verdict. The
+/// `take` bound also covers a file that grows after the fd
+/// check.
 fn read_launchd_plist(path: &Path) -> io::Result<Vec<u8>> {
+    read_launchd_plist_with(path, &mut || {})
+}
+
+/// [`read_launchd_plist`] with a seam invoked between the
+/// metadata check and the open, so tests can swap the file at
+/// exactly that point.
+fn read_launchd_plist_with(
+    path: &Path,
+    before_open: &mut dyn FnMut(),
+) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
     let md = fs::metadata(path)?;
     if !md.is_file() {
@@ -11180,9 +11247,27 @@ fn read_launchd_plist(path: &Path) -> io::Result<Vec<u8>> {
             "launchd plist exceeds size limit",
         ));
     }
+    before_open();
+    let file = open_without_blocking(path)?;
+    // Judge the opened fd, not just the path checked above:
+    // what was swapped in since must not be read (see the
+    // doc comment). A metadata failure on the fd propagates
+    // as present-but-unreadable, like a read failure.
+    let md = file.metadata()?;
+    if !md.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "launchd plist is not a regular file",
+        ));
+    }
+    if md.len() > LAUNCHD_PLIST_PROBE_MAX_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "launchd plist exceeds size limit",
+        ));
+    }
     let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(LAUNCHD_PLIST_PROBE_MAX_BYTES as u64 + 1)
+    file.take(LAUNCHD_PLIST_PROBE_MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > LAUNCHD_PLIST_PROBE_MAX_BYTES {
         return Err(io::Error::new(
@@ -15105,14 +15190,17 @@ impl ProbeRotationSource for ProbeRotationFileSource {
 /// through a symlink) or an over-cap file fails fast
 /// instead of blocking or streaming into startup. A missing
 /// path falls through to the open so its error stays the OS
-/// "not found" (and loads empty either way).
+/// "not found" (and loads empty either way). The open is
+/// non-blocking and the opened fd is re-judged, so a FIFO
+/// swapped in between the path check and the open cannot
+/// park startup either (see [`open_without_blocking`]).
 fn open_probe_rotation_sidecar(path: &Path) -> Option<fs::File> {
     if let Ok(md) = fs::metadata(path) {
         if !md.is_file() || md.len() > PROBE_ROTATION_MAX_FILE_BYTES {
             return None;
         }
     }
-    let file = fs::File::open(path).ok()?;
+    let file = open_without_blocking(path).ok()?;
     if let Ok(md) = file.metadata() {
         if !md.is_file() || md.len() > PROBE_ROTATION_MAX_FILE_BYTES {
             return None;
@@ -23130,6 +23218,121 @@ mod tests {
             !fs::metadata(&plist_path).unwrap().is_file(),
             "FIFO left exactly as found"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The metadata check must not be the only guard: a plist
+    /// swapped for a FIFO between that check and the open
+    /// (sync tool or cleanup racing the startup heal probe /
+    /// schedule rewrite) must fail fast as present-but-
+    /// unreadable, not park the blocking open until a writer
+    /// appears. A swap to a device likewise reads
+    /// non-regular (`InvalidInput`), never oversized
+    /// (`InvalidData` would keep the unproven-label unload
+    /// verdict against a node that was never a loaded agent),
+    /// and the ordinary verdicts are unchanged: exact bytes
+    /// for a regular plist, `NotFound` for a missing one.
+    #[cfg(unix)]
+    #[test]
+    fn read_launchd_plist_fifo_swapped_in_after_check_does_not_hang() {
+        use std::os::unix::fs::FileTypeExt as _;
+        let dir = tmpdir("launchd_plist_fifo_swap");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let plist_path = dir.join("test.mcr - Macro.plist");
+        fs::write(&plist_path, b"<plist/>").unwrap();
+        assert_eq!(read_launchd_plist(&plist_path).unwrap(), b"<plist/>");
+        assert_eq!(
+            read_launchd_plist(&dir.join("missing.plist"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_path = plist_path.clone();
+        std::thread::spawn(move || {
+            let swap_path = reader_path.clone();
+            let result = read_launchd_plist_with(&reader_path, &mut || {
+                fs::remove_file(&swap_path).unwrap();
+                let status = std::process::Command::new("mkfifo")
+                    .arg(&swap_path)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "mkfifo failed: {status}");
+            });
+            let _ = tx.send(result);
+        });
+        let result = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(result) => result,
+            Err(_) => {
+                // Unblock a reader parked in the FIFO open
+                // (the pre-fix hang) so this test fails in
+                // bounded time instead of wedging the suite:
+                // pair a writer with it, then close for EOF.
+                use std::os::unix::fs::OpenOptionsExt as _;
+                // `O_NONBLOCK`: Linux generic value (mips/sparc
+                // excepted, as in `file_assoc`), 0x0004 on
+                // macOS/BSD.
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "mips", target_arch = "mips64")
+                ))]
+                const O_NONBLOCK: i32 = 0o200;
+                #[cfg(all(
+                    target_os = "linux",
+                    any(target_arch = "sparc", target_arch = "sparc64")
+                ))]
+                const O_NONBLOCK: i32 = 0x4000;
+                #[cfg(all(
+                    target_os = "linux",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_arch = "sparc",
+                        target_arch = "sparc64"
+                    ))
+                ))]
+                const O_NONBLOCK: i32 = 0o4000;
+                #[cfg(not(target_os = "linux"))]
+                const O_NONBLOCK: i32 = 0x0004;
+                for _ in 0..50 {
+                    match fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(O_NONBLOCK)
+                        .open(&plist_path)
+                    {
+                        Ok(writer) => {
+                            drop(writer);
+                            break;
+                        }
+                        Err(_) => {
+                            std::thread::sleep(std::time::Duration::from_millis(100))
+                        }
+                    }
+                }
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                panic!("read_launchd_plist hung on a FIFO swapped in after the check");
+            }
+        };
+        let err = result.expect_err("a swapped-in FIFO must be refused, not read");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert!(
+            fs::metadata(&plist_path).unwrap().file_type().is_fifo(),
+            "the FIFO node must survive the refused read"
+        );
+
+        // Device swap: non-regular verdict, not a cap-sized
+        // stream read reported as oversized.
+        fs::remove_file(&plist_path).unwrap();
+        fs::write(&plist_path, b"<plist/>").unwrap();
+        let swap_path = plist_path.clone();
+        let err = read_launchd_plist_with(&plist_path, &mut || {
+            fs::remove_file(&swap_path).unwrap();
+            std::os::unix::fs::symlink("/dev/zero", &swap_path).unwrap();
+        })
+        .expect_err("a swapped-in device must be refused, not read");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 

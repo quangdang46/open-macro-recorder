@@ -1990,6 +1990,11 @@ fn find_desktop_file(id: &str, data_dirs: &[std::path::PathBuf]) -> Option<std::
 /// alias, starving scan-only entries in later, distinct
 /// directories. First-match precedence is unchanged, as the
 /// entry is reported through the first root naming it.
+/// Subdirectory aliases inside a root are handled one level
+/// down, in [`find_desktop_file_in`]: unlike a root alias
+/// they name entries under a different derived ID, so they
+/// are walked, not skipped, but from a cached listing that
+/// does not re-charge the scan budget.
 #[cfg(target_os = "linux")]
 fn find_desktop_file_with_budget(
     id: &str,
@@ -2000,6 +2005,7 @@ fn find_desktop_file_with_budget(
         return None;
     }
     let mut seen_roots: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    let mut cache = DesktopScanCache::new();
     for dir in data_dirs {
         for subdir in ["applications", "applnk"] {
             let root = dir.join(subdir);
@@ -2014,7 +2020,7 @@ fn find_desktop_file_with_budget(
             }
             let mut basename_match = None;
             if let Some(found) =
-                find_desktop_file_in(&root, &root, id, 0, &mut basename_match, budget)
+                find_desktop_file_in(&root, &root, id, 0, &mut basename_match, budget, &mut cache)
             {
                 return Some(found);
             }
@@ -2024,6 +2030,47 @@ fn find_desktop_file_with_budget(
         }
     }
     None
+}
+
+/// Directory listings already examined by one desktop-file
+/// lookup, keyed by physical identity ([`path_identity`]),
+/// with each entry's name and directory-ness in sorted
+/// order. A symlinked subdirectory inside an `applications/`
+/// root — or a cycle back to an ancestor — reaches a
+/// directory already listed under another prefix: its
+/// entries still derive different IDs there
+/// (`alias-foo.desktop` is a distinct entry from
+/// `real-foo.desktop`, and the first prefix in sorted order
+/// wins the basename fallback), so the repeat visit is
+/// walked under its own prefix, but from this cache rather
+/// than re-enumerating the directory and re-charging the
+/// shared scan budget per alias until scan-only entries in
+/// later, distinct directories starved. Repeat walks are
+/// not free, though: a directory full of aliases of itself
+/// would otherwise multiply the walk combinatorially within
+/// the depth cap, so cached entries examined charge a
+/// separate repeat allowance of the same size as the scan
+/// budget. Exhausting it skips further repeat visits whole
+/// (never a sorted prefix of one) but leaves the scan
+/// budget for distinct directories untouched, so an alias
+/// flood can no longer starve them; only an exact or
+/// basename match reachable solely through a late alias of
+/// a large directory can still drop out, as it did when the
+/// aliases spent the scan budget itself.
+#[cfg(target_os = "linux")]
+struct DesktopScanCache {
+    listings: std::collections::HashMap<(u64, u64), std::rc::Rc<Vec<(std::ffi::OsString, bool)>>>,
+    repeat_remaining: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl DesktopScanCache {
+    fn new() -> Self {
+        Self {
+            listings: std::collections::HashMap::new(),
+            repeat_remaining: DESKTOP_FILE_SCAN_MAX_ENTRIES,
+        }
+    }
 }
 
 /// Recursive arm of [`find_desktop_file`]: returns an exact
@@ -2039,11 +2086,15 @@ fn find_desktop_file_with_budget(
 /// budget is skipped whole — rather than scanned up to the
 /// budget — so the verdict never depends on `read_dir` order,
 /// and the budget is spent: later roots still get their
-/// direct-ID check, but no further scan. Error entries count
-/// toward the budget, so a directory yielding endless errors
-/// is bounded too. Entries already collected from an ancestor
-/// directory are still examined after a subdirectory exhausts
-/// the budget.
+/// direct-ID check, but no further scan of a directory not
+/// already listed. Error entries count toward the budget, so
+/// a directory yielding endless errors is bounded too.
+/// Entries already collected from an ancestor directory are
+/// still examined after a subdirectory exhausts the budget.
+/// A directory already listed in this lookup (a symlinked
+/// subdirectory alias, a cycle) is re-walked from `cache`
+/// under its new prefix without charging `budget` again;
+/// see [`DesktopScanCache`].
 #[cfg(target_os = "linux")]
 fn find_desktop_file_in(
     root: &std::path::Path,
@@ -2052,38 +2103,78 @@ fn find_desktop_file_in(
     depth: usize,
     basename_match: &mut Option<std::path::PathBuf>,
     budget: &mut usize,
+    cache: &mut DesktopScanCache,
 ) -> Option<std::path::PathBuf> {
-    if depth > 4 || *budget == 0 {
+    if depth > 4 {
         return None;
     }
-    // One unreadable subdirectory must not abort the whole
-    // search: the association may live in a sibling, and missing
-    // it drops the macro's extra arguments to the `xdg-open`
-    // fallback.
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return None;
+    let identity = path_identity(dir);
+    let listing = match identity.and_then(|identity| cache.listings.get(&identity).cloned()) {
+        Some(listing) => {
+            if listing.len() > cache.repeat_remaining {
+                cache.repeat_remaining = 0;
+                return None;
+            }
+            cache.repeat_remaining -= listing.len();
+            listing
+        }
+        None => {
+            if *budget == 0 {
+                return None;
+            }
+            // One unreadable subdirectory must not abort the
+            // whole search: the association may live in a
+            // sibling, and missing it drops the macro's extra
+            // arguments to the `xdg-open` fallback. The empty
+            // listing is cached, so aliases of the unreadable
+            // directory do not each re-attempt the open.
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                if let Some(identity) = identity {
+                    cache
+                        .listings
+                        .insert(identity, std::rc::Rc::new(Vec::new()));
+                }
+                return None;
+            };
+            let mut paths: Vec<std::path::PathBuf> = Vec::new();
+            let mut seen = 0;
+            // One entry past the remaining budget distinguishes
+            // "exactly budget" from "oversized" without
+            // enumerating the rest of the directory.
+            for entry in entries.take(*budget + 1) {
+                seen += 1;
+                if seen > *budget {
+                    *budget = 0;
+                    return None;
+                }
+                if let Ok(entry) = entry {
+                    paths.push(entry.path());
+                }
+            }
+            *budget -= seen;
+            paths.sort();
+            let listing = std::rc::Rc::new(
+                paths
+                    .iter()
+                    .filter_map(|path| {
+                        path.file_name()
+                            .map(|name| (name.to_os_string(), path.is_dir()))
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            if let Some(identity) = identity {
+                cache
+                    .listings
+                    .insert(identity, std::rc::Rc::clone(&listing));
+            }
+            listing
+        }
     };
-    let mut paths: Vec<std::path::PathBuf> = Vec::new();
-    let mut seen = 0;
-    // One entry past the remaining budget distinguishes
-    // "exactly budget" from "oversized" without enumerating
-    // the rest of the directory.
-    for entry in entries.take(*budget + 1) {
-        seen += 1;
-        if seen > *budget {
-            *budget = 0;
-            return None;
-        }
-        if let Ok(entry) = entry {
-            paths.push(entry.path());
-        }
-    }
-    *budget -= seen;
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
+    for (name, is_dir) in listing.iter() {
+        let path = dir.join(name);
+        if *is_dir {
             if let Some(found) =
-                find_desktop_file_in(root, &path, id, depth + 1, basename_match, budget)
+                find_desktop_file_in(root, &path, id, depth + 1, basename_match, budget, cache)
             {
                 return Some(found);
             }
@@ -5664,7 +5755,8 @@ mod tests {
                     "b-bar.desktop",
                     0,
                     &mut basename_match,
-                    &mut remaining
+                    &mut remaining,
+                    &mut DesktopScanCache::new()
                 ),
                 expected,
                 "budget {budget}"
@@ -5856,6 +5948,94 @@ mod tests {
                 config.join("gnome-mimeapps.list"),
                 config.join("mimeapps.list"),
             ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: symlinked subdirectories inside an
+    /// `applications/` root were recursed into per alias,
+    /// re-enumerating and re-charging the shared scan budget
+    /// for the same physical directory each time, until a
+    /// scan-only entry in a later, distinct directory dropped
+    /// out to the `xdg-open` fallback (dropping the macro's
+    /// arguments). The aliases themselves are not duplicates
+    /// to skip: an entry under an alias has its own derived
+    /// ID (`alias3-filler-0.desktop`), and the first alias in
+    /// sorted order wins the basename fallback, so a repeat
+    /// visit must still be walked under its own prefix — it
+    /// just must not re-charge the scan budget for entries
+    /// already examined.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_subdir_aliases_do_not_multiply_scan_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-desktop-subdir-alias-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let share = dir.join("share");
+        let apps = share.join("applications");
+        let real = apps.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        for i in 0..8 {
+            std::fs::write(
+                real.join(format!("filler-{i}.desktop")),
+                b"[Desktop Entry]\n",
+            )
+            .unwrap();
+        }
+        for i in 1..=4 {
+            std::os::unix::fs::symlink(&real, apps.join(format!("alias{i}"))).unwrap();
+        }
+        let other = dir.join("other");
+        let nested = other.join("applications/foo/bar.desktop");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, b"[Desktop Entry]\n").unwrap();
+
+        // One physical scan examines the root (5 entries), the
+        // aliased directory once (8) and the nested lookup in
+        // `other` (2), so a budget of 20 reaches the nested
+        // entry only if the four alias visits do not each
+        // re-scan and re-charge the same directory.
+        let data_dirs = vec![share.clone(), other.clone()];
+        let mut budget = 20;
+        assert_eq!(
+            find_desktop_file_with_budget("foo-bar.desktop", &data_dirs, &mut budget),
+            Some(nested)
+        );
+        // ID derivation through an alias is preserved: the
+        // entry is found under the alias's own derived ID,
+        // reported through the alias path.
+        assert_eq!(
+            find_desktop_file("alias3-filler-0.desktop", &data_dirs),
+            Some(apps.join("alias3/filler-0.desktop"))
+        );
+        assert_eq!(
+            find_desktop_file("real-filler-0.desktop", &data_dirs),
+            Some(real.join("filler-0.desktop"))
+        );
+        // Basename fallback precedence is preserved: the first
+        // subdirectory in sorted order (`alias1`) wins.
+        assert_eq!(
+            find_desktop_file("filler-0.desktop", &data_dirs),
+            Some(apps.join("alias1/filler-0.desktop"))
+        );
+
+        // A symlink cycle back to the root terminates, and an
+        // entry reached through the cycle still resolves under
+        // its cycle-derived ID.
+        let cyc = dir.join("cyc");
+        let cyc_apps = cyc.join("applications");
+        std::fs::create_dir_all(cyc_apps.join("foo")).unwrap();
+        std::fs::write(cyc_apps.join("foo/bar.desktop"), b"[Desktop Entry]\n").unwrap();
+        std::os::unix::fs::symlink(&cyc_apps, cyc_apps.join("self")).unwrap();
+        assert_eq!(
+            find_desktop_file("self-foo-bar.desktop", std::slice::from_ref(&cyc)),
+            Some(cyc_apps.join("self/foo/bar.desktop"))
+        );
+        assert_eq!(
+            find_desktop_file("missing.desktop", std::slice::from_ref(&cyc)),
+            None
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
