@@ -4448,10 +4448,20 @@ enum SystemCommandCaptureOutcome {
     Stopped,
 }
 
+/// Most probe output [`run_system_command_capture_stoppable`]
+/// retains. A real active-connection list is a few KiB
+/// (thousands of connections stay well under this); the cap
+/// only bites a misbehaving or wrapper tool spewing stdout,
+/// which must not grow the retained buffer without bound and
+/// OOM the app mid-playback.
+const SYSTEM_COMMAND_CAPTURE_MAX_RETAINED_BYTES: usize = 256 * 1024;
+
 /// Like [`run_system_command_stoppable`], but returns the tool's
 /// stdout. Stdout is drained on a thread from spawn (a listing
 /// larger than the ~64 KiB pipe buffer must not deadlock the tool
-/// until the timeout), and collecting it after exit is bounded by
+/// until the timeout), retaining at most
+/// [`SYSTEM_COMMAND_CAPTURE_MAX_RETAINED_BYTES`] and discarding
+/// past the cap, and collecting it after exit is bounded by
 /// a grace period so a grandchild holding the pipe open cannot
 /// hang the caller past the tool's own exit.
 ///
@@ -4491,7 +4501,37 @@ fn run_system_command_capture_stoppable(
         std::thread::spawn(move || {
             use std::io::Read as _;
             let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
+            let mut truncated = false;
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        // Retain only up to the cap, but keep
+                        // draining and discarding past it so a
+                        // spewing tool never blocks on a full
+                        // pipe (and a grandchild that inherited
+                        // stdout cannot grow this buffer forever
+                        // after the tool itself has exited).
+                        let room =
+                            SYSTEM_COMMAND_CAPTURE_MAX_RETAINED_BYTES.saturating_sub(buf.len());
+                        if n > room {
+                            truncated = true;
+                        }
+                        buf.extend_from_slice(&chunk[..room.min(n)]);
+                    }
+                }
+            }
+            if truncated {
+                // The cap cut the listing mid-line (possibly
+                // mid-UTF-8): drop the incomplete final line
+                // rather than let the parser read a truncated
+                // name/UUID as a real connection.
+                match buf.iter().rposition(|&b| b == b'\n') {
+                    Some(last_newline) => buf.truncate(last_newline + 1),
+                    None => buf.clear(),
+                }
+            }
             let _ = tx.send(buf);
         });
         rx
@@ -11125,6 +11165,45 @@ mod tests {
             start.elapsed() < std::time::Duration::from_secs(5),
             "hung probe not bounded by its timeout: {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn nmcli_probe_caps_retained_output() {
+        // Regression: the probe's drain thread retained every
+        // byte the helper printed, so a misbehaving/wrapper
+        // `nmcli` spewing stdout could grow the buffer without
+        // bound inside the 10 s probe timeout (gigabytes) and
+        // OOM the app mid-playback, after a failed activation.
+        // Retention is capped at 256 KiB — far more than any
+        // real active-connection list — while draining
+        // continues so the helper never blocks on a full pipe,
+        // and a truncated final line is dropped rather than
+        // parsed as a bogus connection.
+        let started = std::time::Instant::now();
+        let outcome = run_system_command_capture_stoppable(
+            &[
+                "/bin/sh",
+                "-c",
+                "echo 'Office VPN:11111111-2222-3333-4444-555555555555'; \
+                 head -c 1048576 /dev/zero | tr '\\0' 'x'",
+            ],
+            std::time::Duration::from_secs(10),
+            &|| false,
+        );
+        let SystemCommandCaptureOutcome::Done(Ok(out)) = outcome else {
+            panic!("probe capture should succeed, got {outcome:?}");
+        };
+        assert!(
+            out.len() <= 256 * 1024,
+            "retained {} bytes, over the cap",
+            out.len()
+        );
+        assert_eq!(out, "Office VPN:11111111-2222-3333-4444-555555555555\n");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "spewing helper blocked or timed out: {:?}",
+            started.elapsed()
         );
     }
 
