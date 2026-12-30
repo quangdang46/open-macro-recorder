@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  3cec0c74, targeted green `-j1` flock on merged head:
+  engine goto_missing_label_warns 1/0, ui
+  url_requires_http 1/0; both fail-first): OPEN
+  WEBSITE accepted a host (or one DNS label, incl.
+  bracketed and IDNA-dot forms) made only of
+  blank-looking chars, rendering as an empty host
+  and naming nothing a browser can open; save now
+  rejects it via the shared blank gate, real IDN
+  labels/trailing dot/userinfo/port/IPv6 unchanged.
+  GOTO to a missing/renamed label silently fell
+  through and ran the wrong rows; it now warns once
+  per distinct missing label (re-armed by a landing
+  jump), flow semantics unchanged. Residuals:
+  stored invisible-host URL preserved on untouched
+  OK, percent-encoded blank host, blank-looking
+  userinfo, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   e91780ea, targeted green `-j1` flock on merged head:
   engine blank 15/0, ui row_accessible 1/0; both
   fail-first): blank-looking window captions outside
