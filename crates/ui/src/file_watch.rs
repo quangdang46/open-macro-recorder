@@ -451,8 +451,17 @@ fn dir_id(path: &Path) -> Option<(u64, u64)> {
 /// load path itself rejects all of those. Callers comparing against
 /// known content pass that content's length as `cap`, so a larger
 /// replacement is `None` (not equal) from its metadata alone.
-/// A path swapped between the metadata probe and the open is not
-/// covered (the same residual the engine/store readers carry); the
+/// On Windows the metadata probe cannot tell a named pipe or
+/// character device from a regular file (`std` calls both
+/// `is_file()`, and both report a length within any cap), so
+/// the opened handle is judged by `GetFileType` before any
+/// byte is read — disk only, the GUI macro loader's rule, as
+/// a snapshot/comparison read has no piped-macro allowance.
+/// Opening a pipe/device itself does not park (a busy pipe
+/// fails the open), so the post-open judge is in time. A path
+/// swapped between the metadata probe and the open is covered
+/// by that judge on Windows; on unix it is not (the same
+/// residual the engine/store readers carry); the
 /// `take(cap + 1)` still bounds that read's size.
 pub fn read_macro_bytes_bounded(path: &Path, cap: u64) -> Option<Vec<u8>> {
     use std::io::Read as _;
@@ -460,13 +469,47 @@ pub fn read_macro_bytes_bounded(path: &Path, cap: u64) -> Option<Vec<u8>> {
     if !md.is_file() || md.len() > cap {
         return None;
     }
+    let file = std::fs::File::open(path).ok()?;
+    #[cfg(windows)]
+    if !opened_file_is_regular_disk(&file) {
+        return None;
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(cap.saturating_add(1))
+    file.take(cap.saturating_add(1))
         .read_to_end(&mut bytes)
         .ok()?;
     (bytes.len() as u64 <= cap).then_some(bytes)
+}
+
+/// Win32 `FILE_TYPE_*` classification for the snapshot/
+/// comparison reads: only a disk file is a regular macro.
+/// `FILE_TYPE_PIPE` (3, a named pipe) and `FILE_TYPE_CHAR`
+/// (2, `CON`/`COM1`/`NUL`/...) would park or stream the read;
+/// `FILE_TYPE_UNKNOWN` (0) is also how `GetFileType` reports
+/// failure, so it is not waved through. The `FILE_TYPE_REMOTE`
+/// bit (0x8000) is masked off so a macro on a network share
+/// still snapshots. Pure (raw `u32`, no Win32 types) so the
+/// table is testable on any platform.
+#[cfg(any(windows, test))]
+fn windows_file_type_is_regular_disk(file_type: u32) -> bool {
+    const FILE_TYPE_DISK: u32 = 0x0001;
+    const FILE_TYPE_REMOTE: u32 = 0x8000;
+    file_type & !FILE_TYPE_REMOTE == FILE_TYPE_DISK
+}
+
+/// [`windows_file_type_is_regular_disk`] on an opened file's
+/// handle.
+#[cfg(windows)]
+fn opened_file_is_regular_disk(file: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle as _;
+    // SAFETY: `file` owns a live handle for the call's
+    // duration; `GetFileType` only queries it.
+    let file_type = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetFileType(
+            file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE
+        )
+    };
+    windows_file_type_is_regular_disk(file_type)
 }
 
 /// [`read_macro_bytes_bounded`] at the engine macro cap — for
@@ -831,6 +874,14 @@ fn verify_delegated_write(
     // be read back, and its identity + length above are the
     // only post-check available.
     if let Ok(mut file) = std::fs::File::open(effective) {
+        // Windows: the metadata above calls a pipe/device
+        // `is_file()` with length 0, so an empty write's
+        // post-check would park reading it — judge the handle
+        // like `read_macro_bytes_bounded` does.
+        #[cfg(windows)]
+        if !opened_file_is_regular_disk(&file) {
+            return Err(external_change_error(path));
+        }
         use std::io::Read as _;
         let mut current = Vec::new();
         let read = std::io::Read::by_ref(&mut file)
@@ -897,7 +948,14 @@ fn write_in_place_verified(
         .write(true)
         .open(effective)?;
     let md = file.metadata()?;
-    if !md.is_file() {
+    // Windows: `is_file()` also holds for a pipe/device, so
+    // judge the opened handle before any chunk is read from
+    // or written to it (see `read_macro_bytes_bounded`).
+    #[cfg(windows)]
+    let opened_is_disk = opened_file_is_regular_disk(&file);
+    #[cfg(not(windows))]
+    let opened_is_disk = true;
+    if !md.is_file() || !opened_is_disk {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
@@ -2329,6 +2387,33 @@ mod tests {
             .unwrap();
         assert_eq!(read_macro_bytes_capped(&huge), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows has no FIFO nodes, but the watched path swapped
+    /// for (or a symlink repointed at) a named pipe
+    /// (`\\.\pipe\...`) or character device (`CON`, `COM1`, ...)
+    /// is the same hang as the unix FIFO above: `std` metadata
+    /// calls both `is_file()` there (only directories and
+    /// symlinks are not), so the metadata probe in
+    /// `read_macro_bytes_bounded` waves them through to a read
+    /// that parks on the notify/UI thread. The opened handle's
+    /// `GetFileType` must be judged instead, disk only — the
+    /// GUI macro loader's rule, since a snapshot/comparison
+    /// read has no piped-macro allowance to honour. Pure so the
+    /// table runs on Linux; values are the Win32 `FILE_TYPE_*`
+    /// constants, with the `FILE_TYPE_REMOTE` bit masked off a
+    /// remote disk.
+    #[test]
+    fn windows_file_type_only_disk_is_regular() {
+        assert!(windows_file_type_is_regular_disk(0x0001)); // DISK
+        assert!(windows_file_type_is_regular_disk(0x8001)); // REMOTE|DISK
+        assert!(!windows_file_type_is_regular_disk(0x0000)); // UNKNOWN
+        assert!(!windows_file_type_is_regular_disk(0x0002)); // CHAR (CON/COM/NUL)
+        assert!(!windows_file_type_is_regular_disk(0x0003)); // PIPE (named pipe)
+        assert!(!windows_file_type_is_regular_disk(0x8002)); // REMOTE|CHAR
+        assert!(!windows_file_type_is_regular_disk(0x8003)); // REMOTE|PIPE
+        assert!(!windows_file_type_is_regular_disk(0x8000)); // REMOTE alone
+        assert!(!windows_file_type_is_regular_disk(0x0004)); // unassigned
     }
 
     /// `canon` on a not-yet-existing file must canonicalize the PARENT

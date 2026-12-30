@@ -1610,6 +1610,13 @@ fn mimeapps_list_files(
     files
 }
 
+/// Upper bound on one desktop-association text file
+/// (`mimeapps.list` or a `.desktop` entry) read during OPEN
+/// FILE playback. Real files are kilobytes; 1 MB is generous
+/// headroom.
+#[cfg(target_os = "linux")]
+const DESKTOP_ASSOCIATION_MAX_FILE_BYTES: u64 = 1_000_000;
+
 /// Read a desktop-association text file (`mimeapps.list` or a
 /// `.desktop` entry) with the bound playback needs: only a
 /// regular file within the cap is read, so a FIFO/device at the
@@ -1628,30 +1635,71 @@ fn mimeapps_list_files(
 /// `read_to_string` this replaces.
 #[cfg(target_os = "linux")]
 fn read_desktop_association_text(path: &std::path::Path) -> Option<String> {
+    read_desktop_association_text_capped(path, DESKTOP_ASSOCIATION_MAX_FILE_BYTES).0
+}
+
+/// [`read_desktop_association_text`] against a caller-owned
+/// byte cap, also reporting how many bytes were actually read
+/// so a caller probing many files can charge them against one
+/// shared budget (see [`added_association_ids`]). A file the
+/// fd metadata already judges oversized/non-regular is
+/// declined before any byte is read and charges nothing, so
+/// later, smaller files can still be tried; bytes read from a
+/// file that then declines (grew past the cap, non-UTF-8,
+/// read error) are charged, so the shared total stays honest.
+#[cfg(target_os = "linux")]
+fn read_desktop_association_text_capped(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> (Option<String>, usize) {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    const MAX_FILE_BYTES: u64 = 1_000_000;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).custom_flags(libc::O_NONBLOCK);
-    let file = opts.open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
-        return None;
+    let Ok(file) = opts.open(path) else {
+        return (None, 0);
+    };
+    let Ok(metadata) = file.metadata() else {
+        return (None, 0);
+    };
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return (None, 0);
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return None;
+    let read = file.take(max_bytes + 1).read_to_end(&mut bytes);
+    let charged = bytes.len();
+    if read.is_err() || bytes.len() as u64 > max_bytes {
+        return (None, charged);
     }
-    String::from_utf8(bytes).ok()
+    (String::from_utf8(bytes).ok(), charged)
 }
+
+/// Upper bound on total `mimeapps.list` bytes read by one
+/// OPEN FILE association resolution, shared across every list
+/// file it probes in precedence order. One resolution probes
+/// up to ~2210 files (65 config + 65 data directories, each
+/// with up to 16 desktop-specific prefixes plus the plain
+/// file), so the per-file cap alone allowed gigabytes of
+/// reading/parsing per open from just-under-cap lists. Real
+/// resolutions read a handful of kilobyte-sized lists; 4 MB
+/// is generous headroom (four per-file-maximum lists).
+#[cfg(target_os = "linux")]
+const MIMEAPPS_LIST_MAX_TOTAL_BYTES: usize = 4_000_000;
 
 /// Desktop-file IDs associated with `mime` under
 /// `[Added Associations]`, in file precedence then listed
 /// order, duplicates and path-shaped IDs dropped. Bounded:
-/// an oversized list file is skipped and at most a handful of
-/// candidates are ever tried, so a pathological
-/// `mimeapps.list` cannot stall playback.
+/// an oversized list file is skipped, the bytes read across
+/// every probed list share one budget
+/// ([`MIMEAPPS_LIST_MAX_TOTAL_BYTES`]), the same path probed
+/// twice (a config directory that is also a data directory's
+/// `applications/`) is read once, and at most a handful of
+/// candidates are ever tried, so pathological
+/// `mimeapps.list` files cannot stall playback. A list that
+/// no longer fits the remaining budget is skipped whole —
+/// never parsed as a truncated prefix — and a later list
+/// that does fit still contributes; candidates past the
+/// budget simply drop out, to the `xdg-open` fallback.
 /// `[Removed Associations]` is deliberately not subtracted:
 /// it removes an entry's own `MimeType=` association, and an
 /// explicitly added association stands (the desktop's own
@@ -1660,8 +1708,20 @@ fn read_desktop_association_text(path: &std::path::Path) -> Option<String> {
 fn added_association_ids(mime: &str, files: &[std::path::PathBuf]) -> Vec<String> {
     const MAX_CANDIDATES: usize = 16;
     let mut ids: Vec<String> = Vec::new();
+    let mut remaining = MIMEAPPS_LIST_MAX_TOTAL_BYTES;
+    let mut seen_files: std::collections::HashSet<&std::path::Path> =
+        std::collections::HashSet::new();
     for file in files {
-        let Some(contents) = read_desktop_association_text(file) else {
+        if remaining == 0 {
+            break;
+        }
+        if !seen_files.insert(file.as_path()) {
+            continue;
+        }
+        let cap = (DESKTOP_ASSOCIATION_MAX_FILE_BYTES as usize).min(remaining) as u64;
+        let (contents, charged) = read_desktop_association_text_capped(file, cap);
+        remaining = remaining.saturating_sub(charged);
+        let Some(contents) = contents else {
             continue;
         };
         let mut in_added = false;
@@ -5428,6 +5488,73 @@ mod tests {
         assert_eq!(
             desktop_candidate_paths(&flood, &data_dirs, DESKTOP_FILE_SCAN_MAX_ENTRIES),
             vec![direct]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: each `mimeapps.list` was bounded only on its
+    /// own (1 MB), while one OPEN FILE resolution probes up to
+    /// ~2210 of them (65 config + 65 data directories, each with
+    /// up to 16 desktop-specific prefixes plus the plain file),
+    /// so a directory set full of just-under-cap lists made
+    /// playback read and parse gigabytes before falling back.
+    /// The reads now share one total budget in precedence
+    /// order: a list that no longer fits the remaining budget
+    /// is skipped whole (like an oversized list always was),
+    /// a later list that does fit still contributes, and the
+    /// same path probed twice is read once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_mimeapps_list_reads_share_one_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-mimeapps-budget-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Six lists of exactly 900_000 bytes each (under the
+        // per-file cap), each naming its own candidate: four
+        // fit the shared 4_000_000-byte budget, the rest do
+        // not fit what remains and are skipped whole.
+        let mut lists = Vec::new();
+        for i in 0..6 {
+            let mut body =
+                format!("[Added Associations]\napplication/x-test=candidate-{i}.desktop;\n#");
+            body.push_str(&"x".repeat(900_000 - body.len() - 1));
+            body.push('\n');
+            assert_eq!(body.len(), 900_000);
+            let path = dir.join(format!("list-{i}.list"));
+            std::fs::write(&path, body).unwrap();
+            lists.push(path);
+        }
+        let small = dir.join("small.list");
+        std::fs::write(
+            &small,
+            "[Added Associations]\napplication/x-test=small.desktop;\n",
+        )
+        .unwrap();
+        // The first list probed three times (a config dir that
+        // is also a data dir's `applications/`, say) is read
+        // once, so the budget still reaches the fourth list;
+        // the fifth and sixth are skipped whole, and the small
+        // list after them still fits the remainder.
+        let mut files = vec![lists[0].clone(), lists[0].clone(), lists[0].clone()];
+        files.extend(lists.iter().skip(1).cloned());
+        files.push(small.clone());
+        assert_eq!(
+            added_association_ids("application/x-test", &files),
+            vec![
+                "candidate-0.desktop".to_string(),
+                "candidate-1.desktop".to_string(),
+                "candidate-2.desktop".to_string(),
+                "candidate-3.desktop".to_string(),
+                "small.desktop".to_string(),
+            ]
+        );
+        // A lone legitimate list is unaffected.
+        assert_eq!(
+            added_association_ids("application/x-test", &[small]),
+            vec!["small.desktop".to_string()]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
