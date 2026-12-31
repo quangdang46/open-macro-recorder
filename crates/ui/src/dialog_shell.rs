@@ -11627,8 +11627,8 @@ mod tests {
         assert!(
             launcher.contains(
                 "accessible-action-default => { if (root.enabled) { root.clicked(); } }"
-            ) && launcher.contains("accessible-label: \"Sort by Hotkey\";")
-                && launcher.contains("accessible-label: \"Sort by Macro\";")
+            ) && launcher.contains("accessible-label: \"Sort by Hotkey\" + (root.sort-column == 0")
+                && launcher.contains("accessible-label: \"Sort by Macro\" + (root.sort-column == 1")
                 && launcher.contains("accessible-role: checkbox;")
                 && launcher.contains("accessible-checked: row.enabled;")
                 && launcher.contains("root.row-toggled(i, !row.enabled);")
@@ -11680,6 +11680,59 @@ mod tests {
                 "KeyBinding { keys: @keys(Delete); activated => { root.delete-request(); } }"
             ),
             "launcher list needs Enter=edit and Delete=delete bindings"
+        );
+    }
+
+    /// Launcher sort-header announcement audit: the sort state
+    /// (`sort_col`/`sort_asc`) lived only in the launcher binary,
+    /// so both column headers announced a static "Sort by …"
+    /// whether unsorted, sorted ascending or sorted descending —
+    /// a screen-reader user activating a header got no feedback
+    /// which column now orders the list or in which direction
+    /// (there is no visual sort arrow either). The window now
+    /// carries the sort state as properties the binary pushes on
+    /// every sort, and the sorted column's header label gains a
+    /// ", sorted ascending/descending" suffix; the unsorted
+    /// column keeps the plain label.
+    #[test]
+    fn launcher_sort_headers_announce_sort_state() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+        let launcher = read("ui/launcher_window.slint");
+        // Sort state exposed to Slint, defaulting to the binary's
+        // initial unsorted state (sort_col -1, sort_asc true).
+        assert!(
+            launcher.contains("in-out property <int> sort-column: -1;")
+                && launcher.contains("in-out property <bool> sort-ascending: true;"),
+            "launcher window must carry the sort state for its headers"
+        );
+        // Each header announces the state only when it is the
+        // sorted column, with the direction spelled out.
+        for (col, name) in [(0, "Hotkey"), (1, "Macro")] {
+            assert!(
+                launcher.contains(&format!(
+                    "accessible-label: \"Sort by {name}\" + (root.sort-column == {col}"
+                )),
+                "sort header {col} label must key off its own sort state"
+            );
+        }
+        assert_eq!(
+            launcher.matches("\", sorted ascending\"").count(),
+            2,
+            "both sort headers must announce ascending"
+        );
+        assert_eq!(
+            launcher.matches("\", sorted descending\"").count(),
+            2,
+            "both sort headers must announce descending"
+        );
+        // The binary pushes the new state after every sort so the
+        // announcement tracks the actual view order.
+        let bin = read("src/bin/openrecorder-launcher.rs");
+        assert!(
+            bin.contains("win.set_sort_column(st.sort_col);")
+                && bin.contains("win.set_sort_ascending(st.sort_asc);"),
+            "launcher binary must push sort state to the window on sort"
         );
     }
 

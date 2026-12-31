@@ -1389,6 +1389,10 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // sort is applied to the CURRENT items right here; later
                 // refreshes keep this order until the next click.
                 (st.sort_col, st.sort_asc) = next_sort(st.sort_col, st.sort_asc, col);
+                // Announce the new sort state on the column headers
+                // (accessible labels; no visual sort arrow exists).
+                win.set_sort_column(st.sort_col);
+                win.set_sort_ascending(st.sort_asc);
                 let entries = st.runtime.entries();
                 st.view_order = if st.sort_col >= 0 {
                     // `ListView.Sort` orders EVERY item — ghost rows

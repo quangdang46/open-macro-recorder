@@ -243,6 +243,12 @@ export component LauncherWindow inherits DialogWindow {
     callback edit-requested(int);
     // Column header click — (0 = Hotkey, 1 = Macro); parent re-sorts.
     callback sort-requested(int);
+    // Current sort state, pushed by Rust after every sort so the
+    // header accessible labels can announce it (there is no visual
+    // sort arrow): -1 = unsorted (the initial state), else the
+    // sorted column, with its direction.
+    in-out property <int> sort-column: -1;
+    in-out property <bool> sort-ascending: true;
 
     // ---- list keyboard (C# ListView native nav) --------------------------
     // key-navigate(key, mods): key 0=Up 1=Down 2=PageUp 3=PageDown 4=Home
@@ -642,7 +648,11 @@ export component LauncherWindow inherits DialogWindow {
                     width: listview.col0-w;
                     height: parent.height;
                     accessible-role: button;
-                    accessible-label: "Sort by Hotkey";
+                    accessible-label: "Sort by Hotkey" + (root.sort-column == 0
+                        ? (root.sort-ascending
+                            ? ", sorted ascending"
+                            : ", sorted descending")
+                        : "");
                     accessible-action-default => { root.sort-requested(0); }
                     enter-activates: true;
                     space-pressed => { root.sort-requested(0); }
@@ -667,7 +677,11 @@ export component LauncherWindow inherits DialogWindow {
                     width: listview.col1-w;
                     height: parent.height;
                     accessible-role: button;
-                    accessible-label: "Sort by Macro";
+                    accessible-label: "Sort by Macro" + (root.sort-column == 1
+                        ? (root.sort-ascending
+                            ? ", sorted ascending"
+                            : ", sorted descending")
+                        : "");
                     accessible-action-default => { root.sort-requested(1); }
                     enter-activates: true;
                     space-pressed => { root.sort-requested(1); }
