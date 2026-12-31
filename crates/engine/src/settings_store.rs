@@ -1745,7 +1745,13 @@ pub(crate) fn ensure_config_dir(dir: &Path) -> io::Result<()> {
 /// even under a loose umask, so another user cannot delete the
 /// leaf out from under us; ancestors the caller names as its
 /// own — see [`ensure_owner_only_dir_with_owned_ancestors`] —
-/// are created `0700` too). An existing directory is tightened
+/// are created `0700` too; `mkdir`'s mode is masked by the
+/// process umask, so a directory this call creates is healed
+/// back to usable owner access after creation — the leaf
+/// exactly `0700`, a shared ancestor only regaining owner
+/// `rwx` over its masked group/other bits — or an extreme
+/// umask would mint it `0000`/`0500` and every first save
+/// would fail). An existing directory is tightened
 /// best-effort only when it is recognisably the app's own —
 /// leaf name in `owned_leaf_names`, a real directory (never
 /// chmod through a symlink: a dotfiles-managed config dir
@@ -1848,7 +1854,19 @@ fn create_owner_only_dir(
             });
         }
         match builder.create(path) {
-            Ok(()) => {}
+            // `mkdir`'s mode is masked by the process umask, so
+            // the requested mode above is only a ceiling: under
+            // an extreme umask (`0777`, or `0277` stripping
+            // owner write) a directory this call just created
+            // lands `0000`/`0500` and the first save inside it
+            // fails — or, for a missing ancestor, the next
+            // level cannot even be created inside it. Heal a
+            // directory we created ourselves back to usable
+            // owner access before descending; an existing
+            // directory (the `AlreadyExists` arm, or one found
+            // by the caller) keeps the preserve-owner-bits
+            // tightening, so a read-only leaf stays read-only.
+            Ok(()) => heal_freshly_created_dir_mode(path, is_leaf || is_owned_ancestor),
             // Another creator got there first (or an ancestor
             // is a symlink to a directory): fine as long as a
             // directory is there now.
@@ -1865,6 +1883,78 @@ fn create_owner_only_dir(
         }
     }
     Ok(())
+}
+
+/// Restore usable owner access on a directory
+/// [`create_owner_only_dir`] just created, whose requested
+/// mode the process umask may have masked away (see the call
+/// site). An owner-only directory (the leaf, a named owned
+/// ancestor) lands exactly `0700` — group/other were never
+/// granted at creation, so nothing is widened; any other
+/// created ancestor keeps its group/other (and inherited
+/// special) bits exactly as masked and only regains owner
+/// `rwx`, so a restrictive umask's tightening of a shared
+/// ancestor is never loosened. Best-effort, like the
+/// tightening, and under the same identity guards: the chmod
+/// goes through an opened fd re-checked against the named
+/// entry, or — when the masked mode has no owner read bit to
+/// open with — through the named entry re-checked
+/// immediately before, so a swapped-in symlink's target is
+/// never chmod-ed. Off unix this is a no-op.
+fn heal_freshly_created_dir_mode(dir: &Path, owner_only: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(named) = fs::symlink_metadata(dir) else {
+            return;
+        };
+        if !named.file_type().is_dir() {
+            return;
+        }
+        let target_for = |mode: u32| if owner_only { 0o700 } else { mode | 0o700 };
+        let mode = named.permissions().mode() & 0o7777;
+        if target_for(mode) == mode {
+            return;
+        }
+        match fs::File::open(dir) {
+            Ok(opened) => {
+                let Ok(current) = opened.metadata() else {
+                    return;
+                };
+                if current.dev() != named.dev()
+                    || current.ino() != named.ino()
+                    || current.uid() != named.uid()
+                {
+                    return;
+                }
+                let current_mode = current.permissions().mode() & 0o7777;
+                if target_for(current_mode) != current_mode {
+                    let _ = opened
+                        .set_permissions(fs::Permissions::from_mode(target_for(current_mode)));
+                }
+            }
+            Err(_) => {
+                if let Ok(rechecked) = fs::symlink_metadata(dir) {
+                    let rechecked_mode = rechecked.permissions().mode() & 0o7777;
+                    if rechecked.file_type().is_dir()
+                        && rechecked.dev() == named.dev()
+                        && rechecked.ino() == named.ino()
+                        && rechecked.uid() == named.uid()
+                        && target_for(rechecked_mode) != rechecked_mode
+                    {
+                        let _ = fs::set_permissions(
+                            dir,
+                            fs::Permissions::from_mode(target_for(rechecked_mode)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, owner_only);
+    }
 }
 
 /// Restore the owner write bit on an existing app-owned
@@ -9975,6 +10065,81 @@ mod tests {
         fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o755)).unwrap();
         save_settings_to(&unrelated.join(SETTINGS_FILE), &Settings::default()).unwrap();
         assert_eq!(mode(&unrelated), 0o755, "unrelated dir was chmod-ed");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Child half of
+    /// [`fresh_config_dir_survives_extreme_umask`]: runs only
+    /// when the parent test re-execs this binary with the
+    /// target directory and umask in the environment (umask is
+    /// process-wide, so setting it in-process would race the
+    /// parallel tests). Without the environment it is a no-op.
+    #[cfg(unix)]
+    #[test]
+    fn extreme_umask_first_save_child() {
+        let (Ok(dir), Ok(mask)) = (
+            std::env::var("OMR_EXTREME_UMASK_CHILD_DIR"),
+            std::env::var("OMR_EXTREME_UMASK_CHILD_MASK"),
+        ) else {
+            return;
+        };
+        let mask = u32::from_str_radix(&mask, 8).unwrap();
+        // SAFETY: umask has no preconditions; this process runs
+        // only this test (the parent passes `--exact`).
+        unsafe { libc::umask(mask as libc::mode_t) };
+        save_settings_to(&Path::new(&dir).join(SETTINGS_FILE), &Settings::default()).unwrap();
+    }
+
+    /// `mkdir`'s mode is masked by the process umask, so under
+    /// an extreme umask (`0777`, or `0277` stripping owner
+    /// write) a first-run config dir was minted `0000`/`0500`
+    /// despite the requested `0700` — untraversable or
+    /// unwritable, and with a missing ancestor chain the leaf
+    /// could not even be created inside its `0000` parent, so
+    /// the first save failed on every launch until the user
+    /// chmod-ed by hand. A directory this call creates must
+    /// land with owner access restored (the leaf exactly
+    /// `0700`), while an existing read-only leaf keeps the
+    /// preserve-owner-bits behaviour pinned above.
+    #[cfg(unix)]
+    #[test]
+    fn fresh_config_dir_survives_extreme_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+        let root = std::env::temp_dir().join(format!(
+            "openrecorder-engine-test-{}-config-dir-umask",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        for mask in [0o777u32, 0o277] {
+            let parent = root.join(format!("mask-{mask:o}"));
+            let dir = parent.join(APP_DIR_NAME);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "settings_store::tests::extreme_umask_first_save_child",
+                    "--nocapture",
+                ])
+                .env("OMR_EXTREME_UMASK_CHILD_DIR", &dir)
+                .env("OMR_EXTREME_UMASK_CHILD_MASK", format!("{mask:o}"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "first save under umask {mask:o} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(mode(&dir), 0o700, "leaf under umask {mask:o}");
+            assert_eq!(
+                mode(&parent) & 0o700,
+                0o700,
+                "created ancestor under umask {mask:o} lacks owner access"
+            );
+            assert!(dir.join(SETTINGS_FILE).exists());
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
