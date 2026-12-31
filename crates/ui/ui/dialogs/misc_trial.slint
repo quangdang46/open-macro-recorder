@@ -93,6 +93,11 @@ export component TrialForm inherits DialogWindow {
         width: 280px;
         visible: !root.show-serial-expired && !root.show-trial-expired;
         text: "Hi! Thanks for trying our product! We LOVE new users.\nPress \"evaluate\" to continue." + root.trial-note;
+        // The days-remaining note is state, not decoration: carry
+        // the headline as accessible text (prompt-body idiom) so a
+        // screen reader hears it, not just a disabled Evaluate.
+        accessible-role: text;
+        accessible-label: "Hi! Thanks for trying our product! We LOVE new users.\nPress \"evaluate\" to continue." + root.trial-note;
         color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         wrap: word-wrap;
     }
@@ -103,6 +108,8 @@ export component TrialForm inherits DialogWindow {
         width: 280px;
         visible: root.show-serial-expired;
         text: "Gosh, sorry, your serial number is not valid for this version.\nPlease use an older version, or upgrade.";
+        accessible-role: text;
+        accessible-label: "Gosh, sorry, your serial number is not valid for this version.\nPlease use an older version, or upgrade.";
         color: root.chrome-high-contrast ? root.chrome-client-hc-highlight : #ff0000;
         wrap: word-wrap;
     }
@@ -113,6 +120,8 @@ export component TrialForm inherits DialogWindow {
         width: 240px;
         visible: root.show-trial-expired;
         text: "TRIAL EXPIRED.\nWe hope we saved you some time with our tool.\nPlease consider buying it.";
+        accessible-role: text;
+        accessible-label: "TRIAL EXPIRED.\nWe hope we saved you some time with our tool.\nPlease consider buying it.";
         color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         wrap: word-wrap;
     }
