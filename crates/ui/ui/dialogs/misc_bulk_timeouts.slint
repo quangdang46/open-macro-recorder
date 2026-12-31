@@ -79,6 +79,10 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         y: 9px;
         width: 285px;
         text: "Use this form to set the timeouts for the delay\nevents in the selection to the specified value.";
+        // Explanatory headline: accessible text (prompt/trial/about
+        // idiom), else a screen reader hears only the controls.
+        accessible-role: text;
+        accessible-label: "Use this form to set the timeouts for the delay\nevents in the selection to the specified value.";
         color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         wrap: word-wrap;
     }

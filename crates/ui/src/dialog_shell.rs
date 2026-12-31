@@ -11710,6 +11710,72 @@ mod tests {
         }
     }
 
+    /// Update-failure dialog headline/footer + bulk-timeouts
+    /// headline: the reason the dialog opened (free-upgrades
+    /// period over, what to do) and its footer lived only in plain
+    /// `Text` with no accessible role/label, unlike the
+    /// prompt/trial/about body text; the decorative ":(" stays
+    /// unannounced. The bulk-timeouts explanatory headline had the
+    /// same gap. The record strip, by contrast, has no status or
+    /// count label at all (deliberately just pause/stop buttons,
+    /// both already named buttons) — its inner caption `Text`s
+    /// must NOT gain a text role or the captions would be
+    /// double-announced alongside the button names.
+    #[test]
+    fn update_fail_and_bulk_timeouts_headlines_carry_accessible_names() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+
+        let fail = read("ui/dialogs/misc_update_fail.slint");
+        assert_eq!(
+            fail.matches("accessible-role: text;").count(),
+            2,
+            "headline and footer need a text role (sad face stays decorative)"
+        );
+        for label in [
+            r#"accessible-label: "A new, even more awesome version of Macro Recorder was detected.\nBut unfortunately your 1-year \"free-upgrades\" period is over.\n\nWhat would you like to do?";"#,
+            r#"accessible-label: "PS. And remember, you can always open an issue on GitHub...\nTalk to us, we're friendly people!";"#,
+        ] {
+            assert!(
+                fail.contains(label),
+                "update-fail accessible label missing: {label}"
+            );
+        }
+
+        let bulk = read("ui/dialogs/misc_bulk_timeouts.slint");
+        assert_eq!(
+            bulk.matches("accessible-role: text;").count(),
+            1,
+            "explanatory headline needs a text role"
+        );
+        assert!(
+            bulk.contains(
+                r#"accessible-label: "Use this form to set the timeouts for the delay\nevents in the selection to the specified value.";"#
+            ),
+            "bulk-timeouts headline accessible label missing"
+        );
+
+        let record = read("ui/record_strip.slint");
+        assert_eq!(
+            record.matches("accessible-role: button;").count(),
+            2,
+            "record strip is just its two named buttons"
+        );
+        for label in [
+            "accessible-label: root.pause-text;",
+            "accessible-label: \"Stop recording\";",
+        ] {
+            assert!(
+                record.contains(label),
+                "record strip button label missing: {label}"
+            );
+        }
+        assert!(
+            !record.contains("accessible-role: text;"),
+            "button captions must not double-announce as text"
+        );
+    }
+
     /// Trial dialog headline: the trial state (days remaining in
     /// `trial-note`, trial expired, serial invalid for this version)
     /// lived only in plain headline `Text` elements with no
