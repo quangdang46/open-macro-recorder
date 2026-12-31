@@ -307,6 +307,15 @@ impl LauncherState {
                 }
             })
             .collect();
+        // Feed the launcher's polite live region (see
+        // launcher_window.slint): name the hotkey that started
+        // playing, clear silently when idle. Ghost replays keep
+        // playing_index at -1, so they announce nothing here.
+        let announcement = playing
+            .and_then(|id| entries.get(id))
+            .map(|e| format!("{}, playing", e.hotkey_display()))
+            .unwrap_or_default();
+        window.set_playing_announcement(announcement.into());
         window.set_rows(ModelRc::new(VecModel::from(rows)));
         self.last_signature = (entries.len(), playing);
     }
