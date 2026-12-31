@@ -11897,6 +11897,51 @@ mod tests {
         );
     }
 
+    /// Settings notes + launcher footer: the informational notes
+    /// that own no control — interface scale applies on next
+    /// launch, 0 means infinite replay, hotkeys are system-wide,
+    /// and the launcher footer's how-to — were plain `Text` with
+    /// no accessible role/label, unlike the prompt/trial/about
+    /// body text. Field captions stay plain: each control already
+    /// announces its caption via `field-label`, so caption text
+    /// would double-announce. Each note must carry its own text
+    /// as its accessible name.
+    #[test]
+    fn settings_notes_and_launcher_footer_carry_accessible_names() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+
+        let settings = read("ui/dialogs/misc_settings.slint");
+        assert_eq!(
+            settings.matches("accessible-role: text;").count(),
+            3,
+            "all three Settings notes need a text role"
+        );
+        for label in [
+            r#"accessible-label: "% (applies on next launch)";"#,
+            r#"accessible-label: "(set to '0' for infinite playback, until aborted)";"#,
+            r#"accessible-label: "These keyboard shortcuts are \"system-wide\". This means they are fired\neven if Macro Recorder is not the foreground window.";"#,
+        ] {
+            assert!(
+                settings.contains(label),
+                "Settings note accessible label missing: {label}"
+            );
+        }
+
+        let launcher = read("ui/launcher_window.slint");
+        assert_eq!(
+            launcher.matches("accessible-role: text;").count(),
+            1,
+            "launcher footer needs a text role"
+        );
+        assert!(
+            launcher.contains(
+                r#"accessible-label: "This tool allows binding saved macros to hotkeys.\nClick \"New hotkey\", then select a macro and you're done.";"#
+            ),
+            "launcher footer accessible label missing"
+        );
+    }
+
     /// Image-template dialogs (Find Image / IF Image Found): whether
     /// a template image has been captured was conveyed only by the
     /// picImage preview bitmap appearing in its frame — the preview

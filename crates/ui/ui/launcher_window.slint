@@ -1468,6 +1468,10 @@ export component LauncherWindow inherits DialogWindow {
             x: 5px;
             y: root.client-height - 33px;
             text: "This tool allows binding saved macros to hotkeys.\nClick \"New hotkey\", then select a macro and you're done.";
+            // Footer instructions: accessible text (prompt/trial/
+            // about idiom), else only the list/buttons are heard.
+            accessible-role: text;
+            accessible-label: "This tool allows binding saved macros to hotkeys.\nClick \"New hotkey\", then select a macro and you're done.";
             color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             font-size: 11px;
             overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
