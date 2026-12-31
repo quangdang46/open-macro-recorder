@@ -11221,6 +11221,91 @@ mod tests {
         }
     }
 
+    /// Misc-dialog plain instruction audit (Schedule, ColorPicker,
+    /// image overlay, Welcome, Exception): only Schedule's intro
+    /// line ("This will create a scheduled task...") has no owning
+    /// control, so it must be accessible text itself. Every other
+    /// plain Text in these dialogs is already carried by a control
+    /// and must NOT gain its own accessible label, or it would
+    /// double-announce: Schedule "hr"/"min"/"First run at:" ride
+    /// on the spins'/picker's field-labels, ColorPicker "X:"/"Y:"
+    /// values + "Color under mouse" + "Press F2 when done" ride
+    /// on the swatch's accessible value/label/description, the
+    /// overlay headline is the key scope's accessible label,
+    /// Welcome "Record a new macro"/"Or open a recent macro:" are
+    /// the Record button's label and the recent list's name, and
+    /// Exception "Error!" is the error editor's field-label.
+    #[test]
+    fn misc_dialog_plain_instructions_are_accessible_without_double_announce() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dialogs");
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+
+        let schedule = read("misc_schedule.slint");
+        let intro = "This will create a scheduled task in Windows' built-in task-scheduler.";
+        assert!(
+            schedule.contains(&format!("text: \"{intro}\";")),
+            "schedule intro text changed, update this pin"
+        );
+        assert!(
+            schedule.contains("accessible-role: text;")
+                && schedule.contains(&format!("accessible-label: \"{intro}\";")),
+            "schedule intro must be accessible text: {intro}"
+        );
+        for covered in ["Every hr", "Every min", "First run at"] {
+            assert!(
+                schedule.contains(&format!("field-label: \"{covered}\";")),
+                "schedule field-label must keep covering its caption: {covered}"
+            );
+        }
+        for dup in ["hr", "min", "First run at:"] {
+            assert!(
+                !schedule.contains(&format!("accessible-label: \"{dup}\";")),
+                "schedule caption would double-announce: {dup}"
+            );
+        }
+
+        let color = read("misc_color_picker.slint");
+        assert!(
+            color.contains("accessible-label: \"Color under mouse\";")
+                && color.contains("accessible-description: \"Press F2 when done\";")
+                && color.contains("\"X \" + root.cursor-x + \", Y \" + root.cursor-y"),
+            "color picker swatch must keep carrying headline, F2 hint and X/Y"
+        );
+        for dup in ["X:", "Y:", "Press F2 when done"] {
+            assert!(
+                !color.contains(&format!("accessible-label: \"{dup}\";")),
+                "color picker caption would double-announce: {dup}"
+            );
+        }
+
+        let overlay = read("misc_image_overlay.slint");
+        assert_eq!(
+            overlay
+                .matches("accessible-label: \"Select a region with your mouse\";")
+                .count(),
+            1,
+            "overlay headline must be announced exactly once (key scope)"
+        );
+
+        let welcome = read("misc_welcome.slint");
+        assert!(
+            welcome.contains("accessible-label: \"Record a new macro\";")
+                && welcome.contains("accessible-label: \"Recent macros\";"),
+            "welcome button/list must keep carrying their captions"
+        );
+        assert!(
+            !welcome.contains("accessible-label: \"Or open a recent macro:\";"),
+            "welcome recent heading would double-announce the list name"
+        );
+
+        let exception = read("misc_exception.slint");
+        assert!(
+            exception.contains("field-label: \"Error!\";")
+                && !exception.contains("accessible-label: \"Error!\";"),
+            "exception headline must ride on the editor field-label only"
+        );
+    }
+
     /// Combo dropdown rows (internal EditableCombo list + external
     /// ComboPopup overlay) must expose list/list-item semantics: role,
     /// item text as label, position/count, selectable + selected state
