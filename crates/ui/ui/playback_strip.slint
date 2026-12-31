@@ -353,6 +353,13 @@ export component PlaybackStrip inherits Window {
         // what playback is doing, not just the buttons.
         accessible-role: text;
         accessible-label: root.status-text;
+        // Status flips (Playing.../Paused./Waiting/Stopped.) while
+        // focus sits in the macro's target app — the strip is
+        // no-activate — so without a live region the change is
+        // never announced. Polite: state, not an interruption.
+        // The pause button deliberately stays non-live: its name
+        // flips on the same transition and would double-announce.
+        accessible-live-region: polite;
         color: root.high-contrast ? root.hc-face-text : #000000;
         horizontal-alignment: left;
     }
@@ -386,6 +393,11 @@ export component PlaybackStrip inherits Window {
         text: root.play-count;
         accessible-role: text;
         accessible-label: root.play-count;
+        // Iteration advances ("2 of 3") are likewise silent
+        // without a live region; polite so a fast loop queues
+        // behind, not over, the user. Progress stays non-live:
+        // it ticks continuously and would flood AT.
+        accessible-live-region: polite;
         color: root.high-contrast ? root.hc-face-text : #000000;
     }
 }
