@@ -1211,7 +1211,8 @@ fn write_in_place_or_delegated(
 /// external write landing while the replacement is staged:
 /// the new content is written and synced in a tmp sibling
 /// (existing permissions/xattrs carried over, symlink target
-/// resolved, first save gets `0666 & umask` — the engine
+/// resolved, first save gets `0666 & umask` with owner
+/// read/write restored under an extreme umask — the engine
 /// writer's semantics), then the disk is rechecked against
 /// `before` and only then renamed over. A mismatch removes
 /// the tmp and aborts with [`external_change_error`], leaving
@@ -1416,6 +1417,25 @@ fn write_file_guarded_with_hook(
         // over — the rename replaces the inode.
         let _ = std::fs::set_permissions(&tmp, md.permissions());
         openrecorder_engine::copy_file_attributes_best_effort(&effective, &tmp);
+    } else {
+        // First save: the tmp was created `0666 & umask`, so an
+        // extreme umask (`0777`, or `0277` stripping owner
+        // write) minted it `0000`/`0400` and the landed macro
+        // was one its owner could not reopen or re-save.
+        // Restore owner read/write through the open handle
+        // before content lands, leaving the group/other bits
+        // the umask allowed exactly as they are (the engine
+        // writer's heal). Best-effort like the restore above.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(md) = file.metadata() {
+                let mode = md.permissions().mode() & 0o7777;
+                if mode & 0o600 != 0o600 {
+                    let _ = file.set_permissions(std::fs::Permissions::from_mode(mode | 0o600));
+                }
+            }
+        }
     }
     let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
@@ -3933,6 +3953,73 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"DELAY : 2\n");
         assert_eq!(std::fs::read(&other).unwrap(), b"DELAY : 7\n");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Child half of
+    /// [`guarded_write_fresh_file_survives_extreme_umask`]:
+    /// runs only when the parent test re-execs this binary with
+    /// the target path and umask in the environment (umask is
+    /// process-wide, so setting it in-process would race the
+    /// parallel tests). Without the environment it is a no-op.
+    #[cfg(unix)]
+    #[test]
+    fn extreme_umask_guarded_fresh_child() {
+        let (Ok(path), Ok(mask)) = (
+            std::env::var("OMR_GUARDED_FRESH_UMASK_CHILD_PATH"),
+            std::env::var("OMR_GUARDED_FRESH_UMASK_CHILD_MASK"),
+        ) else {
+            return;
+        };
+        let mask = u32::from_str_radix(&mask, 8).unwrap();
+        // SAFETY: umask has no preconditions; this process runs
+        // only this test (the parent passes `--exact`).
+        unsafe { libc::umask(mask as libc::mode_t) };
+        let path = Path::new(&path);
+        let before = capture_disk_snapshot(path);
+        write_file_guarded(path, b"DELAY : 1\n", &before).unwrap();
+    }
+
+    /// A first guarded save stages its tmp at `0666 & umask`,
+    /// so under an extreme umask (`0777`, or `0277` stripping
+    /// owner write) the landed macro was minted `0000`/`0400`
+    /// — saved successfully, but not reopenable or re-savable
+    /// by its owner. Owner read/write must be restored on the
+    /// freshly created file, while the group/other bits the
+    /// umask allowed stay exactly as they are (a typical
+    /// `0022` first save still lands `0644`).
+    #[cfg(unix)]
+    #[test]
+    fn guarded_write_fresh_file_survives_extreme_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("orw-guarded-fresh-umask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (mask, want) in [(0o777u32, 0o600u32), (0o277, 0o600), (0o022, 0o644)] {
+            let path = dir.join(format!("fresh-{mask:o}.mcr"));
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "file_watch::tests::extreme_umask_guarded_fresh_child",
+                    "--nocapture",
+                ])
+                .env("OMR_GUARDED_FRESH_UMASK_CHILD_PATH", &path)
+                .env("OMR_GUARDED_FRESH_UMASK_CHILD_MASK", format!("{mask:o}"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "first guarded save under umask {mask:o} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"DELAY : 1\n");
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                want,
+                "fresh guarded file mode under umask {mask:o}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
