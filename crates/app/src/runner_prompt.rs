@@ -1667,6 +1667,67 @@ mod tests {
         assert_eq!(slint.matches("wrap: word-wrap;").count(), 2);
     }
 
+    /// Exact elision budgeting for an over-long prompt label:
+    /// the head keeps exactly the first 3 estimated lines and
+    /// the tail exactly the last 2, whole explicit lines when
+    /// they fit the budget (a 30-char penultimate line is not
+    /// cut mid-line just because the final line precedes it in
+    /// the reverse scan), CRLF line endings inside the kept
+    /// head/tail survive verbatim, and head and tail never
+    /// overlap or repeat a line. The looser assertions in
+    /// `prompt_label_wraps_grows_and_elides_explicitly` would
+    /// pass with a tail cut to a fragment of its last lines.
+    #[test]
+    fn prompt_label_elision_keeps_exact_head_and_tail_lines() {
+        let many = (0..20)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            bounded_prompt_label(&many),
+            "line0\nline1\nline2\n\u{2026}\nline18\nline19"
+        );
+        // CRLF endings in the kept lines stay as written; the
+        // ellipsis line itself is LF-joined.
+        let many_crlf = (0..20)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        assert_eq!(
+            bounded_prompt_label(&many_crlf),
+            "line0\r\nline1\r\nline2\n\u{2026}\nline18\r\nline19"
+        );
+        // Two 30-char final lines fit the 2-line tail budget
+        // whole (42 chars per estimated line), even though
+        // together they exceed one line.
+        let label = format!(
+            "{}\n{}\n{}",
+            "h".repeat(500),
+            "p".repeat(30),
+            "t".repeat(30)
+        );
+        assert_eq!(
+            bounded_prompt_label(&label),
+            format!(
+                "{}\n\u{2026}\n{}\n{}",
+                "h".repeat(3 * PROMPT_CHARS_PER_LINE),
+                "p".repeat(30),
+                "t".repeat(30)
+            )
+        );
+        // A single long paragraph: head is exactly 3 estimated
+        // lines of chars, tail exactly 2, with no overlap.
+        let long = format!("HEAD{}TAIL", "x".repeat(500));
+        assert_eq!(
+            bounded_prompt_label(&long),
+            format!(
+                "HEAD{}\n\u{2026}\n{}TAIL",
+                "x".repeat(3 * PROMPT_CHARS_PER_LINE - 4),
+                "x".repeat(2 * PROMPT_CHARS_PER_LINE - 4)
+            )
+        );
+    }
+
     /// A verbatim cut must not split a grapheme cluster: the
     /// partial cluster drops whole instead of leaving half a
     /// flag / family / accented letter against the marker, and
