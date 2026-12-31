@@ -13,7 +13,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 
 use crate::backends::windows_pure::{
-    process_exists_checked_from_enumeration, process_exists_checked_playback,
+    process_exists_checked_from_enumeration, process_exists_checked_playback_stoppable,
     process_exists_from_enumeration, process_list_enumeration_failure, PartialEnumerationRearm,
 };
 
@@ -34,6 +34,19 @@ use crate::backends::windows_pure::{
 /// differently than the specified. No special-casing was added — unverifiable
 /// on macOS; see docs/internal design notes.
 pub(crate) fn process_names_checked() -> (Vec<String>, Option<String>) {
+    process_names_checked_stoppable(&|| false)
+}
+
+/// Playback form of [`process_names_checked`]: a stop landing
+/// during the snapshot walk abandons it at the next entry
+/// instead of walking the whole process list first (IF
+/// PROCESS EXISTS on a huge process list). The names
+/// collected so far travel with no failure; the caller
+/// checks the stop flag and reports no verdict for the
+/// abandoned walk.
+pub(crate) fn process_names_checked_stoppable(
+    is_stopped: &dyn Fn() -> bool,
+) -> (Vec<String>, Option<String>) {
     let mut names = Vec::new();
     // SAFETY: snapshot handle is closed on all paths below.
     unsafe {
@@ -74,6 +87,10 @@ pub(crate) fn process_names_checked() -> (Vec<String>, Option<String>) {
             return (names, Some(format!("Process32FirstW failed: {e:?}")));
         }
         loop {
+            if is_stopped() {
+                let _ = CloseHandle(snap);
+                return (names, None);
+            }
             // NUL-terminated UTF-16 decode + `Process.ProcessName`
             // last-extension strip + empty-base drop — pure logic in
             // windows_pure (unit-tested off-Windows).
@@ -179,14 +196,32 @@ pub fn process_exists_checked_warned(
     warn: &dyn Fn(&str, String),
     rearm: PartialEnumerationRearm<'_>,
 ) -> Option<bool> {
-    let (names, failure) = process_names_checked();
-    process_exists_checked_playback(
+    process_exists_checked_warned_stoppable(process_name, treat_as_regex, warn, rearm, &|| false)
+}
+
+/// Stoppable form of [`process_exists_checked_warned`]: a
+/// stop landing during the snapshot walk or the candidate
+/// scan abandons the check with `Some(false)` and no
+/// verdict, warning or enumeration-failure panic.
+pub fn process_exists_checked_warned_stoppable(
+    process_name: &str,
+    treat_as_regex: bool,
+    warn: &dyn Fn(&str, String),
+    rearm: PartialEnumerationRearm<'_>,
+    is_stopped: &dyn Fn() -> bool,
+) -> Option<bool> {
+    if is_stopped() {
+        return Some(false);
+    }
+    let (names, failure) = process_names_checked_stoppable(is_stopped);
+    process_exists_checked_playback_stoppable(
         names,
         failure,
         process_name,
         treat_as_regex,
         Some(warn),
         rearm,
+        is_stopped,
     )
 }
 
@@ -197,6 +232,26 @@ pub fn process_exists_checked_warned(
 /// collapsing an enumeration failure into the invalid-pattern
 /// `None` — enumerate through the checked-playback seam instead.
 pub fn process_exists_checked_headless(process_name: &str, treat_as_regex: bool) -> Option<bool> {
-    let (names, failure) = process_names_checked();
-    process_exists_checked_playback(names, failure, process_name, treat_as_regex, None, None)
+    process_exists_checked_headless_stoppable(process_name, treat_as_regex, &|| false)
+}
+
+/// Stoppable form of [`process_exists_checked_headless`].
+pub fn process_exists_checked_headless_stoppable(
+    process_name: &str,
+    treat_as_regex: bool,
+    is_stopped: &dyn Fn() -> bool,
+) -> Option<bool> {
+    if is_stopped() {
+        return Some(false);
+    }
+    let (names, failure) = process_names_checked_stoppable(is_stopped);
+    process_exists_checked_playback_stoppable(
+        names,
+        failure,
+        process_name,
+        treat_as_regex,
+        None,
+        None,
+        is_stopped,
+    )
 }

@@ -916,11 +916,32 @@ impl PlatformHost for WindowsHost {
         name: &str,
         treat_as_regex: bool,
     ) -> Option<bool> {
-        process::process_exists_checked_warned(
+        self.process_exists_checked_for_playback_stoppable(name, treat_as_regex, &|| false)
+    }
+    fn process_exists_checked_for_playback_stoppable(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Option<bool> {
+        if is_stopped() {
+            return Some(false);
+        }
+        // A stop landing during the snapshot walk or the
+        // candidate scan abandons the check (no verdict, no
+        // warning, no enumeration-failure panic); the
+        // warn-once GUI warning is suppressed for the abort,
+        // like the WAIT FOR PROCESS form above.
+        process::process_exists_checked_warned_stoppable(
             name,
             treat_as_regex,
-            &|key, msg| self.queue_backend_warning(key, msg),
+            &|key, msg| {
+                if !is_stopped() {
+                    self.queue_backend_warning(key, msg);
+                }
+            },
             Some(&|_| self.rearm_process_enumeration_warnings()),
+            is_stopped,
         )
     }
     /// `Process.GetProcesses().Select(p => p.ProcessName)` — EditWaitProcessForm.

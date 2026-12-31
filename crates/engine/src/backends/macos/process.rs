@@ -18,7 +18,7 @@
 use std::mem::{offset_of, size_of};
 
 use crate::backends::macos_pure::{
-    process_exists_checked_from_enumeration, process_exists_checked_playback,
+    process_exists_checked_from_enumeration, process_exists_checked_playback_stoppable,
     process_exists_from_enumeration, PartialEnumerationRearm,
 };
 #[cfg(test)]
@@ -108,6 +108,21 @@ const P_COMM_LEN: usize = size_of::<[libc::c_char; 17]>();
 /// incomplete instead of discarding them into a silently empty
 /// combo.
 pub(crate) fn process_names_checked() -> (Vec<String>, Option<String>) {
+    process_names_checked_stoppable(&|| false)
+}
+
+/// Playback form of [`process_names_checked`]: a stop landing
+/// during the fetch/record walk abandons it instead of
+/// walking the whole process list first (IF PROCESS EXISTS
+/// on a huge process list). The names collected so far
+/// travel with no failure; the caller checks the stop flag
+/// and reports no verdict for the abandoned walk. The sysctl
+/// fetch itself is one bulk kernel copy and cannot be
+/// interrupted mid-call; the retry loop and the per-record
+/// walk poll between steps.
+pub(crate) fn process_names_checked_stoppable(
+    is_stopped: &dyn Fn() -> bool,
+) -> (Vec<String>, Option<String>) {
     // sysctl MIB: CTL_KERN / KERN_PROC / KERN_PROC_ALL / 0 (all pids).
     let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL, 0];
 
@@ -121,6 +136,9 @@ pub(crate) fn process_names_checked() -> (Vec<String>, Option<String>) {
     let mut partial: Option<(Vec<u8>, usize)> = None;
     let mut failure = "sysctl KERN_PROC_ALL fetch failed after retries".to_string();
     for attempt_no in 0..3 {
+        if is_stopped() {
+            return (Vec::new(), None);
+        }
         // First call with oldp=NULL reports the required buffer size.
         let mut qsize = 0 as libc::size_t;
         // SAFETY: mib is a valid 4-element CTL array; NULL oldp is the
@@ -170,7 +188,7 @@ pub(crate) fn process_names_checked() -> (Vec<String>, Option<String>) {
             )
         };
         if rc == 0 {
-            return (names_from_records(&attempt, written), None);
+            return (names_from_records(&attempt, written, is_stopped), None);
         }
         // Capture errno before anything can clobber it. Only an
         // ENOMEM fetch guarantees the buffer holds the records
@@ -189,16 +207,21 @@ pub(crate) fn process_names_checked() -> (Vec<String>, Option<String>) {
             );
         }
     }
-    let names = partial.map_or_else(Vec::new, |(buf, size)| names_from_records(&buf, size));
+    let names = partial.map_or_else(Vec::new, |(buf, size)| {
+        names_from_records(&buf, size, is_stopped)
+    });
     (names, Some(failure))
 }
 
 /// Process names from the whole `kinfo_proc` records in
 /// `buf[..size]`; a partial tail record (an ENOMEM fetch cut
 /// mid-record) is dropped by `as_chunks` below.
-fn names_from_records(buf: &[u8], size: usize) -> Vec<String> {
+fn names_from_records(buf: &[u8], size: usize, is_stopped: &dyn Fn() -> bool) -> Vec<String> {
     let mut names = Vec::new();
     for record in buf[..size.min(buf.len())].as_chunks::<KINFO_PROC_SIZE>().0 {
+        if is_stopped() {
+            return names;
+        }
         // A zombie (`p_stat == SZOMB`) has exited — only its exit
         // status lingers until the parent reaps it, but the record
         // (and its `p_comm`) stays listed, so without this check
@@ -370,14 +393,32 @@ pub fn process_exists_checked_warned(
     warn: &dyn Fn(&str, String),
     rearm: PartialEnumerationRearm<'_>,
 ) -> Option<bool> {
-    let (names, failure) = process_names_checked();
-    process_exists_checked_playback(
+    process_exists_checked_warned_stoppable(process_name, treat_as_regex, warn, rearm, &|| false)
+}
+
+/// Stoppable form of [`process_exists_checked_warned`]: a
+/// stop landing during the enumeration or the candidate
+/// scan abandons the check with `Some(false)` and no
+/// verdict, warning or enumeration-failure panic.
+pub fn process_exists_checked_warned_stoppable(
+    process_name: &str,
+    treat_as_regex: bool,
+    warn: &dyn Fn(&str, String),
+    rearm: PartialEnumerationRearm<'_>,
+    is_stopped: &dyn Fn() -> bool,
+) -> Option<bool> {
+    if is_stopped() {
+        return Some(false);
+    }
+    let (names, failure) = process_names_checked_stoppable(is_stopped);
+    process_exists_checked_playback_stoppable(
         names,
         failure,
         process_name,
         treat_as_regex,
         Some(warn),
         rearm,
+        is_stopped,
     )
 }
 
@@ -389,8 +430,28 @@ pub fn process_exists_checked_warned(
 /// into the invalid-pattern `None` — enumerate through the
 /// checked-playback seam instead.
 pub fn process_exists_checked_headless(process_name: &str, treat_as_regex: bool) -> Option<bool> {
-    let (names, failure) = process_names_checked();
-    process_exists_checked_playback(names, failure, process_name, treat_as_regex, None, None)
+    process_exists_checked_headless_stoppable(process_name, treat_as_regex, &|| false)
+}
+
+/// Stoppable form of [`process_exists_checked_headless`].
+pub fn process_exists_checked_headless_stoppable(
+    process_name: &str,
+    treat_as_regex: bool,
+    is_stopped: &dyn Fn() -> bool,
+) -> Option<bool> {
+    if is_stopped() {
+        return Some(false);
+    }
+    let (names, failure) = process_names_checked_stoppable(is_stopped);
+    process_exists_checked_playback_stoppable(
+        names,
+        failure,
+        process_name,
+        treat_as_regex,
+        None,
+        None,
+        is_stopped,
+    )
 }
 
 #[cfg(test)]

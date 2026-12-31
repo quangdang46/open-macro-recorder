@@ -1189,10 +1189,16 @@ impl MacroCommand for IfProcessExistsCommand {
         // The playback variant, not the btnTest checked one: an
         // unsupported pattern queues the warn-once GUI warning
         // instead of the stderr-only log the dialog Test path keeps.
-        let ok = match ctx
-            .host
-            .process_exists_checked_for_playback(&self.process_name, self.treat_as_regex)
-        {
+        // The stoppable form: a stop landing during the process
+        // enumeration or candidate scan abandons it (no verdict,
+        // no warning) instead of enumerating the whole process
+        // list first; the stop re-check below then applies no
+        // branch jump.
+        let ok = match ctx.host.process_exists_checked_for_playback_stoppable(
+            &self.process_name,
+            self.treat_as_regex,
+            &|| ctx.playback.is_stopped(),
+        ) {
             Some(ok) => ok,
             None => {
                 if !ctx.playback.is_stopped() {
