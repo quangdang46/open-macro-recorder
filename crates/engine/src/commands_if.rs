@@ -326,6 +326,23 @@ impl IfFileExistsCommand {
     /// `Err` where the specified `Directory.GetFiles` throws (empty
     /// directory part, missing/unreadable directory).
     fn evaluate_result(&self) -> Result<bool, String> {
+        self.evaluate_result_stoppable(&|| false)
+    }
+
+    /// Playback variant of [`Self::evaluate_result`]: a stop
+    /// landing during the wildcard directory scan abandons the
+    /// scan at the next entry instead of enumerating (and
+    /// stat'ing matching entries in) the whole directory first —
+    /// on a huge or slow directory the stop hotkey otherwise
+    /// appeared dead until the scan finished, and the entry
+    /// check in `process` cannot help once the scan has
+    /// started. Abandoning returns `Ok(false)` with no verdict:
+    /// `process` re-checks the stop flag before reporting an
+    /// error or applying the branch jump, so neither happens.
+    /// The plain-path branch is a single stat and needs no
+    /// poll. The edit dialog's Test button keeps the
+    /// unstoppable form above.
+    fn evaluate_result_stoppable(&self, is_stopped: &dyn Fn() -> bool) -> Result<bool, String> {
         // No filesystem allows a NUL in a file name. A plain
         // path carrying one already errors through the stat
         // below, but a wildcard pattern carrying one in its
@@ -409,7 +426,19 @@ impl IfFileExistsCommand {
             // into a silent `false`.
             let mut unstatable: Option<String> = None;
             for entry in entries {
-                let entry = entry.map_err(|e| format!("{filename}: {e}"))?;
+                // Stop landed during the scan: abandon it (see
+                // `evaluate_result_stoppable`) instead of
+                // enumerating the rest of the directory, and do
+                // not surface an enumeration error for the abort
+                // the user asked for.
+                if is_stopped() {
+                    return Ok(false);
+                }
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) if is_stopped() => return Ok(false),
+                    Err(e) => return Err(format!("{filename}: {e}")),
+                };
                 if !wildcard_match(name, &entry.file_name().to_string_lossy()) {
                     continue;
                 }
@@ -482,7 +511,7 @@ impl MacroCommand for IfFileExistsCommand {
         // at the next command, inside the IF body as if the condition
         // were true. Report the error and take the ELSE branch, like
         // IF ITERATION MOD 0.
-        let ok = match self.evaluate_result() {
+        let ok = match self.evaluate_result_stoppable(&|| ctx.playback.is_stopped()) {
             Ok(ok) => ok,
             Err(e) => {
                 if !ctx.playback.is_stopped() {
@@ -4725,6 +4754,48 @@ mod tests {
             filename: format!("{}/*.txt", dir.display()),
         };
         assert_eq!(c.evaluate_result(), Ok(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stop landing during a wildcard scan must abandon the
+    /// scan instead of enumerating (and stat'ing matching
+    /// entries in) the whole directory first: the entry check in
+    /// `process` cannot help once the scan has started, so on a
+    /// huge or slow directory the stop hotkey appeared dead
+    /// until the scan finished. The scan below would otherwise
+    /// end in the unstatable-match error; once the stop flag
+    /// flips mid-scan it must return promptly with no verdict
+    /// error for `process` to report (it re-checks the flag and
+    /// applies no branch jump).
+    #[cfg(unix)]
+    #[test]
+    fn file_exists_wildcard_scan_abandons_on_stop() {
+        let dir = std::env::temp_dir().join(format!("or-if-wild-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("loop.txt", dir.join("loop.txt")).unwrap();
+        for i in 0..8 {
+            std::fs::write(dir.join(format!("filler{i}.log")), b"x").unwrap();
+        }
+        let c = IfFileExistsCommand {
+            filename: format!("{}/*.txt", dir.display()),
+        };
+        // Unstopped, the scan runs to completion and surfaces
+        // the unstatable match.
+        assert!(c.evaluate_result().is_err());
+        // Stopped after the first poll: the scan abandons
+        // before reaching its error verdict, whatever order
+        // `read_dir` yields the entries in.
+        let polls = std::cell::Cell::new(0usize);
+        let stopped_mid_scan = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 1
+        };
+        assert_eq!(
+            c.evaluate_result_stoppable(&stopped_mid_scan),
+            Ok(false),
+            "stop during the wildcard scan must abandon it"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
