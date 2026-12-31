@@ -24,9 +24,17 @@
 //! best-effort, only when it is owned by the effective user,
 //! through an opened fd whose identity is re-checked against
 //! the named entry so a swap between check and chmod cannot
-//! redirect it. Owner bits are preserved, so a read-only config
-//! dir stays read-only. Off unix this is plain `create_dir_all`,
-//! as before.
+//! redirect it. Owner read/write bits are preserved, so a
+//! read-only config dir stays read-only; the one owner bit
+//! restored is execute, without which the owner cannot reach
+//! anything inside the leaf at all — a config dir that lost it
+//! (stray recursive chmod, backup restore) made every
+//! scheduler-first save fail with EACCES, though the owner
+//! could still chmod the leaf itself, exactly as the engine's
+//! ensure already heals. A leaf with no owner read bit cannot
+//! be opened for the fd chmod, so that one case chmods the
+//! named entry under the same guards, re-checked immediately
+//! before. Off unix this is plain `create_dir_all`, as before.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -103,7 +111,8 @@ fn create_config_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// Best-effort strip of group/other access from an existing app
-/// config directory; see the module docs for the guards.
+/// config directory, restoring a missing owner execute bit;
+/// see the module docs for the guards.
 fn tighten_config_dir_mode(dir: &Path, named: &fs::Metadata) {
     #[cfg(unix)]
     {
@@ -112,15 +121,46 @@ fn tighten_config_dir_mode(dir: &Path, named: &fs::Metadata) {
             fn geteuid() -> u32;
         }
         // SAFETY: geteuid has no preconditions.
-        if named.uid() != unsafe { geteuid() } {
+        let euid = unsafe { geteuid() };
+        if named.uid() != euid {
             return;
         }
+        // Owner read/write preserved, owner execute restored,
+        // group/other stripped — the engine ensure's healed
+        // mode, so whichever surface writes first lands the
+        // same directory state.
+        let healed = |mode: u32| (mode & 0o700) | 0o100;
         let mode = named.permissions().mode() & 0o777;
-        if mode & 0o077 == 0 {
+        if healed(mode) == mode {
             return;
         }
-        let Ok(opened) = fs::File::open(dir) else {
-            return;
+        let opened = match fs::File::open(dir) {
+            Ok(opened) => opened,
+            Err(_) => {
+                // Unopenable (no owner read bit): no fd to chmod
+                // through, but the owner can still chmod the
+                // named entry, so a `0200` leaf does not stay
+                // unreachable forever. Re-check the named entry
+                // immediately before the path chmod; a swapper
+                // would need write access to the containing
+                // directory, where they could already replace
+                // the leaf outright.
+                if let Ok(rechecked) = fs::symlink_metadata(dir) {
+                    let rechecked_mode = rechecked.permissions().mode() & 0o777;
+                    if rechecked.file_type().is_dir()
+                        && rechecked.uid() == euid
+                        && rechecked.dev() == named.dev()
+                        && rechecked.ino() == named.ino()
+                        && healed(rechecked_mode) != rechecked_mode
+                    {
+                        let _ = fs::set_permissions(
+                            dir,
+                            fs::Permissions::from_mode(healed(rechecked_mode)),
+                        );
+                    }
+                }
+                return;
+            }
         };
         let Ok(current) = opened.metadata() else {
             return;
@@ -132,8 +172,8 @@ fn tighten_config_dir_mode(dir: &Path, named: &fs::Metadata) {
             return;
         }
         let current_mode = current.permissions().mode() & 0o777;
-        if current_mode & 0o077 != 0 {
-            let _ = opened.set_permissions(fs::Permissions::from_mode(current_mode & 0o700));
+        if healed(current_mode) != current_mode {
+            let _ = opened.set_permissions(fs::Permissions::from_mode(healed(current_mode)));
         }
     }
     #[cfg(not(unix))]
