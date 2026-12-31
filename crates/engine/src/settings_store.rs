@@ -11095,6 +11095,45 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A save lock an older build minted `0000` under an
+    /// extreme umask was left behind (its drop could not read
+    /// the token back), but it does not wedge later saves
+    /// forever and needs no mode healing: breaking a stale
+    /// lock is a removal, which needs write access to the
+    /// containing directory, not to the lock file itself, and
+    /// a still-fresh `0000` lock may be a live holder's, so
+    /// waiting out the stale threshold is the correct mutual
+    /// exclusion. Pin that a stale unreadable lock is broken,
+    /// the save lock is then held, and its drop removes it.
+    #[cfg(unix)]
+    #[test]
+    fn stale_unreadable_save_lock_is_broken_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_file("save-lock-stale-unreadable");
+        let lock_path = path.with_extension("json.lock");
+        fs::write(&lock_path, "leftover-token").unwrap();
+        // Age it past the stale threshold before stripping
+        // every owner bit, as the older build's mint left it.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let lock = acquire_settings_save_lock(&path);
+        assert!(lock.held, "stale 0000 save lock was not broken");
+        assert_eq!(lock.path, lock_path);
+        drop(lock);
+        assert!(
+            fs::symlink_metadata(&lock_path).is_err(),
+            "reacquired save lock left behind on drop"
+        );
+    }
+
     #[test]
     fn oversized_store_renamed_aside_on_save() {
         // An over-cap store (sync-duplicated into tens of MB) must

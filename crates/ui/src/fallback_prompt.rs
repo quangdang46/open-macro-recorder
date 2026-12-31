@@ -725,7 +725,12 @@ pub fn file_fallback_needed() -> bool {
 /// FIFO/device there must not park this failure path waiting for
 /// a reader. Only a regular file at the path itself is appended
 /// to; a fresh log is created exclusively and owner-only on Unix,
-/// like the JSON stores beside it.
+/// like the JSON stores beside it. A pre-existing regular log
+/// that lost its owner write bit (minted `0000`/`0400` by an
+/// older build under an extreme umask, or left read-only by a
+/// recursive chmod or backup restore) is healed back to `0600`
+/// before the append open, or that open would fail and every
+/// later record would be silently dropped forever.
 fn append_failure_log(path: &std::path::Path, line: &str) {
     if let Some(parent) = path.parent() {
         let _ = crate::config_dir::ensure_app_config_dir(parent);
@@ -744,6 +749,10 @@ fn append_failure_log(path: &std::path::Path, line: &str) {
         if md.nlink() > 1 {
             return;
         }
+    }
+    #[cfg(unix)]
+    if let Some(md) = &existing {
+        heal_unwritable_failure_log(path, md);
     }
     let oversized = existing.as_ref().is_some_and(|m| m.len() > 256 * 1024);
     let mut opts = std::fs::OpenOptions::new();
@@ -803,8 +812,12 @@ fn append_failure_log(path: &std::path::Path, line: &str) {
             }
         } else if mode & 0o077 != 0 {
             // A log an older build created group/world-readable
-            // is tightened before more records land in it. Any
-            // other existing mode is left untouched.
+            // is tightened before more records land in it. (An
+            // existing log with no owner write bit never reaches
+            // this open unhealed — see
+            // `heal_unwritable_failure_log`.) Any other existing
+            // mode that already lets appends land, such as
+            // write-only `0200`, is left untouched.
             let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
     }
@@ -812,6 +825,70 @@ fn append_failure_log(path: &std::path::Path, line: &str) {
         return;
     }
     let _ = writeln!(file, "{line}");
+}
+
+/// Restore owner read/write on a pre-existing failure log that
+/// lost its owner write bit, so [`append_failure_log`]'s append
+/// open can succeed at all. Only the exact entry the caller
+/// already judged a regular, single-link file is healed, only
+/// when the effective user owns it (another user's log in a
+/// shared directory is left alone), and only to exactly `0600`:
+/// owner read/write is restored and group/other are stripped in
+/// the same pass, so nothing is ever loosened — a `0444` log
+/// stops being world-readable as it becomes appendable again.
+/// A mode that already lets appends land (owner write present,
+/// even write-only `0200`) is untouched.
+///
+/// The chmod goes through an opened fd whose identity is
+/// re-checked against the named entry, opened `O_NOFOLLOW` so a
+/// swapped-in symlink is refused rather than followed, and
+/// `O_NONBLOCK` so a swapped-in FIFO cannot park this failure
+/// path. A log with no owner read bit (`0000`) cannot be opened
+/// even for that, so that one case chmods the named entry
+/// re-checked immediately before; a swapper would need write
+/// access to the containing directory, where they could already
+/// replace the log outright. Best-effort: a chmod failure leaves
+/// the append to fail as it did before, never a panic.
+#[cfg(unix)]
+fn heal_unwritable_failure_log(path: &std::path::Path, existing: &std::fs::Metadata) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if existing.uid() != euid || existing.permissions().mode() & 0o200 != 0 {
+        return;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    match opts.open(path) {
+        Ok(opened) => {
+            let Ok(current) = opened.metadata() else {
+                return;
+            };
+            if current.is_file()
+                && current.dev() == existing.dev()
+                && current.ino() == existing.ino()
+                && current.uid() == euid
+                && current.nlink() == 1
+                && current.permissions().mode() & 0o200 == 0
+            {
+                let _ = opened.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        Err(_) => {
+            if let Ok(rechecked) = std::fs::symlink_metadata(path) {
+                if rechecked.file_type().is_file()
+                    && rechecked.dev() == existing.dev()
+                    && rechecked.ino() == existing.ino()
+                    && rechecked.uid() == euid
+                    && rechecked.nlink() == 1
+                    && rechecked.permissions().mode() & 0o200 == 0
+                {
+                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
 }
 
 /// One log record: `ts=<unix-secs> mode=<n> title=<escaped>
@@ -1852,6 +1929,86 @@ mod tests {
             .success());
         symlink(&fifo, &log).unwrap();
         append_failure_log(&log, "must not land");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A log an older build minted under an extreme umask
+    /// (`0000`/`0400`), or left read-only by a recursive chmod
+    /// or backup restore (`0444`), cannot be reopened for
+    /// append by its owner: every later failure record was
+    /// silently dropped, forever, until the file was removed
+    /// by hand — the group/other tightening never fired
+    /// because it runs after the open that already failed.
+    /// Such a pre-existing regular log owned by the effective
+    /// user must be healed to exactly `0600` (owner read/write
+    /// restored, group/other never granted) and the record
+    /// must land. A write-only log is stricter but usable, so
+    /// it keeps its mode; a symlink or hard link to an
+    /// unwritable file is neither healed nor appended to.
+    #[cfg(unix)]
+    #[test]
+    fn failure_log_heals_preexisting_unwritable_mode() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-fallback-log-heal-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("fallback-prompt.log");
+        let mode_of = |path: &std::path::Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        for mode in [0o000u32, 0o400, 0o444] {
+            std::fs::write(&log, "old\n").unwrap();
+            std::fs::set_permissions(&log, std::fs::Permissions::from_mode(mode)).unwrap();
+            append_failure_log(&log, "new");
+            assert_eq!(mode_of(&log), 0o600, "pre-existing {mode:o} log not healed");
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                "old\nnew\n",
+                "pre-existing {mode:o} log record dropped"
+            );
+            std::fs::remove_file(&log).unwrap();
+        }
+
+        // Write-only: appends already land, so the stricter
+        // mode is preserved untouched.
+        std::fs::write(&log, "old\n").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o200)).unwrap();
+        append_failure_log(&log, "new");
+        assert_eq!(mode_of(&log), 0o200, "write-only log mode changed");
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "old\nnew\n");
+        std::fs::remove_file(&log).unwrap();
+
+        // Symlink to an unwritable user file: the target is
+        // neither healed through the link nor appended to.
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep me\n").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o400)).unwrap();
+        symlink(&victim, &log).unwrap();
+        append_failure_log(&log, "must not land");
+        assert_eq!(mode_of(&victim), 0o400, "symlink target healed");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me\n");
+        std::fs::remove_file(&log).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Hard link: the other name's file is not ours to heal
+        // or rewrite, even when it is unwritable.
+        let linked = dir.join("linked.txt");
+        std::fs::write(&linked, "keep me too\n").unwrap();
+        std::fs::hard_link(&linked, &log).unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o400)).unwrap();
+        append_failure_log(&log, "must not land");
+        assert_eq!(mode_of(&linked), 0o400, "hard-linked log healed");
+        assert_eq!(std::fs::read_to_string(&linked).unwrap(), "keep me too\n");
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

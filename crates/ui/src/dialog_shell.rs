@@ -11897,6 +11897,42 @@ mod tests {
         );
     }
 
+    /// Image-template dialogs (Find Image / IF Image Found): whether
+    /// a template image has been captured was conveyed only by the
+    /// picImage preview bitmap appearing in its frame — the preview
+    /// `Rectangle`/`Image` carried no accessible role/label at all,
+    /// so a screen reader user tabbing the dialog heard the two
+    /// "Capture..." buttons and the similarity spin but never
+    /// whether an image is set (the very state OK validation
+    /// rejects when missing). The preview frame must carry the
+    /// image role with a label naming the captured/none state, and
+    /// the inner bitmap must not surface as a second, unnamed image.
+    #[test]
+    fn image_preview_accessible_name_carries_captured_state() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "ui/dialogs/edit3_find_image.slint",
+            "ui/dialogs/edit3_if_image.slint",
+        ] {
+            let src = std::fs::read_to_string(dir.join(rel)).unwrap();
+            for needle in [
+                "accessible-role: image;",
+                "accessible-label: root.has-preview ? \"Image to search for, captured\" : \"Image to search for, none captured\";",
+                "accessible-role: none;",
+            ] {
+                assert!(
+                    src.contains(needle),
+                    "{rel}: image preview accessible semantics missing: {needle}"
+                );
+            }
+            assert_eq!(
+                src.matches("accessible-role: image;").count(),
+                1,
+                "{rel}: exactly one announced preview image"
+            );
+        }
+    }
+
     /// Main-surface accessible audit (residual of the combo batch):
     /// caption/toolbar/menu/palette/strip/launcher/command-list
     /// interactive elements had no accessible role/label/action at
