@@ -11134,6 +11134,41 @@ mod tests {
         );
     }
 
+    /// A leftover save lock whose mtime is in the future (clock
+    /// stepped back after a crash, a restored backup, a touched
+    /// file) must still be breakable: `mtime.elapsed()` errors
+    /// for a future mtime, and mapping that error to age zero
+    /// meant the lock never went stale — every save spun the
+    /// full deadline, proceeded unlocked, and left the file in
+    /// place for the next save to repeat the wait.
+    #[test]
+    fn future_mtime_save_lock_is_broken() {
+        let path = temp_file("save-lock-future-mtime");
+        let lock_path = path.with_extension("json.lock");
+        fs::write(&lock_path, "leftover-token").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+            )
+            .unwrap();
+
+        let started = Instant::now();
+        let lock = acquire_settings_save_lock(&path);
+        assert!(
+            lock.held,
+            "future-mtime save lock was not broken (waited {:?})",
+            started.elapsed()
+        );
+        drop(lock);
+        assert!(
+            fs::symlink_metadata(&lock_path).is_err(),
+            "reacquired save lock left behind on drop"
+        );
+    }
+
     #[test]
     fn oversized_store_renamed_aside_on_save() {
         // An over-cap store (sync-duplicated into tens of MB) must
