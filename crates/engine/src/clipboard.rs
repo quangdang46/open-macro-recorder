@@ -161,6 +161,21 @@ fn rearm_clipboard_read_warnings(host: &dyn PlatformHost) {
     host.forget_backend_warning_key(WARN_IF_TOO_LARGE);
 }
 
+/// A landed clipboard read whose text is an integer: re-arm
+/// the INCREMENT / REPEAT not-integer warnings. Those used
+/// to re-arm only on their own integer read parsing a value,
+/// so an IF CLIPBOARD read (or TYPE TEXT snapshot baseline)
+/// that provably saw a counter in between left a later
+/// non-integer skip latched silent. A landed non-integer
+/// read re-arms nothing, so a loop over non-integer contents
+/// still warns once per stretch.
+fn rearm_clipboard_not_integer_warnings(host: &dyn PlatformHost, text: &str) {
+    if parse_integer(text).is_some() {
+        host.forget_backend_warning_key(WARN_INCREMENT_NOT_INTEGER);
+        host.forget_backend_warning_key(WARN_REPEAT_NOT_INTEGER);
+    }
+}
+
 /// Opaque clipboard snapshot — implementation of the `object` returned by
 /// `ClipboardHelper.Snapshot()`. `Formats` wraps whatever
 /// `PlatformHost::clipboard_snapshot_formats` produced (the Windows backend
@@ -236,6 +251,12 @@ fn snapshot_all_capped_with_baseline(
     max_bytes: usize,
     baseline: Option<ClipboardTextRead>,
 ) -> ClipboardSnapshot {
+    // The baseline read landed before the snapshot: if it
+    // provably saw an integer clipboard, a later non-integer
+    // INCREMENT/REPEAT skip is a new stretch and warns again.
+    if let Some(ClipboardTextRead::Text(Some(text))) = &baseline {
+        rearm_clipboard_not_integer_warnings(host, text);
+    }
     // Text-channel fallback shared by the degraded snapshots:
     // the text alone may fit/read even when the formats together
     // do not (the same text duplicated across formats, a large
@@ -244,7 +265,12 @@ fn snapshot_all_capped_with_baseline(
         Some(ClipboardTextRead::Text(text)) => text.clone(),
         Some(ClipboardTextRead::TooLarge) => None,
         None => match host.clipboard_get_text_capped(max_bytes) {
-            ClipboardTextRead::Text(text) => text,
+            ClipboardTextRead::Text(text) => {
+                if let Some(text) = &text {
+                    rearm_clipboard_not_integer_warnings(host, text);
+                }
+                text
+            }
             ClipboardTextRead::TooLarge => None,
         },
     };
@@ -257,7 +283,11 @@ fn snapshot_all_capped_with_baseline(
             fallback_text: fallback_text(host),
         },
         ClipboardFormatsSnapshot::Unsupported => {
-            match baseline.unwrap_or_else(|| host.clipboard_get_text_capped(max_bytes)) {
+            let read = baseline.unwrap_or_else(|| host.clipboard_get_text_capped(max_bytes));
+            if let ClipboardTextRead::Text(Some(text)) = &read {
+                rearm_clipboard_not_integer_warnings(host, text);
+            }
+            match read {
                 // Text-only backend, but the clipboard provably
                 // holds non-text content (an image beside or
                 // instead of the text — image-only reads as
@@ -1904,6 +1934,12 @@ pub(crate) fn clipboard_matches_stoppable(
                 // again. `Text(None)` is a failed read, not
                 // evidence either recovered.
                 rearm_clipboard_read_warnings(host);
+                if let Some(text) = &text {
+                    // A landed integer clipboard also ends any
+                    // not-integer stretch: a later INCREMENT /
+                    // REPEAT skip warns again.
+                    rearm_clipboard_not_integer_warnings(host, text);
+                }
             } else if !stopped() {
                 host.queue_backend_warning(
                     WARN_IF_READ_FAILED,
@@ -3470,6 +3506,72 @@ mod tests {
             None,
         );
         assert_eq!(keys(&host), vec!["type-text-clipboard-restore-failed"]);
+    }
+
+    #[test]
+    fn clipboard_not_integer_warnings_rearm_on_landed_integer_reads() {
+        // The not-integer warnings re-armed only when
+        // INCREMENT/REPEAT's own integer read parsed a value.
+        // A landed IF CLIPBOARD read (or TYPE TEXT snapshot
+        // baseline) that provably saw an integer clipboard in
+        // between did not re-arm them, so the next non-integer
+        // skip stayed latched silent even though the clipboard
+        // had held a counter again since the first warning.
+        let keys = |host: &MockHost| host.warnings().into_iter().map(|w| w.0).collect::<Vec<_>>();
+
+        // IF CLIPBOARD landing on an integer re-arms both
+        // not-integer keys (REPEAT queues its key the same
+        // way); landing on non-integer text does not, so a
+        // loop over non-integer contents still warns once.
+        let host = MockHost::new(false).with_text("abc");
+        assert!(!increment_clipboard(1, &host));
+        host.queue_backend_warning(WARN_REPEAT_NOT_INTEGER, "repeat".to_string());
+        host.queue_backend_warning(WARN_REPEAT_NOT_INTEGER, "repeat".to_string());
+        assert_eq!(
+            keys(&host),
+            vec![WARN_INCREMENT_NOT_INTEGER, WARN_REPEAT_NOT_INTEGER]
+        );
+        *host.text.lock().unwrap() = "41".to_string();
+        assert!(clipboard_matches(&host, "41", ClipboardCompareType::Equals));
+        *host.text.lock().unwrap() = "xyz".to_string();
+        assert!(!increment_clipboard(1, &host));
+        host.queue_backend_warning(WARN_REPEAT_NOT_INTEGER, "repeat".to_string());
+        assert_eq!(
+            keys(&host),
+            vec![
+                WARN_INCREMENT_NOT_INTEGER,
+                WARN_REPEAT_NOT_INTEGER,
+                WARN_INCREMENT_NOT_INTEGER,
+                WARN_REPEAT_NOT_INTEGER,
+            ]
+        );
+        *host.text.lock().unwrap() = "hello".to_string();
+        assert!(clipboard_matches(
+            &host,
+            "hell",
+            ClipboardCompareType::Contains
+        ));
+        *host.text.lock().unwrap() = "xyz".to_string();
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(keys(&host).len(), 4, "warnings {:?}", host.warnings());
+
+        // A TYPE TEXT snapshot baseline landing on an integer
+        // re-arms likewise; a non-integer baseline does not.
+        let host = MockHost::new(false).with_text("abc");
+        assert!(!increment_clipboard(1, &host));
+        *host.text.lock().unwrap() = "41".to_string();
+        let _ = snapshot_with_baseline(&host);
+        *host.text.lock().unwrap() = "xyz".to_string();
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(
+            keys(&host),
+            vec![WARN_INCREMENT_NOT_INTEGER, WARN_INCREMENT_NOT_INTEGER]
+        );
+        *host.text.lock().unwrap() = "hello".to_string();
+        let _ = snapshot_with_baseline(&host);
+        *host.text.lock().unwrap() = "xyz".to_string();
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(keys(&host).len(), 2, "warnings {:?}", host.warnings());
     }
 
     #[test]
