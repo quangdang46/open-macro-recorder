@@ -11942,6 +11942,30 @@ mod tests {
         );
     }
 
+    /// Edit-dialog instruction line: every edit dialog sets
+    /// `title-text` (the explanation at the top, e.g. REPEAT's
+    /// block instructions or TYPE TEXT's what-it-does line), but
+    /// `lblTitle` in the shared base was plain `Text` with no
+    /// accessible role/label, so a screen reader heard the fields
+    /// and buttons yet never the instructions that own no control
+    /// (unlike the Settings notes / prompt / trial body text).
+    /// The base must announce the line itself, bound to
+    /// `title-text` so each dialog's own text is read.
+    #[test]
+    fn edit_dialog_instruction_line_carries_accessible_name() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base = std::fs::read_to_string(dir.join("ui/edit_dialog_base.slint")).unwrap();
+        assert_eq!(
+            base.matches("accessible-role: text;").count(),
+            1,
+            "lblTitle needs exactly one text role in the shared base"
+        );
+        assert!(
+            base.contains("accessible-label: root.title-text;"),
+            "lblTitle accessible label must be bound to title-text"
+        );
+    }
+
     /// Image-template dialogs (Find Image / IF Image Found): whether
     /// a template image has been captured was conveyed only by the
     /// picImage preview bitmap appearing in its frame — the preview

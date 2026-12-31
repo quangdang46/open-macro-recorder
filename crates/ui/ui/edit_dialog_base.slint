@@ -2556,6 +2556,11 @@ export component EditDialogBase inherits DialogWindow {
         x: 12px;
         y: 9px;
         text: root.title-text;
+        // The instruction line owns no control, so announce it
+        // itself (Settings-note idiom); field captions already
+        // ride on each control's field-label.
+        accessible-role: text;
+        accessible-label: root.title-text;
         color: root.caption-high-contrast ? root.client-hc-face-text : #000000;
     }
 
