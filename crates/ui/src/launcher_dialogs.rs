@@ -1566,7 +1566,7 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
             Err(e) => Err(e),
         };
     }
-    std::fs::create_dir_all(&dir)?;
+    openrecorder_app::ensure_shared_dir(&dir)?;
     let exe = std::env::current_exe()?;
     // XML text-node escaping — `&` first so the entities aren't
     // double-escaped; `"`/`'` are legal unescaped in text but quoting
@@ -2005,12 +2005,12 @@ fn apply_auto_start_linux_in_with_restriction(
     }
     let icon = icon_path.as_deref().filter(|icon| {
         icon.parent()
-            .map(std::fs::create_dir_all)
+            .map(openrecorder_app::ensure_shared_dir)
             .transpose()
             .and_then(|_| openrecorder_engine::write_file_atomic(icon, EMBEDDED_LAUNCHER_ICON_PNG))
             .is_ok()
     });
-    std::fs::create_dir_all(dir)?;
+    openrecorder_app::ensure_shared_dir(dir)?;
     // Atomic replace: a torn entry silently disables autostart.
     openrecorder_engine::write_file_atomic(
         &path,
@@ -6736,6 +6736,105 @@ mod tests {
         // disable when absent is not an error
         apply_auto_start_linux_in(&dir, Some(&data_dir), exe, false).unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Child half of
+    /// [`linux_autostart_survives_extreme_umask`]: runs only when
+    /// the parent test re-execs this binary with the root
+    /// directory and umask in the environment (umask is
+    /// process-wide, so setting it in-process would race the
+    /// parallel tests).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extreme_umask_autostart_child() {
+        let (Ok(root), Ok(mask)) = (
+            std::env::var("OMR_UI_AUTOSTART_UMASK_CHILD_DIR"),
+            std::env::var("OMR_UI_AUTOSTART_UMASK_CHILD_MASK"),
+        ) else {
+            return;
+        };
+        extern "C" {
+            fn umask(mask: u32) -> u32;
+        }
+        let mask = u32::from_str_radix(&mask, 8).unwrap();
+        // SAFETY: umask has no preconditions; this process runs
+        // only this test (the parent passes `--exact`).
+        unsafe { umask(mask) };
+        let root = Path::new(&root);
+        apply_auto_start_linux_in(
+            &root.join("config").join("autostart"),
+            Some(&root.join("data")),
+            Path::new("/usr/bin/openrecorder-launcher"),
+            true,
+        )
+        .unwrap();
+    }
+
+    /// The shared dirs autostart creates (the XDG `autostart`
+    /// dir and the icon theme chain under the data home) used
+    /// plain `create_dir_all`: under an extreme umask (`0777`,
+    /// or `0277` stripping owner write) they were minted
+    /// `0000`/`0500`, the entry write failed (the best-effort
+    /// icon silently skipped), and every later launch kept
+    /// failing the same way — `create_dir_all` no-ops on the
+    /// existing unwritable dirs even once the umask is sane
+    /// again, so autostart stayed broken until the user
+    /// chmod-ed by hand. A directory autostart creates must
+    /// land with owner `rwx` restored, its group/other bits
+    /// exactly as the umask left them (mask `0200` keeps
+    /// `0777`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_autostart_survives_extreme_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = temp_dir("autostart-extreme-umask");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for mask in [0o777u32, 0o277, 0o200] {
+            let case = root.join(format!("mask-{mask:o}"));
+            fs::create_dir_all(&case).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "launcher_dialogs::tests::extreme_umask_autostart_child",
+                    "--nocapture",
+                ])
+                .env("OMR_UI_AUTOSTART_UMASK_CHILD_DIR", &case)
+                .env("OMR_UI_AUTOSTART_UMASK_CHILD_MASK", format!("{mask:o}"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "autostart under umask {mask:o} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let data = case.join("data");
+            let created = [
+                case.join("config"),
+                case.join("config/autostart"),
+                data.clone(),
+                data.join("icons"),
+                data.join("icons/hicolor"),
+                data.join("icons/hicolor/128x128"),
+                data.join("icons/hicolor/128x128/apps"),
+            ];
+            for dir in &created {
+                assert_eq!(
+                    mode(dir),
+                    (0o777 & !mask) | 0o700,
+                    "created dir {} under umask {mask:o}",
+                    dir.display()
+                );
+            }
+            assert!(case
+                .join("config/autostart")
+                .join(AUTOSTART_DESKTOP_FILE)
+                .exists());
+            assert!(
+                data.join(AUTOSTART_ICON_REL_PATH).exists(),
+                "icon under {mask:o}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Disabling autostart in GNOME keeps the entry file and flips
