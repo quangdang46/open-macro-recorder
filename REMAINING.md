@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  8bd50fb2, targeted green `-j1` flock on merged head:
+  engine write_file_atomic 14/0, ui accessible 16/0,
+  ui guarded_write 7/0; both fail-first): a first macro
+  save staged its tmp at `0666 & umask` with no heal in
+  both the engine atomic writer and the UI guarded
+  writer, so under extreme umask (0777/0277) the landed
+  .mcr was 0000/0400 and the owner could not reopen or
+  re-save it although save reported success; the
+  fresh-destination branch now restores owner 0600 bits
+  through the open tmp handle (group/other as the umask
+  allowed, existing-file and fresh-copy modes unchanged,
+  no symlink chmod). The Trial dialog headline was the
+  only carrier of trial state (days remaining, expired,
+  serial invalid for this version) but all three variants
+  were plain Text with no accessible role/label, so a
+  screen-reader user heard only a disabled Evaluate with
+  no reason; headlines now carry accessible-role text
+  with their own text as label. Residuals: plain
+  create_dir_all for shared XDG/LaunchAgents/autostart
+  dirs under extreme umask, other plain-Text headlines
+  (About, exception, playback status), real AT/dotnet
+  and Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   a7abe586, targeted green `-j1` flock on merged head:
   engine csharp_runner 73/0, ui playback_strip/main_surfaces
   2/0; both fail-first): RUN CSHARP project files were
