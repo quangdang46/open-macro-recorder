@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  3ecc6a11, targeted green `-j1` flock on merged head:
+  engine readability_probe 1/0, ui live_region 2/0
+  Xvfb; engine fail-first with a real FIFO hang):
+  settings save readability probe judged the existing
+  store regular from metadata then did a plain blocking
+  open, so a FIFO swapped in between parked the save
+  (usually on the UI thread) forever; the probe now
+  opens O_NONBLOCK and judges the opened fd regular
+  before reading, refusing with the existing error and
+  leaving the FIFO in place. Launcher playback start
+  via global hotkey flipped the row name to
+  "<hotkey>, playing" with nothing announced (and rows
+  are rebuilt wholesale, so a live region on the row
+  would be missed); one persistent polite live region
+  now announces "<hotkey>, playing" on start, silent
+  on finish, main caption/update/trial audited and
+  pinned non-live. Residuals: launcher hidden to tray
+  cannot announce (strip remains), real AT and
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   7f0e0015, targeted green `-j1` flock on merged head:
   app capped_ 3/0, ui accessible 29/0 Xvfb; UI
   fail-first, app test authored pre-fix but its red run
