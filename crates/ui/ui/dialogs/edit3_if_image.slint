@@ -110,6 +110,12 @@ export component EditIfImageForm inherits EditDialogBase {
     // picImage @15,75 150x88 — always visible (BorderStyle.FixedSingle);
     // the Image child only renders when a bitmap was captured.
     Rectangle {
+        // Whether a template image is captured is otherwise only
+        // visible as the bitmap appearing in this frame; name the
+        // state for assistive tech (inner Image stays unannounced
+        // so it does not surface as a second, unnamed image).
+        accessible-role: image;
+        accessible-label: root.has-preview ? "Image to search for, captured" : "Image to search for, none captured";
         x: 15px;
         y: 75px;
         width: 150px;
@@ -121,6 +127,7 @@ export component EditIfImageForm inherits EditDialogBase {
         background: root.chrome-high-contrast ? root.chrome-client-hc-face : #f0f0f0;
 
         if root.has-preview : Image {
+            accessible-role: none;
             width: 100%;
             height: 100%;
             source: root.preview-image;
