@@ -83,6 +83,10 @@ export component EditCloseWindowForm inherits EditDialogBase {
         // the text width, so no fixed width (kept 26px = 2 lines).
         height: 26px;
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
+        // Wildcard semantics are in no control's field-label;
+        // announce the note itself (Settings-note idiom).
+        accessible-role: text;
+        accessible-label: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
         color: root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #696969;
     }
 

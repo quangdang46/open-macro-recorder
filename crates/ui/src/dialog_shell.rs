@@ -11146,6 +11146,37 @@ mod tests {
         );
     }
 
+    /// The wildcard-pattern NOTE in the window/process/file match
+    /// dialogs explains `*`/`?` pattern semantics that no control's
+    /// field-label carries ("Window title", "Process name", ...), so
+    /// the note itself must be accessible text in every dialog that
+    /// shows it, not plain Text a screen reader never hears.
+    #[test]
+    fn wildcard_pattern_notes_are_accessible_text() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dialogs");
+        const NOTE: &str = "NOTE: You can use asterisks (*) and question marks (?) as wildcard\\ncharacters to specify a PATTERN rather than the exact match.";
+        let mut found = 0usize;
+        for entry in std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.extension().is_none_or(|x| x != "slint") {
+                continue;
+            }
+            let slint = std::fs::read_to_string(&path).unwrap();
+            if !slint.contains(&format!("text: \"{NOTE}\";")) {
+                continue;
+            }
+            found += 1;
+            let name = path.file_name().unwrap().to_string_lossy();
+            assert!(
+                slint.contains(&format!(
+                    "accessible-role: text;\n        accessible-label: \"{NOTE}\";"
+                )),
+                "{name}: wildcard NOTE must be accessible text"
+            );
+        }
+        assert_eq!(found, 9, "expected 9 dialogs with the wildcard NOTE");
+    }
+
     /// Combo dropdown rows (internal EditableCombo list + external
     /// ComboPopup overlay) must expose list/list-item semantics: role,
     /// item text as label, position/count, selectable + selected state
