@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  a7f8d127, targeted green `-j1` flock on merged head:
+  ui wait_user 6/0 Xvfb, app prompt_label 2/0; ui slice
+  fail-first): the WAIT FOR USER dialog only rejected an
+  empty resume chord when switching into hotkey mode, so
+  a stored Win-key (91/92) or past-byte-range VK shown as
+  "None" could be saved armed yet playback skips the
+  wait entirely; enabling hotkey mode now requires an
+  armable VK, while a stored hotkey-mode command with
+  such a chord stays saveable for unrelated edits. The
+  engine/app slice found no user-facing bug in its
+  audited surfaces (dead candidates recorded in the run
+  log) and pinned the compiled-runner prompt-label
+  elision head/tail budgeting exactly (CRLF preserved,
+  no head/tail overlap). Residuals: modifier-only VKs
+  stay armable by design, compile-CLI quoted-whitespace
+  filename ambiguity left alone, real AT and
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   647479f7, targeted green `-j1` flock on merged head:
   engine save_lock 7/0, ui settings-notes/launcher-footer
   accessible 1/0 Xvfb; both fail-first): a leftover
