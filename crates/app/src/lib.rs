@@ -274,7 +274,7 @@ const PAYLOAD_LEN_SIZE: usize = 8;
 /// debug), so the bound sits well above any real build while still
 /// stopping an endless stream from being read into RAM without limit
 /// (a device such as `/dev/zero` is rejected before the read — see
-/// [`reject_non_regular_except_fifo`]).
+/// [`open_capped_input`]).
 pub const MAX_RUNNER_TEMPLATE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Largest compiled exe [`compile_commands`] will emit: a runner
@@ -327,12 +327,28 @@ fn file_too_large(path: &Path, what: &str, cap: u64, known_len: Option<u64>) -> 
     )
 }
 
-/// Fail fast on a path that is neither a regular file nor a FIFO:
-/// a device (`/dev/zero`, a terminal, a symlink repointed at either),
-/// a socket or a directory would otherwise stream without end, wait
-/// for terminal input, or fail with a bare OS read error — after the
-/// cap-sized read in the `/dev/zero` case. A missing path (or dangling
-/// symlink) falls through so its error stays the OS "not found".
+/// What a capped CLI input probed as before the open. The opened
+/// file must still be the same kind (see [`open_capped_input`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CappedInputKind {
+    Regular,
+    Fifo,
+}
+
+fn not_regular_input(path: &Path, what: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("{what} is not a regular file: {}", bounded_path_line(path)),
+    )
+}
+
+/// Probe a capped CLI input's kind, failing fast on a path that is
+/// neither a regular file nor a FIFO: a device (`/dev/zero`, a
+/// terminal, a symlink repointed at either), a socket or a directory
+/// would otherwise stream without end, wait for terminal input, or
+/// fail with a bare OS read error — after the cap-sized read in the
+/// `/dev/zero` case. A missing path (or dangling symlink) probes as
+/// `None` so its error stays the OS "not found" from the open.
 ///
 /// FIFOs are the one deliberate exception, unlike the engine text
 /// reader the GUI/launcher paths use: the CLI byte readers are how
@@ -341,27 +357,95 @@ fn file_too_large(path: &Path, what: &str, cap: u64, known_len: Option<u64>) -> 
 /// bounds the stream). `/dev/stdin` therefore keeps working when
 /// stdin is a pipe or a redirected regular file, and fails fast when
 /// it is a terminal. The metadata probe itself never blocks on a
-/// FIFO/device/socket. A path swapped for a non-regular file between
-/// the probe and the open is not covered (the same residual the
-/// engine and store readers carry); the cap still bounds that read.
-fn reject_non_regular_except_fifo(path: &Path, what: &str) -> std::io::Result<()> {
+/// FIFO/device/socket.
+fn probe_capped_input_kind(path: &Path, what: &str) -> std::io::Result<Option<CappedInputKind>> {
     if let Ok(md) = std::fs::metadata(path) {
         if md.is_file() {
-            return Ok(());
+            return Ok(Some(CappedInputKind::Regular));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileTypeExt as _;
             if md.file_type().is_fifo() {
-                return Ok(());
+                return Ok(Some(CappedInputKind::Fifo));
             }
         }
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{what} is not a regular file: {}", bounded_path_line(path)),
-        ));
+        return Err(not_regular_input(path, what));
     }
-    Ok(())
+    Ok(None)
+}
+
+/// Open a capped CLI input, judging the OPENED file against the
+/// probed kind before any byte is read. The probe alone left a swap
+/// window: a regular file replaced by a FIFO between probe and open
+/// parked the plain blocking `open` until a writer appeared (the
+/// byte cap never got to bound anything), and one replaced by a
+/// character device parked the read on terminal input. So a probed
+/// regular (or unprobeable) path opens `O_NONBLOCK` — a swapped-in
+/// FIFO/device cannot park the open — and must still be a regular
+/// file once opened; only a probed FIFO keeps the blocking open
+/// that waits for its writer, and it too must still be a FIFO once
+/// opened, so a device swapped in behind it is rejected before the
+/// read. On Windows the opened handle is judged by `GetFileType`
+/// instead (see [`ensure_opened_disk_or_pipe`]).
+fn open_capped_input(path: &Path, what: &str) -> std::io::Result<std::fs::File> {
+    let probed = probe_capped_input_kind(path, what)?;
+    open_capped_input_judged(path, what, probed)
+}
+
+/// [`open_capped_input`] with the probed kind supplied — the seam
+/// its swap test uses to model a path replaced after the probe.
+fn open_capped_input_judged(
+    path: &Path,
+    what: &str,
+    probed: Option<CappedInputKind>,
+) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `O_NONBLOCK`: Linux/Android spell it 0o4000, the BSDs and
+        // macOS 0x0004. A probed FIFO is exempt — its blocking open
+        // is the wait-for-writer the piped-macro path relies on, and
+        // clearing the flag after a non-blocking open would not
+        // restore it (a read with no writer yet reports EOF).
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NONBLOCK: i32 = 0x0004;
+        if probed != Some(CappedInputKind::Fifo) {
+            opts.custom_flags(O_NONBLOCK);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = probed;
+    let file = opts.open(path)?;
+    ensure_opened_disk_or_pipe(&file, path, what)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        let md = file.metadata()?;
+        let opened = if md.is_file() {
+            Some(CappedInputKind::Regular)
+        } else if md.file_type().is_fifo() {
+            Some(CappedInputKind::Fifo)
+        } else {
+            None
+        };
+        // Same kind as probed, or a regular file that appeared
+        // after an unprobeable path: anything else was swapped in
+        // behind the probe and must not be read (or waited on).
+        let accepted = match (probed, opened) {
+            (Some(p), Some(o)) => p == o,
+            (None, Some(CappedInputKind::Regular)) => true,
+            _ => false,
+        };
+        if !accepted {
+            return Err(not_regular_input(path, what));
+        }
+    }
+    Ok(file)
 }
 
 /// Win32 `FILE_TYPE_*` classification for the CLI byte readers:
@@ -389,7 +473,7 @@ fn windows_file_type_is_disk_or_pipe(file_type: u32) -> bool {
 /// Fail fast when an opened CLI input is a Windows character
 /// device or of unknown type (see
 /// [`windows_file_type_is_disk_or_pipe`]): the path-metadata
-/// probe in [`reject_non_regular_except_fifo`] cannot see the
+/// probe in [`open_capped_input`] cannot see the
 /// difference, since `std` calls devices `is_file()` there.
 /// Opening a device/pipe itself does not park (a busy pipe
 /// fails the open), so judging the handle before the first
@@ -435,12 +519,10 @@ fn ensure_opened_disk_or_pipe(
 /// Oversize input is an error, never a silent truncation — playing or
 /// compiling only the head of a macro would run the wrong commands.
 /// Devices, sockets and directories fail fast before the open (see
-/// [`reject_non_regular_except_fifo`]).
+/// [`open_capped_input`]).
 fn read_bytes_capped(path: &Path, what: &str, cap: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
-    reject_non_regular_except_fifo(path, what)?;
-    let file = std::fs::File::open(path)?;
-    ensure_opened_disk_or_pipe(&file, path, what)?;
+    let file = open_capped_input(path, what)?;
     if let Ok(meta) = file.metadata() {
         if meta.is_file() && meta.len() > cap {
             return Err(file_too_large(path, what, cap, Some(meta.len())));
@@ -498,9 +580,7 @@ fn read_payload_bytes_capped(
     // Same fail-fast as `read_bytes_capped`, before the sniff read:
     // a device/socket/directory must not be read (or waited on) at
     // all; a FIFO macro still streams under the caps below.
-    reject_non_regular_except_fifo(path, "macro file")?;
-    let mut file = std::fs::File::open(path)?;
-    ensure_opened_disk_or_pipe(&file, path, "macro file")?;
+    let mut file = open_capped_input(path, "macro file")?;
     // Sniff the executable magic first so the applicable cap is known
     // before the body is read (a regular file over its cap then fails
     // from metadata, unread). A short read at EOF just means a file
@@ -5474,6 +5554,61 @@ mod tests {
         let err = read_macro_bytes_capped(&fifo, 1024).unwrap_err();
         assert!(err.to_string().contains("too large"), "{err}");
         writer.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A path swapped between the metadata probe and the open must
+    /// not park the CLI readers: a regular file replaced by a FIFO
+    /// with no writer blocked the plain `File::open` forever (the
+    /// byte cap never got a chance to bound anything), and one
+    /// replaced by a character device parked the read on terminal
+    /// input. The probed kind is injected here to model the swap
+    /// deterministically — in production it comes from the probe
+    /// immediately before the open.
+    #[cfg(unix)]
+    #[test]
+    fn capped_input_open_rejects_kind_swapped_after_probe() {
+        let dir = std::env::temp_dir().join(format!("or_capped_swap_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("macro.mcr");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+
+        // Probed regular, opened FIFO (no writer): reject promptly
+        // instead of blocking in `open` until a writer appears.
+        let err = open_capped_input_judged(&fifo, "macro file", Some(CappedInputKind::Regular))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        // Probe could not judge (path appeared after it): a FIFO is
+        // still not waved through — only a probed FIFO may stream.
+        let err = open_capped_input_judged(&fifo, "macro file", None).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        // Probed FIFO, opened character device: reject before any
+        // read can park on terminal/device input.
+        let err = open_capped_input_judged(
+            Path::new("/dev/zero"),
+            "macro file",
+            Some(CappedInputKind::Fifo),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        // Probed regular, opened regular: the ordinary path, and a
+        // missing path keeps the OS not-found error.
+        let real = dir.join("real.mcr");
+        std::fs::write(&real, "DELAY : 1\n").unwrap();
+        assert!(
+            open_capped_input_judged(&real, "macro file", Some(CappedInputKind::Regular)).is_ok()
+        );
+        assert!(open_capped_input_judged(&real, "macro file", None).is_ok());
+        let err =
+            open_capped_input_judged(&dir.join("missing.mcr"), "macro file", None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
