@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  c009c081, targeted green `-j1` flock on merged head:
+  engine process 44/0, ui accessible 27/0; both
+  fail-first): WAIT FOR PROCESS polls only gated the
+  warning on the stop flag while enumeration/matching
+  ran to completion (Linux GUI scanned all of /proc,
+  Windows/macOS GUI and headless on all OSes used the
+  unchecked form), so stop looked dead mid-poll on
+  large process lists; the shared matcher now polls
+  stop per candidate in all three passes and every
+  backend/headless leg uses the stoppable enumeration,
+  abandoning with no verdict, panic or warning
+  (Windows/macOS cross-check green, not run on real
+  machines). Seven remaining plain notes in edit
+  dialogs (Mouse F2/F3 capture hint, timeout
+  0=infinite in WaitForUser/WaitForWindow/WaitProcess,
+  Find/IF Image large-image performance warning, RUN
+  CSHARP Program-class IMPORTANT) were plain Text a
+  screen reader never heard; they now carry accessible
+  text role + label, visual unchanged. Residuals:
+  plain instruction Text in misc dialogs (Schedule,
+  ColorPicker, image overlay, Welcome, Exception —
+  check for double-announce first), RUN CSHARP
+  temp-tree cleanup O(tree), real AT and
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   cceb24f7, targeted green `-j1` flock on merged head:
   engine process_match/checked_playback_stoppable/
   commands_if 66/0, ui accessible 26/0 Xvfb; both
