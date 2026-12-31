@@ -11028,9 +11028,9 @@ mod tests {
     /// DlgEdit/EditableCombo/WinSpinInt/WinDateTimePicker/WinTrackBar/
     /// HotkeyControl usage in ui/dialogs wires `field-label` from its
     /// adjacent label text, so a screen reader never lands on an
-    /// unnamed field. Sole residual: EditTypeTextForm's editor has no
-    /// adjacent label in the original (only the dialog description),
-    /// so it stays unwired rather than inventing a name.
+    /// unnamed field. EditTypeTextForm's editor has no adjacent label
+    /// in the original, so it is named from the dialog description
+    /// ("text ... will type it during playback").
     #[test]
     fn dialog_fields_carry_accessible_labels() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
@@ -11091,11 +11091,7 @@ mod tests {
                 if lines[i..=end].iter().any(|l| l.contains("field-label:")) {
                     wired += 1;
                 } else {
-                    assert_eq!(
-                        name, "edit2_type_text.slint",
-                        "{name}: {comp} usage at line {} has no field-label",
-                        i + 1
-                    );
+                    panic!("{name}: {comp} usage at line {} has no field-label", i + 1);
                 }
             }
         }
@@ -11115,6 +11111,38 @@ mod tests {
         assert!(
             hotkey.contains("accessible-label: root.field-label"),
             "HotkeyControl must forward field-label"
+        );
+    }
+
+    /// The Mouse dialog's two "?" help links explain different things
+    /// (offset-to-previous vs randomize), so they must not both
+    /// announce a bare "Help": QuestionLink takes an `accessible-name`
+    /// override (DlgButton pattern, empty keeps "Help") and each Mouse
+    /// usage names its topic. The TYPE TEXT editor likewise carries
+    /// its description-derived field-label.
+    #[test]
+    fn mouse_help_links_and_type_text_editor_carry_distinct_names() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let base = std::fs::read_to_string(ui.join("edit_dialog_base.slint")).unwrap();
+        assert!(
+            base.contains(
+                "accessible-label: root.accessible-name != \"\" ? root.accessible-name : \"Help\";"
+            ),
+            "QuestionLink must forward accessible-name, defaulting to Help"
+        );
+        let mouse =
+            std::fs::read_to_string(ui.join("dialogs/edit1_mouse.slint")).unwrap();
+        for name in [
+            "accessible-name: \"Help: offset to previous mouse position\";",
+            "accessible-name: \"Help: randomize coordinates\";",
+        ] {
+            assert!(mouse.contains(name), "mouse dialog missing {name}");
+        }
+        let type_text =
+            std::fs::read_to_string(ui.join("dialogs/edit2_type_text.slint")).unwrap();
+        assert!(
+            type_text.contains("field-label: \"Text to type during playback\";"),
+            "TYPE TEXT editor must be named for assistive tech"
         );
     }
 
