@@ -398,6 +398,7 @@ pub fn color_picker_poll(form: &ColorPickerForm, host: &dyn PlatformHost) {
         form.set_cursor_x(p.x.to_string().into());
         form.set_cursor_y(p.y.to_string().into());
         form.set_sampled_color(swatch_color(p.color));
+        form.set_sampled_rgb(format_color_hex(p.color).into());
     }
 }
 
@@ -412,6 +413,7 @@ pub fn color_picker_confirm(
     form.set_cursor_x(p.x.to_string().into());
     form.set_cursor_y(p.y.to_string().into());
     form.set_sampled_color(swatch_color(p.color));
+    form.set_sampled_rgb(format_color_hex(p.color).into());
     form.set_last_x(p.x);
     form.set_last_y(p.y);
     form.set_last_rgb(p.color as i32);

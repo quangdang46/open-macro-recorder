@@ -56,6 +56,12 @@ export component ColorPickerForm inherits DialogWindow {
     in-out property <string> cursor-x: "";
     in-out property <string> cursor-y: "";
     in-out property <color> sampled-color: #ffffff;
+    // Hex text (`format_color_hex`) of the sampled colour, pushed by
+    // the Rust sampler beside `sampled-color` — the swatch background
+    // is the only other carrier, so without this a screen reader
+    // user hears the coordinates but not the colour F2 will pick.
+    // Empty until the first successful sample.
+    in-out property <string> sampled-rgb: "";
     // `ColorPickerForm_KeyUp` — F2 confirms on key RELEASE (KeyCode 113),
     // sampling cursor pos/pixel at that moment; Escape is ignored.
     in-out property <bool> f2-down: false;
@@ -156,7 +162,7 @@ export component ColorPickerForm inherits DialogWindow {
         height: 60px;
         accessible-role: text;
         accessible-label: "Color under mouse";
-        accessible-value: "X " + root.cursor-x + ", Y " + root.cursor-y;
+        accessible-value: (root.sampled-rgb != "" ? "RGB " + root.sampled-rgb + ", " : "") + "X " + root.cursor-x + ", Y " + root.cursor-y;
         accessible-description: "Press F2 when done";
         background: root.sampled-color;
         border-width: 1px;

@@ -11499,6 +11499,39 @@ mod tests {
         );
     }
 
+    /// Color picker: the sampled colour is conveyed only by the
+    /// swatch background, but its accessible value was just the
+    /// cursor coordinates — a screen reader user pressing F2 could
+    /// not tell which RGB value would land in the macro. The hex
+    /// text (same `format_color_hex` spelling the RGB field gets)
+    /// must ride in the accessible value ahead of the coordinates,
+    /// and stay absent before the first sample.
+    #[test]
+    fn color_picker_accessible_value_carries_sampled_rgb() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let picker =
+            std::fs::read_to_string(dir.join("ui/dialogs/misc_color_picker.slint")).unwrap();
+        assert!(
+            picker.contains("in-out property <string> sampled-rgb: \"\";")
+                && picker.contains(
+                    "accessible-value: (root.sampled-rgb != \"\" \
+                     ? \"RGB \" + root.sampled-rgb + \", \" : \"\") \
+                     + \"X \" + root.cursor-x + \", Y \" + root.cursor-y;"
+                ),
+            "color picker accessible value must carry the sampled RGB hex"
+        );
+        // Both the 100ms poll and the F2 confirm refresh the readout,
+        // so both must push the hex text alongside the swatch colour.
+        let edit3 = std::fs::read_to_string(dir.join("src/dialogs_edit3.rs")).unwrap();
+        assert_eq!(
+            edit3
+                .matches("form.set_sampled_rgb(format_color_hex(p.color).into());")
+                .count(),
+            2,
+            "poll and confirm must both update sampled-rgb"
+        );
+    }
+
     /// Main-surface accessible audit (residual of the combo batch):
     /// caption/toolbar/menu/palette/strip/launcher/command-list
     /// interactive elements had no accessible role/label/action at
