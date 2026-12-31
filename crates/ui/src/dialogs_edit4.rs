@@ -8354,7 +8354,10 @@ mod tests {
             // spelling all fail there. They used to save here
             // and only fail at playback.
             "https://[example.com]/",
+            "https://[hello]/",
+            "https://user@[hello]:8080/",
             "https://[127.0.0.1]/",
+            "https://[999.999.999.999]/",
             "https://[999.1.1.1]/",
             "https://[]/",
             "https://[::ffff:999.1.1.1]/",
