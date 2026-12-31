@@ -369,6 +369,10 @@ export component EditFindImageForm inherits EditDialogBase {
         y: 139px;
         height: 26px;
         text: "Be careful, selecting large images affects performance.\nRecommended size is 50x50 or less.";
+        // Note with no owning control: accessible text,
+        // else a screen reader never hears it.
+        accessible-role: text;
+        accessible-label: "Be careful, selecting large images affects performance.\nRecommended size is 50x50 or less.";
         color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
     }
     } // dlg-keys

@@ -11177,6 +11177,50 @@ mod tests {
         assert_eq!(found, 9, "expected 9 dialogs with the wildcard NOTE");
     }
 
+    /// Remaining plain notes in individual edit dialogs: the Mouse
+    /// F2/F3 capture hint, the wait-timeout "(milliseconds, 0 -
+    /// infinite)" rule (the spin's field-label is only "Wait
+    /// timeout"), the large-image performance warning, and the
+    /// RUN CSHARP Program/Main requirement. None is carried by a
+    /// control's field-label, so each note itself must be accessible
+    /// text, not plain Text a screen reader never hears.
+    #[test]
+    fn edit_dialog_plain_notes_are_accessible_text() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dialogs");
+        const NOTES: [(&str, &str); 7] = [
+            (
+                "edit1_mouse.slint",
+                "Press F2 to capture current position\\nPress F3 to hide main recorder window",
+            ),
+            ("edit1_wait_for_user.slint", "(milliseconds, 0 - infinite)"),
+            ("edit1_wait_for_window.slint", "(milliseconds, 0 - infinite)"),
+            ("edit1_wait_process.slint", "(milliseconds, 0 - infinite)"),
+            (
+                "edit3_find_image.slint",
+                "Be careful, selecting large images affects performance.\\nRecommended size is 50x50 or less.",
+            ),
+            (
+                "edit3_if_image.slint",
+                "Be careful, selecting large images affects performance.\\nRecommended size is 50x50 or less.",
+            ),
+            (
+                "edit4_csharp.slint",
+                "IMPORTANT: This code MUST contan a class named \\\"Program\\\" with a static method \\\"Main\\\".",
+            ),
+        ];
+        for (name, note) in NOTES {
+            let slint = std::fs::read_to_string(dir.join(name)).unwrap();
+            assert!(
+                slint.contains(&format!("text: \"{note}\";")),
+                "{name}: note text changed, update this pin"
+            );
+            assert!(
+                slint.contains(&format!("accessible-label: \"{note}\";")),
+                "{name}: plain note must be accessible text: {note}"
+            );
+        }
+    }
+
     /// Combo dropdown rows (internal EditableCombo list + external
     /// ComboPopup overlay) must expose list/list-item semantics: role,
     /// item text as label, position/count, selectable + selected state
