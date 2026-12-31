@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  468300f2, targeted green `-j1` flock on merged head:
+  engine csharp 99/0, ui accessible 28/0 Xvfb; UI
+  fail-first, engine tests authored pre-fix but red run
+  timed out compiling): RUN CSHARP temp-tree cleanup
+  ran synchronous unbounded remove_dir_all on the
+  playback thread (and inline under the interrupt
+  watchdog grace), so a script leaving a huge/deep
+  tree blocked playback finish/stop; cleanup is now
+  budget-probed (4096 entries/depth 64), within-budget
+  removal is an iterative bounded sweep that never
+  follows symlinks or opens FIFOs/devices and unlinks
+  a root symlink itself, over-budget trees go straight
+  to the detached cleanup thread (interrupt: one
+  bounded pass, remainder left), and read-only
+  clearing is entry-budgeted/streaming. Schedule
+  dialog intro line was plain Text a screen reader
+  never heard; it now carries accessible text, and
+  ColorPicker/overlay/Welcome/Exception instruction
+  text was audited as already announced via owning
+  controls (pinned against double-announce).
+  Residuals: over-budget detached cleanup still dies
+  on process exit, Windows junction/locked-file
+  cleanup unverified, real AT and
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   c009c081, targeted green `-j1` flock on merged head:
   engine process 44/0, ui accessible 27/0; both
   fail-first): WAIT FOR PROCESS polls only gated the
