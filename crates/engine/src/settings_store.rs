@@ -7368,8 +7368,13 @@ fn merge_settings_document(path: &Path, ours: &SettingsDocument) -> SettingsDocu
 /// merge emulates had no such race. The lock is held only across
 /// merge+write+snapshot (milliseconds), so contention is a brief
 /// spin, never a hang: a lock older than the stale threshold is
-/// broken (its holder crashed mid-save), a lock that cannot be
-/// created at all (read-only config dir), a non-regular entry at
+/// broken (its holder crashed mid-save) — by mtime age, or by
+/// continuous observation of the same lock file for the whole
+/// threshold, so a leftover whose mtime lies in the future
+/// (clock stepped back, restored backup) is breakable too
+/// instead of spinning every save to the deadline unlocked.
+/// A lock that cannot be created at all (read-only config
+/// dir), a non-regular entry at
 /// the lock path (never a live holder), or a stale lock that
 /// cannot be removed degrades to the unlocked save so the real
 /// write error still surfaces, and a hard deadline caps the wait.
@@ -7381,7 +7386,80 @@ struct SettingsSaveLock {
     held: bool,
 }
 
+/// Identity of the entry currently at the lock path, for
+/// telling "the same lock file, still there" apart from "the
+/// holder released and a new holder created a fresh lock"
+/// while waiting. Content is the token when readable (unique
+/// per acquisition); the metadata fields cover an unreadable
+/// lock. Two successive holders could in principle reuse an
+/// inode with the same timestamps and an unreadable token —
+/// that residual only matters inside one stale window and is
+/// no weaker than the mtime-only check it supplements.
+#[derive(Clone, PartialEq, Eq)]
+struct SettingsSaveLockIdentity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    content: Option<Vec<u8>>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn settings_save_lock_identity(path: &Path, md: &fs::Metadata) -> SettingsSaveLockIdentity {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    SettingsSaveLockIdentity {
+        len: md.len(),
+        modified: md.modified().ok(),
+        created: md.created().ok(),
+        // Bounded, like the drop's token check: a foreign
+        // oversized file at the lock path must not be read
+        // whole on every spin iteration. A real token is
+        // far under this cap.
+        content: read_settings_save_lock_content(path, 512),
+        #[cfg(unix)]
+        dev: md.dev(),
+        #[cfg(unix)]
+        ino: md.ino(),
+    }
+}
+
+/// Bounded read of the lock file's content, or `None` when it
+/// cannot be read as a regular file. Never blocks on a
+/// swapped-in FIFO/device and never loads more than `cap`
+/// bytes (see [`settings_save_lock_is_ours`]).
+fn read_settings_save_lock_content(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    if !file.metadata().is_ok_and(|md| md.is_file()) {
+        return None;
+    }
+    let mut content = Vec::new();
+    file.take(cap).read_to_end(&mut content).ok()?;
+    Some(content)
+}
+
 fn acquire_settings_save_lock(path: &Path) -> SettingsSaveLock {
+    acquire_settings_save_lock_within(
+        path,
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(10),
+    )
+}
+
+fn acquire_settings_save_lock_within(
+    path: &Path,
+    stale_after: std::time::Duration,
+    wait_budget: std::time::Duration,
+) -> SettingsSaveLock {
     static LOCK_COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut lock_os = path.as_os_str().to_os_string();
     lock_os.push(".lock");
@@ -7409,7 +7487,22 @@ fn acquire_settings_save_lock(path: &Path) -> SettingsSaveLock {
             held: false,
         };
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + wait_budget;
+    // The lock file currently being waited on and since when
+    // this call first saw it. A future mtime (clock stepped
+    // back after the holder crashed, a restored backup, a
+    // touched file) makes `mtime.elapsed()` an error, which
+    // the mtime-age check below reads as age zero — such a
+    // leftover never went stale, so every save spun the full
+    // deadline, proceeded unlocked, and left it in place for
+    // the next save. Continuous observation of the SAME lock
+    // file for the whole stale threshold is the same proof of
+    // abandonment the mtime age gives: a live holder finishes
+    // in milliseconds and its file disappears, resetting the
+    // window via the identity change, so mutual exclusion for
+    // a genuinely held lock — future mtime or not — is kept
+    // for exactly as long as the mtime check kept it.
+    let mut observed: Option<(SettingsSaveLockIdentity, std::time::Instant)> = None;
     loop {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -7478,13 +7571,40 @@ fn acquire_settings_save_lock(path: &Path) -> SettingsSaveLock {
                 // like every other lock failure — retrying the
                 // removal would spin without ever reaching the
                 // deadline check below.
+                let identity = entry
+                    .as_ref()
+                    .ok()
+                    .map(|md| settings_save_lock_identity(&lock_path, md));
+                let now = std::time::Instant::now();
+                let observed_since = match (&observed, &identity) {
+                    (Some((seen, since)), Some(current)) if seen == current => *since,
+                    _ => {
+                        observed = identity.clone().map(|id| (id, now));
+                        now
+                    }
+                };
                 let stale = entry
                     .and_then(|md| md.modified())
-                    .map(|mtime| {
-                        mtime.elapsed().unwrap_or_default() > std::time::Duration::from_secs(5)
-                    })
-                    .unwrap_or(false);
+                    .map(|mtime| mtime.elapsed().unwrap_or_default() > stale_after)
+                    .unwrap_or(false)
+                    || (identity.is_some() && now.duration_since(observed_since) > stale_after);
                 if stale {
+                    // Re-verify the entry is still the lock
+                    // judged stale before removing it: the
+                    // holder may have released and a new holder
+                    // created a fresh lock since the metadata
+                    // read above, and removing that one would
+                    // break a live holder. A changed (or
+                    // vanished) entry restarts the observation
+                    // window instead.
+                    let current = fs::symlink_metadata(&lock_path)
+                        .ok()
+                        .filter(|md| md.file_type().is_file())
+                        .map(|md| settings_save_lock_identity(&lock_path, &md));
+                    if current != identity {
+                        observed = current.map(|id| (id, std::time::Instant::now()));
+                        continue;
+                    }
                     match fs::remove_file(&lock_path) {
                         Ok(()) => continue,
                         // The holder released it between the
@@ -7529,24 +7649,8 @@ fn acquire_settings_save_lock(path: &Path) -> SettingsSaveLock {
 /// unreadable, different content — is not ours and is left in
 /// place, exactly as a mismatched token was before.
 fn settings_save_lock_is_ours(path: &Path, token: &str) -> bool {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let Ok(file) = opts.open(path) else {
-        return false;
-    };
-    if !file.metadata().is_ok_and(|md| md.is_file()) {
-        return false;
-    }
-    let mut content = Vec::new();
-    file.take(token.len() as u64 + 1)
-        .read_to_end(&mut content)
-        .is_ok()
-        && content == token.as_bytes()
+    read_settings_save_lock_content(path, token.len() as u64 + 1)
+        .is_some_and(|content| content == token.as_bytes())
 }
 
 impl Drop for SettingsSaveLock {
@@ -11132,6 +11236,149 @@ mod tests {
             fs::symlink_metadata(&lock_path).is_err(),
             "reacquired save lock left behind on drop"
         );
+    }
+
+    /// A leftover save lock whose mtime is in the future (clock
+    /// stepped back after a crash, a restored backup, a touched
+    /// file) must still be breakable: `mtime.elapsed()` errors
+    /// for a future mtime, and mapping that error to age zero
+    /// meant the lock never went stale — every save spun the
+    /// full deadline, proceeded unlocked, and left the file in
+    /// place for the next save to repeat the wait.
+    #[test]
+    fn future_mtime_save_lock_is_broken() {
+        let path = temp_file("save-lock-future-mtime");
+        let lock_path = path.with_extension("json.lock");
+        fs::write(&lock_path, "leftover-token").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+            .unwrap();
+
+        let started = Instant::now();
+        let lock = acquire_settings_save_lock_within(
+            &path,
+            Duration::from_millis(200),
+            Duration::from_secs(5),
+        );
+        assert!(
+            lock.held,
+            "future-mtime save lock was not broken (waited {:?})",
+            started.elapsed()
+        );
+        // Broken only after the observed stale window, never
+        // on sight: a future mtime alone is not proof the
+        // holder is gone (the clock may have stepped back
+        // under a live holder).
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "future-mtime save lock broken on sight after {:?}",
+            started.elapsed()
+        );
+        drop(lock);
+        assert!(
+            fs::symlink_metadata(&lock_path).is_err(),
+            "reacquired save lock left behind on drop"
+        );
+    }
+
+    /// The future-mtime break must not weaken mutual exclusion:
+    /// a lock with a future mtime whose holder is still alive
+    /// and releases normally is waited on, not broken — the
+    /// acquire succeeds through the release, well before the
+    /// stale window would have allowed breaking it.
+    #[test]
+    fn future_mtime_save_lock_held_by_live_holder_is_waited_on() {
+        let path = temp_file("save-lock-future-mtime-live");
+        let lock_path = path.with_extension("json.lock");
+        fs::write(&lock_path, "live-token").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+            .unwrap();
+        let releaser = {
+            let lock_path = lock_path.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                let _ = fs::remove_file(&lock_path);
+            })
+        };
+
+        let started = Instant::now();
+        let lock = acquire_settings_save_lock_within(
+            &path,
+            Duration::from_millis(900),
+            Duration::from_secs(5),
+        );
+        let waited = started.elapsed();
+        releaser.join().unwrap();
+        assert!(lock.held, "save lock not held after live release");
+        assert!(
+            waited >= Duration::from_millis(100),
+            "live future-mtime lock broken on sight after {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_millis(900),
+            "acquire did not succeed through the release ({waited:?})"
+        );
+        drop(lock);
+    }
+
+    /// The observed stale window belongs to one lock file: if
+    /// the holder releases and a new holder creates a fresh
+    /// lock (same future mtime) while a waiter is spinning,
+    /// the window restarts for the new lock instead of the
+    /// waiter breaking it when the first lock's window ends.
+    #[test]
+    fn replaced_save_lock_restarts_observed_stale_window() {
+        let path = temp_file("save-lock-replaced");
+        let lock_path = path.with_extension("json.lock");
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let plant = |token: &str| {
+            fs::write(&lock_path, token).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&lock_path)
+                .unwrap()
+                .set_modified(future)
+                .unwrap();
+        };
+        plant("first-token");
+        let replacer = {
+            let lock_path = lock_path.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = fs::remove_file(&lock_path);
+                fs::write(&lock_path, "second-token").unwrap();
+                if let Ok(file) = fs::OpenOptions::new().write(true).open(&lock_path) {
+                    let _ = file.set_modified(future);
+                }
+                std::thread::sleep(Duration::from_millis(750));
+                let _ = fs::remove_file(&lock_path);
+            })
+        };
+
+        let started = Instant::now();
+        let lock = acquire_settings_save_lock_within(
+            &path,
+            Duration::from_millis(900),
+            Duration::from_secs(5),
+        );
+        let waited = started.elapsed();
+        replacer.join().unwrap();
+        assert!(lock.held, "save lock not held after replacement released");
+        // First lock's window ends at ~900ms; the replacement
+        // (planted ~300ms, released ~1050ms) must survive past
+        // it and be acquired through its release.
+        assert!(
+            waited >= Duration::from_millis(1000),
+            "replacement lock broken on first lock's window after {waited:?}"
+        );
+        drop(lock);
     }
 
     #[test]
