@@ -437,19 +437,215 @@ pub(crate) fn interrupt_cleanup() {
         tracker.kill_recorded();
     }
     if let Some(dir) = temp_dir {
-        // The just-killed child may still hold files open for a
-        // moment (Windows DLL locks); retry briefly, then give up —
-        // the process is exiting either way, so no background
-        // retry here (see `TempDirGuard` for the normal path).
-        remove_dir_all_with_retry(
+        if temp_tree_within_budget(
             &dir,
-            10,
-            Duration::from_millis(50),
-            Duration::from_millis(50),
-            &mut |path| std::fs::remove_dir_all(path),
-            &mut std::thread::sleep,
-        );
+            TEMP_CLEANUP_SYNC_MAX_ENTRIES,
+            TEMP_CLEANUP_SYNC_MAX_DEPTH,
+        ) {
+            // The just-killed child may still hold files open for
+            // a moment (Windows DLL locks); retry briefly, then
+            // give up — the process is exiting either way, so no
+            // background retry here (see `TempDirGuard` for the
+            // normal path). Each attempt is a bounded sweep, so a
+            // tree that grows between the budget walk and removal
+            // still cannot stretch one attempt without limit.
+            remove_dir_all_with_retry(
+                &dir,
+                10,
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                TEMP_CLEANUP_SYNC_MAX_ENTRIES,
+                &mut |path| remove_temp_tree_bounded_result(path),
+                &mut std::thread::sleep,
+            );
+        } else {
+            // Over budget: a script that filled its throwaway
+            // project with a huge or very deep tree must not make
+            // interrupt cleanup delete all of it inline — that
+            // would eat the whole cleanup grace and the watchdog
+            // would force-exit mid-delete anyway. One bounded
+            // pass, then leave the rest rather than hang exit.
+            remove_temp_tree_bounded(&dir, TEMP_CLEANUP_SYNC_MAX_ENTRIES);
+        }
     }
+}
+
+/// Largest throwaway-project tree (entries, root included) that
+/// cleanup deletes synchronously on the playback/interrupt path.
+/// A normal build output plus package cache is well under this;
+/// a script that leaves more behind gets the detached sweep
+/// (`TempDirGuard`) or a single bounded pass (interrupt) instead
+/// of blocking playback stop / process exit on an O(tree) delete.
+const TEMP_CLEANUP_SYNC_MAX_ENTRIES: usize = 4096;
+/// Deepest throwaway-project tree deleted synchronously; deeper
+/// trees go to the detached `remove_dir_all`, whose relative
+/// opens are not limited by path length the way the bounded
+/// sweep's absolute paths are.
+const TEMP_CLEANUP_SYNC_MAX_DEPTH: usize = 64;
+/// Entry cap for the read-only clear on the detached sweep,
+/// where walking a large package cache is fine but an unbounded
+/// walk of a script-filled tree is not.
+const TEMP_CLEANUP_DETACHED_CLEAR_MAX_ENTRIES: usize = 262_144;
+
+/// Whether `dir`'s tree fits the synchronous-cleanup budget:
+/// at most `max_entries` entries (root included) and
+/// `max_depth` levels below the root. The walk itself is
+/// bounded by the same budget — it stops as soon as either is
+/// exceeded — and never follows symlinks (a link counts as one
+/// leaf, however large its target) or opens anything (FIFOs and
+/// devices a script leaves behind are leaves too). A missing
+/// root, a root symlink, or a non-directory root fits: removing
+/// it is a single unlink. An unreadable directory does not fit:
+/// its size is unknown, so it belongs on the detached path.
+fn temp_tree_within_budget(dir: &Path, max_entries: usize, max_depth: usize) -> bool {
+    let root = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    if root.file_type().is_symlink() || !root.is_dir() {
+        return true;
+    }
+    let mut seen = 1usize;
+    if seen > max_entries {
+        return false;
+    }
+    // Pending directories to scan, with their depth below root.
+    // Total pushes are bounded by `seen`, so this stack is too.
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    while let Some((path, depth)) = stack.pop() {
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(_) => return false,
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            seen += 1;
+            if seen > max_entries {
+                return false;
+            }
+            // `file_type` does not follow symlinks.
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => {
+                    if depth + 1 > max_depth {
+                        return false;
+                    }
+                    stack.push((entry.path(), depth + 1));
+                }
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Remove the throwaway project at `path` in one unbounded
+/// sweep (detached thread only): a root symlink or non-directory
+/// is unlinked itself, never deleted through — the script runs
+/// with the project as its working directory and can replace
+/// the project dir with a link to somewhere else. Interior
+/// symlinks are likewise unlinked, not followed, by
+/// `remove_dir_all`.
+fn remove_temp_dir_path(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => std::fs::remove_file(path),
+        Ok(_) => std::fs::remove_dir_all(path),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`remove_temp_tree_bounded`] at the synchronous budget, as a
+/// `Result` for `remove_dir_all_with_retry`'s injected remover.
+fn remove_temp_tree_bounded_result(path: &Path) -> std::io::Result<()> {
+    if remove_temp_tree_bounded(path, TEMP_CLEANUP_SYNC_MAX_ENTRIES) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("temp tree not fully removed"))
+    }
+}
+
+/// Delete `dir`'s tree visiting at most `max_entries` entries
+/// (root included); returns whether the root is gone. Iterative
+/// post-order, so depth cannot overflow the call stack, and the
+/// pending stack is bounded by the visit budget. Symlinks are
+/// unlinked, never followed; FIFOs/devices are unlinked, never
+/// opened. Entries that cannot be deleted (locked, read-only,
+/// path too long) are left and reported as not-gone so the
+/// caller's retry / read-only clear can run. A root symlink or
+/// non-directory is a single unlink.
+fn remove_temp_tree_bounded(dir: &Path, max_entries: usize) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            let _ = std::fs::remove_file(dir);
+            return dir.symlink_metadata().is_err();
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    }
+    // Entries are counted as they are queued, not as they are
+    // visited: a single very wide directory must not queue a
+    // million paths before the budget is ever checked.
+    let mut seen = 1usize;
+    if seen > max_entries {
+        return false;
+    }
+    let mut complete = true;
+    let mut budget_spent = false;
+    // (path, children already queued). A directory is removed on
+    // its second visit, after its children.
+    let mut stack: Vec<(PathBuf, bool)> = vec![(dir.to_path_buf(), false)];
+    while let Some((path, expanded)) = stack.pop() {
+        if expanded {
+            if std::fs::remove_dir(&path).is_err() && path.symlink_metadata().is_ok() {
+                complete = false;
+            }
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            if std::fs::remove_file(&path).is_err() && path.symlink_metadata().is_ok() {
+                complete = false;
+            }
+            continue;
+        }
+        if budget_spent {
+            // Already queued entries still get deleted below,
+            // but no new directory is opened: the walk stays
+            // within budget however wide/deep the tree is.
+            complete = false;
+            continue;
+        }
+        match std::fs::read_dir(&path) {
+            Ok(entries) => {
+                stack.push((path, true));
+                for entry in entries {
+                    seen += 1;
+                    if seen > max_entries {
+                        budget_spent = true;
+                        complete = false;
+                        break;
+                    }
+                    match entry {
+                        Ok(entry) => stack.push((entry.path(), false)),
+                        Err(_) => complete = false,
+                    }
+                }
+            }
+            Err(_) => complete = false,
+        }
+    }
+    complete && dir.symlink_metadata().is_err()
 }
 
 /// Remove `dir`, retrying a bounded number of times with
@@ -466,13 +662,18 @@ fn remove_dir_all_with_retry(
     attempts: u32,
     initial_delay: Duration,
     max_delay: Duration,
+    clear_readonly_max_entries: usize,
     remove: &mut dyn FnMut(&Path) -> std::io::Result<()>,
     sleep: &mut dyn FnMut(Duration),
 ) -> bool {
+    // Gone means nothing sits at the path — a dangling symlink
+    // left where the project was is not gone (`exists` follows
+    // the link and would call it removed).
+    let gone = |dir: &Path| dir.symlink_metadata().is_err();
     let mut delay = initial_delay;
     let mut cleared_readonly = false;
     for attempt in 0..attempts.max(1) {
-        if remove(dir).is_ok() || !dir.exists() {
+        if remove(dir).is_ok() || gone(dir) {
             return true;
         }
         if attempt + 1 < attempts {
@@ -484,15 +685,16 @@ fn remove_dir_all_with_retry(
                 // the project. Clear the flag through the tree
                 // once — later failures are the lock race above,
                 // and re-walking a package cache per attempt would
-                // only slow the bounded retry down.
+                // only slow the bounded retry down. The walk is
+                // entry-budgeted like the removal it serves.
                 cleared_readonly = true;
-                clear_readonly_recursive(dir);
+                clear_readonly_recursive(dir, clear_readonly_max_entries);
             }
             sleep(delay);
             delay = (delay * 2).min(max_delay);
         }
     }
-    !dir.exists()
+    gone(dir)
 }
 
 /// Best-effort clear of the read-only flag on `dir` and everything
@@ -501,9 +703,19 @@ fn remove_dir_all_with_retry(
 /// script can leave a link to a file outside the throwaway
 /// project, and cleanup must not chmod a file it does not own —
 /// removing the link itself needs no permission change.
-fn clear_readonly_recursive(dir: &Path) {
+fn clear_readonly_recursive(dir: &Path, max_entries: usize) {
+    // Entries are processed as each directory is scanned and
+    // only subdirectories are queued, so memory stays with the
+    // pending-directory count rather than the whole tree; the
+    // visit budget bounds both. Best-effort: entries past the
+    // budget keep their flag and removal may leave them.
+    let mut seen = 0usize;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(path) = stack.pop() {
+        seen += 1;
+        if seen > max_entries {
+            return;
+        }
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
@@ -517,7 +729,28 @@ fn clear_readonly_recursive(dir: &Path) {
         }
         if meta.is_dir() {
             if let Ok(entries) = std::fs::read_dir(&path) {
-                stack.extend(entries.flatten().map(|entry| entry.path()));
+                for entry in entries.flatten() {
+                    seen += 1;
+                    if seen > max_entries {
+                        return;
+                    }
+                    let entry_path = entry.path();
+                    let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path) else {
+                        continue;
+                    };
+                    if entry_meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    if entry_meta.is_dir() {
+                        stack.push(entry_path);
+                    } else {
+                        let mut perms = entry_meta.permissions();
+                        if perms.readonly() {
+                            perms.set_readonly(false);
+                            let _ = std::fs::set_permissions(&entry_path, perms);
+                        }
+                    }
+                }
             }
         }
     }
@@ -3498,41 +3731,63 @@ struct TempDirGuard {
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        // Short bounded retry first: the just-finished or
-        // just-killed `dotnet` child may still be releasing file
-        // locks (Windows DLLs, antivirus, a grandchild's last
-        // write), and a single attempt left the project — script
-        // source included — behind in the temp directory. The
-        // worst case adds ~230 ms to playback finishing/stopping,
-        // only when removal is actually failing.
-        let gone = remove_dir_all_with_retry(
+        // A script can leave a huge or very deep tree in its
+        // throwaway project; deleting that inline would block
+        // playback finishing/stopping for as long as the tree
+        // takes to unlink. Only a tree inside the synchronous
+        // budget is removed here — and by a bounded sweep, so a
+        // tree still growing under a daemonised grandchild
+        // cannot stretch the attempt either. Over-budget trees
+        // go straight to the detached sweep below.
+        let within_budget = temp_tree_within_budget(
             &self.dir,
-            6,
-            Duration::from_millis(10),
-            Duration::from_millis(80),
-            &mut |path| std::fs::remove_dir_all(path),
-            &mut std::thread::sleep,
+            TEMP_CLEANUP_SYNC_MAX_ENTRIES,
+            TEMP_CLEANUP_SYNC_MAX_DEPTH,
         );
-        if gone {
-            return;
+        if within_budget {
+            // Short bounded retry first: the just-finished or
+            // just-killed `dotnet` child may still be releasing
+            // file locks (Windows DLLs, antivirus, a grandchild's
+            // last write), and a single attempt left the project
+            // — script source included — behind in the temp
+            // directory. The worst case adds ~230 ms of sleeps to
+            // playback finishing/stopping, only when removal is
+            // actually failing.
+            let gone = remove_dir_all_with_retry(
+                &self.dir,
+                6,
+                Duration::from_millis(10),
+                Duration::from_millis(80),
+                TEMP_CLEANUP_SYNC_MAX_ENTRIES,
+                &mut |path| remove_temp_tree_bounded_result(path),
+                &mut std::thread::sleep,
+            );
+            if gone {
+                return;
+            }
         }
         // Still locked (a daemonised grandchild or a scanner
-        // holding a file): keep retrying on a detached thread
-        // rather than holding playback hostage or giving up at
-        // once. The directory name is unique per run, so a late
-        // removal cannot touch a later run's project; if the
-        // process exits first, the thread dies with it and the
-        // directory is left as before.
+        // holding a file), or over the synchronous budget: keep
+        // retrying on a detached thread rather than holding
+        // playback hostage or giving up at once. The directory
+        // name is unique per run, so a late removal cannot touch
+        // a later run's project; if the process exits first, the
+        // thread dies with it and the directory is left as
+        // before. An over-budget tree gets fewer attempts: each
+        // failed attempt re-walks the whole tree, so the locked
+        // small-tree schedule would multiply that I/O.
+        let attempts = if within_budget { 40 } else { 4 };
         let dir = self.dir.clone();
         let _ = std::thread::Builder::new()
             .name("csharp-temp-cleanup".to_string())
             .spawn(move || {
                 remove_dir_all_with_retry(
                     &dir,
-                    40,
+                    attempts,
                     Duration::from_millis(250),
                     Duration::from_millis(250),
-                    &mut |path| std::fs::remove_dir_all(path),
+                    TEMP_CLEANUP_DETACHED_CLEAR_MAX_ENTRIES,
+                    &mut |path| remove_temp_dir_path(path),
                     &mut std::thread::sleep,
                 );
             });
@@ -4521,6 +4776,7 @@ mod tests {
             6,
             Duration::from_millis(10),
             Duration::from_millis(80),
+            TEMP_CLEANUP_SYNC_MAX_ENTRIES,
             &mut |path| {
                 calls += 1;
                 if calls < 3 {
@@ -4552,6 +4808,7 @@ mod tests {
             5,
             Duration::from_millis(10),
             Duration::from_millis(25),
+            TEMP_CLEANUP_SYNC_MAX_ENTRIES,
             &mut |_| {
                 calls += 1;
                 Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
@@ -4585,6 +4842,7 @@ mod tests {
             6,
             Duration::from_millis(10),
             Duration::from_millis(80),
+            TEMP_CLEANUP_SYNC_MAX_ENTRIES,
             &mut |path| std::fs::remove_dir_all(path),
             &mut |delay| sleeps.push(delay),
         );
@@ -4620,6 +4878,7 @@ mod tests {
             3,
             Duration::from_millis(1),
             Duration::from_millis(1),
+            TEMP_CLEANUP_SYNC_MAX_ENTRIES,
             &mut |path| {
                 calls += 1;
                 if calls == 1 {
@@ -4663,6 +4922,7 @@ mod tests {
             3,
             Duration::from_millis(1),
             Duration::from_millis(1),
+            TEMP_CLEANUP_SYNC_MAX_ENTRIES,
             &mut |path| {
                 calls += 1;
                 if calls == 1 {
@@ -4681,6 +4941,161 @@ mod tests {
             target_still_readonly,
             "read-only clear followed a symlink out of the project"
         );
+    }
+
+    #[test]
+    fn temp_tree_budget_bounds_entries_and_depth() {
+        // Cleanup runs synchronously on the playback thread (and
+        // under the interrupt watchdog), so whether a tree is
+        // small enough to delete inline must be decidable with a
+        // bounded walk: a script that leaves a huge or very deep
+        // tree in its throwaway project must not turn cleanup
+        // into an unbounded scan.
+        let dir = fresh_temp_dir().expect("temp dir");
+        for i in 0..8 {
+            std::fs::write(dir.join(format!("f{i}.txt")), "x").unwrap();
+        }
+        assert!(
+            temp_tree_within_budget(&dir, 16, 4),
+            "small tree over budget"
+        );
+        assert!(
+            !temp_tree_within_budget(&dir, 4, 4),
+            "tree with more entries than the budget reported within it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Depth alone can exceed the budget even with few entries.
+        let dir = fresh_temp_dir().expect("temp dir");
+        let mut deep = dir.clone();
+        for _ in 0..6 {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf.txt"), "x").unwrap();
+        assert!(
+            !temp_tree_within_budget(&dir, 64, 3),
+            "tree deeper than the budget reported within it"
+        );
+        assert!(temp_tree_within_budget(&dir, 64, 16));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Already gone counts as within budget (nothing to do).
+        let missing = fresh_temp_dir().expect("temp dir");
+        std::fs::remove_dir_all(&missing).unwrap();
+        assert!(temp_tree_within_budget(&missing, 1, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_tree_budget_and_bounded_removal_do_not_follow_symlinks_or_open_fifos() {
+        // A script can leave a symlink to a large tree outside the
+        // project and a FIFO inside it. The budget walk must count
+        // the link as one leaf (not walk its target), and bounded
+        // removal must unlink link and FIFO without following the
+        // link or opening the FIFO (opening would block cleanup).
+        let dir = fresh_temp_dir().expect("temp dir");
+        let outside = fresh_temp_dir().expect("temp dir");
+        for i in 0..32 {
+            std::fs::write(outside.join(format!("keep{i}.txt")), "x").unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+        let fifo = dir.join("pipe");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo on a fresh path inside our temp dir.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        std::fs::write(dir.join("run.dll"), "x").unwrap();
+
+        assert!(
+            temp_tree_within_budget(&dir, 8, 4),
+            "budget walk followed the symlink into the outside tree"
+        );
+        assert!(
+            remove_temp_tree_bounded(&dir, 64),
+            "bounded removal did not finish a small tree"
+        );
+        assert!(!dir.exists(), "project dir left behind");
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            32,
+            "bounded removal followed the symlink and deleted outside files"
+        );
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn bounded_temp_tree_removal_stops_at_budget() {
+        // The interrupt path gets one bounded pass over an
+        // over-budget tree instead of an unbounded remove_dir_all
+        // eating the whole cleanup grace: it must delete at most
+        // the budgeted number of entries and report not-gone.
+        let dir = fresh_temp_dir().expect("temp dir");
+        for i in 0..40 {
+            std::fs::write(dir.join(format!("f{i}.txt")), "x").unwrap();
+        }
+        assert!(
+            !remove_temp_tree_bounded(&dir, 10),
+            "over-budget tree reported gone after a bounded pass"
+        );
+        let remaining = std::fs::read_dir(&dir).unwrap().count();
+        assert!(
+            remaining >= 30,
+            "bounded pass deleted past its budget: {remaining} of 40 remain"
+        );
+        // A later pass with room finishes the job.
+        assert!(remove_temp_tree_bounded(&dir, 128));
+        assert!(!dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_temp_dir_path_unlinks_root_symlink_without_touching_target() {
+        // The script runs with the project as its working
+        // directory and can replace the project dir itself with a
+        // symlink to somewhere else; cleanup must unlink the link,
+        // never delete through it.
+        let outside = fresh_temp_dir().expect("temp dir");
+        std::fs::write(outside.join("keep.txt"), "x").unwrap();
+        let link = fresh_temp_dir().expect("temp dir");
+        std::fs::remove_dir_all(&link).unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        remove_temp_dir_path(&link).expect("unlink root symlink");
+        assert!(link.symlink_metadata().is_err(), "link left behind");
+        assert!(
+            outside.join("keep.txt").exists(),
+            "cleanup deleted through the root symlink"
+        );
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn clear_readonly_recursive_stops_at_entry_budget() {
+        // The read-only clear between removal retries walks the
+        // tree; on the synchronous path that walk must be bounded
+        // like the removal itself, not O(tree) without limit.
+        let dir = fresh_temp_dir().expect("temp dir");
+        for i in 0..16 {
+            let file = dir.join(format!("f{i}.txt"));
+            std::fs::write(&file, "x").unwrap();
+            let mut perms = std::fs::metadata(&file).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&file, perms).unwrap();
+        }
+        clear_readonly_recursive(&dir, 4);
+        let still_readonly = (0..16)
+            .filter(|i| {
+                std::fs::metadata(dir.join(format!("f{i}.txt")))
+                    .unwrap()
+                    .permissions()
+                    .readonly()
+            })
+            .count();
+        assert!(
+            still_readonly >= 12,
+            "read-only clear walked past its budget: only {still_readonly} of 16 still read-only"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
