@@ -502,6 +502,11 @@ export component SettingsForm inherits DialogWindow {
             x: 244px;
             y: 270px;
             text: "% (applies on next launch)";
+            // Applies-on-next-launch is state a screen reader
+            // otherwise never hears (field captions already ride
+            // on field-label; this note has no control).
+            accessible-role: text;
+            accessible-label: "% (applies on next launch)";
             color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         }
     }
@@ -937,6 +942,10 @@ export component SettingsForm inherits DialogWindow {
                 y: 42px;
                 width: 300px;
                 text: "(set to '0' for infinite playback, until aborted)";
+                // The 0-means-infinite rule is not in the spin's
+                // field-label; announce the note itself.
+                accessible-role: text;
+                accessible-label: "(set to '0' for infinite playback, until aborted)";
                 color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             }
         }
@@ -975,6 +984,10 @@ export component SettingsForm inherits DialogWindow {
             y: 21px;
             width: 400px;
             text: "These keyboard shortcuts are \"system-wide\". This means they are fired\neven if Macro Recorder is not the foreground window.";
+            // Explanatory note with no owning control: accessible
+            // text (prompt/trial/about idiom).
+            accessible-role: text;
+            accessible-label: "These keyboard shortcuts are \"system-wide\". This means they are fired\neven if Macro Recorder is not the foreground window.";
             color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             wrap: word-wrap;
         }
