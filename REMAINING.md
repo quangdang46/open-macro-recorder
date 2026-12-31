@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  537dc15b, targeted green `-j1` flock on merged head:
+  ui launcher_sort/main_surfaces 2/0 Xvfb, engine
+  dotnet_regex/balancing_regex 46/0; both fail-first):
+  launcher sort state never reached Slint and headers
+  had static "Sort by ..." accessible labels, so a
+  screen-reader user got no feedback which column
+  orders the list or its direction; sort column/
+  direction now flow to the window and the sorted
+  header announces ", sorted ascending/descending",
+  unsorted and visuals unchanged. Regex patterns with
+  an unescaped `[` or `&&` inside a character class
+  were read by the regex engines as nested-class/POSIX/
+  intersection set operations although .NET treats
+  them as literal members, silently matching a
+  different language (`[a&&b]` matched nothing); such
+  patterns now route to the balancing evaluator's
+  .NET class semantics, escaped lookalikes unchanged.
+  Residuals: real AT announcement of the label change,
+  Rust-only regex spellings accepted as extensions,
+  Unicode-version skew, real Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   4f2c9c7b, targeted green `-j1` flock Xvfb on merged
   head: ui url_/accessible/launcher_row 26/0; both
   fail-first): OPEN WEBSITE saved host labels with
