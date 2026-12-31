@@ -2732,7 +2732,14 @@ impl UrlDraft {
         // and Indic spellings stay valid, as does a combining
         // mark with a base in its label; a label starting with
         // a combining mark has no base and IDNA refuses it, so
-        // that rejects too. Spaces later in the address
+        // that rejects too. So do an unassigned code point
+        // (category Cn — no character for IDNA to map) and a
+        // label breaking the IDNA bidi rule: one carrying a
+        // right-to-left letter or an Arabic-Indic digit must
+        // start with the RTL letter, must not mix European
+        // and Arabic-Indic digits or carry a left-to-right
+        // letter, and must end with an RTL letter, a digit or
+        // a mark. Spaces later in the address
         // (path/query) stay accepted, as do real
         // userinfo, empty userinfo
         // (browsers normalise the bare `@` away and keep a
@@ -3033,6 +3040,89 @@ impl UrlDraft {
                             && GeneralCategoryGroup::Mark.contains(categories.get(c))
                     })
             }
+            // An unassigned code point (general category Cn,
+            // e.g. U+0378) is no character at all: IDNA has
+            // nothing to map and a browser rejects the whole
+            // address (`https://ex\u{378}ample.example/`,
+            // literal or percent-encoded). Assigned symbols a
+            // browser opens as shown (the snowman, the
+            // copyright sign, emoji) are not Cn and stay.
+            // The same goes for a label breaking the IDNA bidi
+            // rule (UTS46 validity, judged by Bidi_Class): a
+            // label carrying a right-to-left letter (R/AL) or
+            // an Arabic-Indic digit (AN) must start with the
+            // RTL letter — so a bare AN label, or AN/RTL after
+            // a left-to-right letter, a European digit (EN),
+            // an emoji or an underscore, rejects — and an RTL
+            // label may carry only R/AL/AN/EN, separators,
+            // terminators, neutrals and marks, must not mix
+            // EN with AN in one label (the extended
+            // Arabic-Indic digits are EN, so they mix with AN
+            // but not with ASCII digits), and must end with
+            // R/AL/EN/AN or a mark, not a neutral, terminator
+            // or separator. A label with no R/AL/AN char is
+            // unrestricted here (an accented letter before an
+            // underscore, an emoji before a digit), and the
+            // boundary-neutral joiners keep the context check
+            // above. Judged per label on the decoded host,
+            // like the checks above, so the two digit kinds in
+            // different labels stay accepted.
+            fn has_unassigned_or_bidi_invalid_label(host: &str) -> bool {
+                use icu_properties::props::{BidiClass, GeneralCategory};
+                let categories =
+                    icu_properties::CodePointMapData::<GeneralCategory>::new();
+                if host.chars().any(|c| {
+                    !c.is_ascii() && categories.get(c) == GeneralCategory::Unassigned
+                }) {
+                    return true;
+                }
+                let bidi = icu_properties::CodePointMapData::<BidiClass>::new();
+                host.split(['.', '\u{3002}', '\u{FF0E}', '\u{FF61}'])
+                    .any(|label| {
+                        let classes: Vec<BidiClass> =
+                            label.chars().map(|c| bidi.get(c)).collect();
+                        let Some(&first) = classes.first() else {
+                            return false;
+                        };
+                        let is_rtl = |b: BidiClass| {
+                            matches!(b, BidiClass::RightToLeft | BidiClass::ArabicLetter)
+                        };
+                        if !is_rtl(first) {
+                            return classes
+                                .iter()
+                                .any(|&b| is_rtl(b) || b == BidiClass::ArabicNumber);
+                        }
+                        let has_en =
+                            classes.contains(&BidiClass::EuropeanNumber);
+                        let has_an = classes.contains(&BidiClass::ArabicNumber);
+                        (has_en && has_an)
+                            || classes.iter().any(|&b| {
+                                !matches!(
+                                    b,
+                                    BidiClass::RightToLeft
+                                        | BidiClass::ArabicLetter
+                                        | BidiClass::ArabicNumber
+                                        | BidiClass::EuropeanNumber
+                                        | BidiClass::EuropeanSeparator
+                                        | BidiClass::EuropeanTerminator
+                                        | BidiClass::CommonSeparator
+                                        | BidiClass::OtherNeutral
+                                        | BidiClass::NonspacingMark
+                                        | BidiClass::BoundaryNeutral
+                                )
+                            })
+                            || !matches!(
+                                classes.last().copied(),
+                                Some(
+                                    BidiClass::RightToLeft
+                                        | BidiClass::ArabicLetter
+                                        | BidiClass::ArabicNumber
+                                        | BidiClass::EuropeanNumber
+                                        | BidiClass::NonspacingMark
+                                )
+                            )
+                    })
+            }
             let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
             if authority.is_empty() {
                 return false;
@@ -3112,6 +3202,7 @@ impl UrlDraft {
                 && !has_forbidden_host_punctuation(&host)
                 && !has_idna_mapped_or_disallowed_host_char(&host)
                 && !label_starts_with_combining_mark(&host)
+                && !has_unassigned_or_bidi_invalid_label(&host)
                 && !host.chars().any(|c| c.is_whitespace() || c.is_control())
                 && port_ok(port)
         }
@@ -7963,6 +8054,79 @@ mod tests {
                 "https://xn--mnchen-3ya.de/",
                 "https://xn--mnchen-3ya.de/",
             ),
+            // Assigned symbols a browser opens as shown (the
+            // snowman, the copyright sign), unlike the unassigned
+            // code points below. A right-to-left label may carry
+            // European digits (EN, including the extended
+            // Arabic-Indic digits) or Arabic-Indic digits (AN),
+            // just not both in one label (below); the two digit
+            // kinds in different labels, a mixed Hebrew/Arabic
+            // label, a neutral char inside an RTL label and a
+            // mark after an RTL letter or digit are likewise
+            // real spellings. A label with no RTL/AN char keeps
+            // its neutrals anywhere (an underscore after an
+            // accented letter, a digit after an emoji), and
+            // unassigned or bidi-mixed text in the user name or
+            // path is data a browser percent-encodes.
+            ("https://\u{2603}.example/", "https://\u{2603}.example/"),
+            ("https://\u{A9}.example/", "https://\u{A9}.example/"),
+            (
+                "https://\u{627}1.example/",
+                "https://\u{627}1.example/",
+            ),
+            (
+                "https://\u{627}\u{661}.example/",
+                "https://\u{627}\u{661}.example/",
+            ),
+            (
+                "https://\u{5D0}1.example/",
+                "https://\u{5D0}1.example/",
+            ),
+            (
+                "https://\u{5D0}\u{661}.example/",
+                "https://\u{5D0}\u{661}.example/",
+            ),
+            (
+                "https://\u{627}1\u{6F1}.example/",
+                "https://\u{627}1\u{6F1}.example/",
+            ),
+            (
+                "https://\u{627}1.\u{627}\u{661}.example/",
+                "https://\u{627}1.\u{627}\u{661}.example/",
+            ),
+            (
+                "https://\u{5D0}\u{627}.example/",
+                "https://\u{5D0}\u{627}.example/",
+            ),
+            (
+                "https://\u{5D0}_\u{5D0}.example/",
+                "https://\u{5D0}_\u{5D0}.example/",
+            ),
+            (
+                "https://\u{627}\u{661}\u{64B}.example/",
+                "https://\u{627}\u{661}\u{64B}.example/",
+            ),
+            ("https://\u{E9}_.example/", "https://\u{E9}_.example/"),
+            (
+                "https://\u{1F600}1.example/",
+                "https://\u{1F600}1.example/",
+            ),
+            (
+                "https://\u{378}@example.com/",
+                "https://\u{378}@example.com/",
+            ),
+            (
+                "https://\u{627}1\u{661}@example.com/",
+                "https://\u{627}1\u{661}@example.com/",
+            ),
+            (
+                "https://example.com/\u{378}",
+                "https://example.com/\u{378}",
+            ),
+            (
+                "https://example.com/\u{627}1\u{661}",
+                "https://example.com/\u{627}1\u{661}",
+            ),
             // Userinfo, a port (empty included), a bracketed IPv6
             // host and a backslash path separator are all real
             // addresses a browser opens.
@@ -8365,6 +8529,50 @@ mod tests {
             "https://example\u{FF61}\u{301}com/",
             "https://%CC%81.example/",
             "https://example%2E%CC%81com/",
+            // An unassigned code point (general category Cn:
+            // U+0378, U+0530, U+2FE0) names no character IDNA
+            // can map, so a browser rejects the whole address
+            // at playback — in any label, and in its
+            // percent-encoded spelling, which decodes to the
+            // same code point. Assigned symbols (the snowman
+            // and copyright sign in the accepted list) open as
+            // shown and stay.
+            "https://ex\u{378}ample.example/",
+            "https://example.ex\u{530}ample/",
+            "https://ex\u{2FE0}ample.example/",
+            "https://ex%CD%B8ample.example/",
+            // The IDNA bidi rule: a label carrying a
+            // right-to-left letter or an Arabic-Indic digit
+            // (AN) must start with the RTL letter, may not mix
+            // European digits (EN, including the extended
+            // Arabic-Indic digits U+06F0..) with AN in one
+            // label, may not carry a left-to-right letter, and
+            // must end with an RTL letter, a digit or a mark —
+            // not a neutral/terminator/separator. A browser
+            // rejects every one of these at playback; the
+            // percent-encoded spelling decodes to the same
+            // label. Each digit kind alone after an RTL letter
+            // (accepted list) is real spelling and stays.
+            "https://\u{627}1\u{661}.example/",
+            "https://\u{627}\u{661}1.example/",
+            "https://\u{5D0}1\u{661}.example/",
+            "https://\u{627}\u{661}\u{6F1}.example/",
+            "https://example.\u{627}1\u{661}/",
+            "https://%D8%A71%D9%A1.example/",
+            "https://\u{661}\u{662}.example/",
+            "https://a\u{661}.example/",
+            "https://\u{661}a.example/",
+            "https://\u{1F600}\u{661}.example/",
+            "https://1\u{5D0}.example/",
+            "https://a\u{5D0}.example/",
+            "https://\u{5D0}a.example/",
+            "https://_\u{5D0}.example/",
+            "https://\u{1F600}\u{5D0}.example/",
+            "https://\u{5D0}_.example/",
+            "https://\u{627}$.example/",
+            "https://\u{627}-.example/",
+            "https://\u{627},.example/",
+            "https://\u{5D0}\u{1F600}.example/",
             // Quote spellings the paste cleanup does not unwrap
             // (single quotes, a wrapping pair around a URL that
             // itself contains quotes) are not the address itself:
