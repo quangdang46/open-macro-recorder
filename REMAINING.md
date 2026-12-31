@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  42c32489, targeted green `-j1` flock on merged head:
+  ui combo_dropdown 4/0 Xvfb, engine config-dir 2/0,
+  app scheduler config-dir 2/0; both fail-first): combo
+  dropdown keyboard highlight was blue-fill only while
+  accessible-item-selected reported the committed value,
+  so a screen-reader user could not tell which row
+  Enter/Tab would commit; both dropdown row names now
+  append ", highlighted" to the highlighted row, visuals
+  unchanged. Fresh config-dir creation under an extreme
+  umask (0777/0277) masked the requested 0700 down to
+  0000/0500, leaving first saves failing on non-root
+  accounts; engine settings store and app scheduler now
+  heal directories they just created (leaf/owned ancestor
+  exactly 0700, shared ancestor regains only owner rwx,
+  symlink targets untouched, existing dirs unchanged).
+  Residuals: ui crate config_dir.rs has the same
+  fresh-creation bug plus no owner-execute heal,
+  single-instance lock dir and csharp_runner temp dir
+  share the mkdir-mode pattern, menu/palette/calendar
+  focus highlight still color-only, real AT and
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   b6085df7, targeted green `-j1` flock on merged head:
   ui accessible 12/0 Xvfb, app config_dir 2/0; both
   fail-first): the color picker's sampled colour was
