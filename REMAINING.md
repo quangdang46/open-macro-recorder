@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  7f0e0015, targeted green `-j1` flock on merged head:
+  app capped_ 3/0, ui accessible 29/0 Xvfb; UI
+  fail-first, app test authored pre-fix but its red run
+  died on a tmpfs linker bus error before reaching the
+  crate): the app CLI capped byte readers (macro +
+  runner template, `--play`/compiled payload) probed
+  the path kind then did a plain blocking open with no
+  post-open judge, so a regular file swapped for a FIFO
+  after the probe parked `--play`/compile forever and a
+  swapped-in device parked the read on terminal input;
+  probed-regular/unprobeable paths now open
+  `O_NONBLOCK` and must still be regular once opened,
+  only a probed FIFO keeps blocking wait-for-writer and
+  must still be a FIFO once opened (Windows unchanged).
+  All seven file-path "browse..." buttons were
+  identically named for assistive tech (COPY FILE had
+  two indistinguishable ones, source vs destination);
+  each now carries a descriptive accessible name,
+  visible text unchanged. Residuals: probed-FIFO
+  swapped for a device whose open itself parks,
+  Windows/macOS runs of the app change unverified,
+  real AT and Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   468300f2, targeted green `-j1` flock on merged head:
   engine csharp 99/0, ui accessible 28/0 Xvfb; UI
   fail-first, engine tests authored pre-fix but red run
