@@ -254,7 +254,11 @@ fn default_command(action_id: &str) -> Option<SharedCommand> {
         }),
         "ClearClipboardCommand" => shared(ClearClipboardCommand),
         "SetClipboardCommand" => shared(SetClipboardCommand::new("")),
-        "IncrementClpbrdCommand" => shared(IncrementClipboardCommand { value: 0 }),
+        // Prefill 1, not the ctor's 0: the dialog rejects a typed
+        // 0, but its stored-zero preservation (for a 0 loaded
+        // from a file) let an untouched OK on a fresh insert
+        // silently create that no-op value.
+        "IncrementClpbrdCommand" => shared(IncrementClipboardCommand { value: 1 }),
         "IfClipboardCommand" => shared(IfClipboardCommand {
             compared_text: String::new(),
             contains: false,
@@ -320,7 +324,15 @@ fn default_command(action_id: &str) -> Option<SharedCommand> {
             iteration_number: 1,
             mod_flag: false,
         }),
-        "RepeatCommand" => shared(RepeatCommand::new()),
+        // Prefill a count of 1, not the ctor's 0, for the same
+        // reason as INCREMENT CLIPBOARD above: an untouched OK
+        // on a fresh insert must not create the zero-iteration
+        // loop the dialog's validation refuses when typed.
+        "RepeatCommand" => shared({
+            let mut cmd = RepeatCommand::new();
+            cmd.repeat_count = 1;
+            cmd
+        }),
         "LabelCommand" => shared(LabelCommand {
             label_name: String::new(),
         }),
@@ -7731,6 +7743,43 @@ mod tests {
             }
         }
         walk(crate::insert_spec::view_insert_spec(), &mut AppState::new());
+    }
+
+    #[test]
+    fn fresh_repeat_and_increment_inserts_prefill_a_valid_one() {
+        // Both dialogs reject a typed 0 ("Enter a valid number /
+        // value please"), and a stored 0 loaded from a file is
+        // kept on an untouched OK so editing such a command is
+        // not wedged. A FRESH insert used to prefill that same
+        // 0, so the stored-value preservation let an untouched
+        // OK silently create a zero-iteration REPEAT / a no-op
+        // INCREMENT CLIPBOARD — the exact values the validation
+        // exists to refuse. Fresh inserts prefill 1 instead,
+        // like the IF ITERATION insert default.
+        let mut state = AppState::new();
+        let outcome = state.insert_command("RepeatCommand");
+        assert!(matches!(outcome, MenuOutcome::ShowEditDialog { .. }));
+        let cmd = state.collection().commands()[0].clone();
+        let draft = crate::dialogs_edit4::RepeatDraft::load(&*cmd.lock().unwrap()).unwrap();
+        assert_eq!(draft.repeat_count_text, "1");
+        draft.commit(&cmd).unwrap();
+        assert!(matches!(
+            cmd.lock().unwrap().edit_dialog_fields(),
+            Some(EditDialogFields::Repeat(ref f)) if f.repeat_count == 1
+        ));
+        state.cancel_dialog();
+
+        let outcome = state.insert_command("IncrementClpbrdCommand");
+        assert!(matches!(outcome, MenuOutcome::ShowEditDialog { .. }));
+        let cmd = state.collection().commands()[0].clone();
+        let draft = crate::dialogs_edit2::IncrClipDraft::load(&*cmd.lock().unwrap()).unwrap();
+        assert_eq!(draft.value_text, "1");
+        draft.commit(&cmd).unwrap();
+        assert!(matches!(
+            cmd.lock().unwrap().edit_dialog_fields(),
+            Some(EditDialogFields::IncrementClipboard(ref f)) if f.value == 1
+        ));
+        state.cancel_dialog();
     }
 
     #[test]
