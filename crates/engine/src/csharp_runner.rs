@@ -2748,10 +2748,19 @@ fn fresh_temp_dir() -> std::io::Result<PathBuf> {
     // private (0700) on Unix: the default mode under a typical
     // umask leaves it world-readable in a shared /tmp for the
     // whole build+run. (Windows temp dirs are per-user already.)
+    // `mkdir`'s mode is masked by the process umask, so heal
+    // the directory this call just created back to exactly
+    // 0700 — under an extreme umask (0777, or 0277 stripping
+    // owner write) it would otherwise land 0000/0500 and the
+    // project write would fail before `dotnet` even started.
+    // The name is unique to this call and creation fails if
+    // anything already sits there, so no existing directory
+    // or symlink target is ever chmod-ed.
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        crate::settings_store::heal_freshly_created_dir_mode(&dir, true);
     }
     #[cfg(not(unix))]
     std::fs::create_dir(&dir)?;
@@ -3977,6 +3986,76 @@ mod tests {
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(mode, 0o700, "temp dir mode {mode:o} is not private");
+    }
+
+    /// Child half of
+    /// [`fresh_temp_dir_survives_extreme_umask`]: runs only when
+    /// the parent test re-execs this binary with the umask in
+    /// the environment (umask is process-wide, so setting it
+    /// in-process would race the parallel tests). Without the
+    /// environment it is a no-op. Prints the created directory
+    /// so the parent can check its mode and clean it up.
+    #[cfg(unix)]
+    #[test]
+    fn extreme_umask_temp_dir_child() {
+        let Ok(mask) = std::env::var("OMR_CSHARP_EXTREME_UMASK_MASK") else {
+            return;
+        };
+        let mask = u32::from_str_radix(&mask, 8).unwrap();
+        // SAFETY: umask has no preconditions; this process runs
+        // only this test (the parent passes `--exact`).
+        unsafe { libc::umask(mask as libc::mode_t) };
+        let dir = fresh_temp_dir().expect("temp dir");
+        write_throwaway_project(&dir, "class Program {}", "net8.0", false, None)
+            .expect("write throwaway project");
+        println!("OMR_CSHARP_TEMP_DIR={}", dir.display());
+    }
+
+    /// `mkdir`'s mode is masked by the process umask, so under
+    /// an extreme umask (`0777`, or `0277` stripping owner
+    /// write) the throwaway project dir was minted `0000`/`0500`
+    /// despite the requested `0700` — the project write then
+    /// failed with EACCES and every `RUN CSHARP` errored before
+    /// `dotnet` even started. A directory this call just
+    /// created must land exactly `0700` (healed, never widened
+    /// past owner), like the config-dir ensure.
+    #[cfg(unix)]
+    #[test]
+    fn fresh_temp_dir_survives_extreme_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        for mask in [0o777u32, 0o277] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "csharp_runner::tests::extreme_umask_temp_dir_child",
+                    "--nocapture",
+                ])
+                .env("OMR_CSHARP_EXTREME_UMASK_MASK", format!("{mask:o}"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let dir = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("OMR_CSHARP_TEMP_DIR="))
+                .map(PathBuf::from);
+            let mode = dir
+                .as_ref()
+                .map(|dir| std::fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o777);
+            let project_written = dir
+                .as_ref()
+                .is_some_and(|dir| dir.join("Program.cs").exists());
+            if let Some(dir) = &dir {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            assert!(
+                output.status.success(),
+                "temp project under umask {mask:o} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(mode, Some(0o700), "temp dir under umask {mask:o}");
+            assert!(project_written, "project missing under umask {mask:o}");
+        }
     }
 
     #[test]

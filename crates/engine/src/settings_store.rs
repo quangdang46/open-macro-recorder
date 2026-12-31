@@ -1885,10 +1885,11 @@ fn create_owner_only_dir(
     Ok(())
 }
 
-/// Restore usable owner access on a directory
-/// [`create_owner_only_dir`] just created, whose requested
-/// mode the process umask may have masked away (see the call
-/// site). An owner-only directory (the leaf, a named owned
+/// Restore usable owner access on a directory the caller
+/// just created ([`create_owner_only_dir`], the `RUN CSHARP`
+/// throwaway project dir), whose requested mode the process
+/// umask may have masked away (see the call sites). An
+/// owner-only directory (the leaf, a named owned
 /// ancestor) lands exactly `0700` — group/other were never
 /// granted at creation, so nothing is widened; any other
 /// created ancestor keeps its group/other (and inherited
@@ -1901,7 +1902,7 @@ fn create_owner_only_dir(
 /// open with — through the named entry re-checked
 /// immediately before, so a swapped-in symlink's target is
 /// never chmod-ed. Off unix this is a no-op.
-fn heal_freshly_created_dir_mode(dir: &Path, owner_only: bool) {
+pub(crate) fn heal_freshly_created_dir_mode(dir: &Path, owner_only: bool) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
