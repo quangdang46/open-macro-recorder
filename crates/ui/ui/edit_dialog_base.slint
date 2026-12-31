@@ -2050,7 +2050,10 @@ export component EditableCombo inherits Rectangle {
                 width: parent.width - root.dd-scroll-w;
                 height: 22px;
                 accessible-role: list-item;
-                accessible-label: item;
+                // Highlight (blue fill) is the row Enter commits and
+                // can differ from the committed current-index that
+                // item-selected reports; carry it in the name.
+                accessible-label: item + (i == root.highlighted-index ? ", highlighted" : "");
                 accessible-item-index: i;
                 accessible-item-count: root.values.length;
                 accessible-item-selectable: true;
@@ -2234,7 +2237,10 @@ export component ComboPopup inherits Rectangle {
                 width: parent.width - root.dd-scroll-w;
                 height: 22px;
                 accessible-role: list-item;
-                accessible-label: item;
+                // Highlight (blue fill) is the row Enter commits and
+                // can differ from the committed current-index that
+                // item-selected reports; carry it in the name.
+                accessible-label: item + (i == root.highlighted-index ? ", highlighted" : "");
                 accessible-item-index: i;
                 accessible-item-count: root.values.length;
                 accessible-item-selectable: true;

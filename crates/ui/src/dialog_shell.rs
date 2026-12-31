@@ -11131,7 +11131,7 @@ mod tests {
         for needle in [
             "accessible-role: list;",
             "accessible-role: list-item;",
-            "accessible-label: item;",
+            "accessible-label: item + (i == root.highlighted-index ? \", highlighted\" : \"\");",
             "accessible-item-index: i;",
             "accessible-item-selectable: true;",
             "accessible-item-selected: i == root.current-index;",
@@ -11529,6 +11529,40 @@ mod tests {
                 .count(),
             2,
             "poll and confirm must both update sampled-rgb"
+        );
+    }
+
+    /// Combo dropdown rows: the keyboard-highlighted row (the one
+    /// Enter/Tab commits) is marked only by the blue fill, while
+    /// `accessible-item-selected` reports the committed
+    /// `current-index` — once arrows move the highlight away from
+    /// the committed value, a screen reader user browsing the open
+    /// list hears the old value as selected and no sign which row
+    /// Enter will pick. The highlight must ride in the row name
+    /// (same idiom as calendar selected/today) in BOTH dropdown
+    /// implementations (in-window list and external ComboPopup);
+    /// unhighlighted rows keep the bare item text.
+    #[test]
+    fn combo_dropdown_row_accessible_name_carries_highlight() {
+        let base = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/edit_dialog_base.slint"),
+        )
+        .unwrap();
+        assert_eq!(
+            base.matches(
+                "accessible-label: item + (i == root.highlighted-index \
+                 ? \", highlighted\" : \"\");"
+            )
+            .count(),
+            2,
+            "both combo dropdowns must carry the highlight in the row name"
+        );
+        // The committed value stays announced via item-selected.
+        assert_eq!(
+            base.matches("accessible-item-selected: i == root.current-index;")
+                .count(),
+            2,
+            "committed selection must stay in accessible-item-selected"
         );
     }
 
