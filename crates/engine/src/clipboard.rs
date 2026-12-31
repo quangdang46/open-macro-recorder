@@ -132,6 +132,35 @@ fn rearm_clipboard_write_warnings(host: &dyn PlatformHost) {
     }
 }
 
+/// The clipboard proved readable again: re-arm every
+/// read-failed warning (IF CLIPBOARD, INCREMENT CLIPBOARD
+/// and the REPEAT count share the one text-read path, so one
+/// reader's landed read proves readability for all three —
+/// or a second failure after the intervening success stays
+/// latched silent). An oversize read counts here: its size
+/// was determined, so the clipboard was readable even though
+/// the text was not returned.
+fn rearm_clipboard_read_failed_warnings(host: &dyn PlatformHost) {
+    for key in [
+        WARN_INCREMENT_READ_FAILED,
+        WARN_REPEAT_READ_FAILED,
+        WARN_IF_READ_FAILED,
+    ] {
+        host.forget_backend_warning_key(key);
+    }
+}
+
+/// A clipboard text read landed within its cap: re-arm the
+/// read-failed warnings and the IF CLIPBOARD too-large
+/// warning (a landed integer read fits its 64 KiB cap, far
+/// under the IF cap, and a landed IF read is the too-large
+/// warning's own recovery, so either proves the clipboard
+/// fits again).
+fn rearm_clipboard_read_warnings(host: &dyn PlatformHost) {
+    rearm_clipboard_read_failed_warnings(host);
+    host.forget_backend_warning_key(WARN_IF_TOO_LARGE);
+}
+
 /// Opaque clipboard snapshot — implementation of the `object` returned by
 /// `ClipboardHelper.Snapshot()`. `Formats` wraps whatever
 /// `PlatformHost::clipboard_snapshot_formats` produced (the Windows backend
@@ -604,6 +633,16 @@ fn restore_or_warn(
         for (key, msg) in clipboard_loss_warnings() {
             host.forget_backend_warning(key, &msg);
         }
+        // The restore write landing also proves the clipboard
+        // writable again, like a landed SET/CLEAR, so it
+        // re-arms the write/clear failure warnings too. The
+        // converse deliberately does not hold: a landed
+        // SET/CLEAR/write does not re-arm the loss warnings,
+        // because the dance's own clear/write land before
+        // every restore and would then warn on every
+        // iteration of a loop whose restore persistently
+        // fails — only a clean restore re-arms those.
+        rearm_clipboard_write_warnings(host);
     } else {
         let (key, msg) = clipboard_loss_warnings()[loss.unwrap_or(3)].clone();
         host.queue_backend_warning(key, msg);
@@ -1678,18 +1717,23 @@ pub(crate) enum ClipboardInteger {
 pub(crate) fn clipboard_integer(host: &dyn PlatformHost) -> ClipboardInteger {
     let parsed = match host.clipboard_get_text_capped(MAX_CLIPBOARD_NUMERIC_BYTES) {
         ClipboardTextRead::Text(Some(text)) => {
-            // A landed read: the clipboard is readable again, so
-            // a later read failure (INCREMENT or REPEAT count,
-            // the two readers of this helper) warns anew.
-            host.forget_backend_warning_key(WARN_INCREMENT_READ_FAILED);
-            host.forget_backend_warning_key(WARN_REPEAT_READ_FAILED);
+            // A landed read: the clipboard is readable again
+            // (and fits this cap), so a later read failure —
+            // INCREMENT, REPEAT count or IF CLIPBOARD, the
+            // readers sharing this path — warns anew.
+            rearm_clipboard_read_warnings(host);
             match parse_integer(&text) {
                 Some(value) => ClipboardInteger::Value(value),
                 None => ClipboardInteger::NotInteger,
             }
         }
         ClipboardTextRead::Text(None) => ClipboardInteger::ReadFailed,
-        ClipboardTextRead::TooLarge => ClipboardInteger::NotInteger,
+        ClipboardTextRead::TooLarge => {
+            // Oversize, but readable: the size was determined,
+            // so a later read failure is a new stretch.
+            rearm_clipboard_read_failed_warnings(host);
+            ClipboardInteger::NotInteger
+        }
     };
     if matches!(parsed, ClipboardInteger::Value(_)) {
         // The clipboard holds an integer again: a later
@@ -1855,11 +1899,11 @@ pub(crate) fn clipboard_matches_stoppable(
         ClipboardTextRead::Text(text) => {
             if text.is_some() {
                 // An in-cap read landed: a later oversize
-                // clipboard or failed read warns again.
-                // `Text(None)` is a failed read, not evidence
-                // either recovered.
-                host.forget_backend_warning_key(WARN_IF_TOO_LARGE);
-                host.forget_backend_warning_key(WARN_IF_READ_FAILED);
+                // clipboard or failed read (IF, INCREMENT or
+                // REPEAT count — one shared read path) warns
+                // again. `Text(None)` is a failed read, not
+                // evidence either recovered.
+                rearm_clipboard_read_warnings(host);
             } else if !stopped() {
                 host.queue_backend_warning(
                     WARN_IF_READ_FAILED,
@@ -1872,6 +1916,10 @@ pub(crate) fn clipboard_matches_stoppable(
             clipboard_value_matches(text.as_deref(), compared_text, compare_type)
         }
         ClipboardTextRead::TooLarge => {
+            // Oversize, but readable: the size was determined,
+            // so a later read failure is a new stretch (the
+            // too-large warning itself stays latched).
+            rearm_clipboard_read_failed_warnings(host);
             // Past a zero cap the clipboard is provably
             // non-empty, which is all an effectively-empty-needle
             // Contains asks; every other oversize read is the
@@ -3270,6 +3318,158 @@ mod tests {
             "repeat must be a distinct line: {warnings:?}"
         );
         assert_ne!(warnings[0].1, warnings[5].1);
+    }
+
+    #[test]
+    fn clipboard_read_and_restore_success_rearm_related_warnings() {
+        // The read-failed warnings (IF CLIPBOARD, INCREMENT
+        // CLIPBOARD, REPEAT count) share one text-read path, but
+        // each used to re-arm only on its own reader's success:
+        // a read failure, an intervening successful read by a
+        // sibling command, then a second failure stayed latched
+        // silent even though the clipboard had demonstrably been
+        // readable in between. Likewise a landed TYPE TEXT
+        // restore is a clipboard write, but it re-armed only the
+        // loss warnings, not the write/clear failure warnings.
+        let keys = |host: &MockHost| host.warnings().into_iter().map(|w| w.0).collect::<Vec<_>>();
+
+        // IF read-failed re-armed by a landed integer read.
+        let host = MockHost::new(false).with_text("41").snapshot_unreadable();
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(keys(&host), vec![WARN_IF_READ_FAILED]);
+        host.snapshot_unreadable.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            clipboard_integer(&host),
+            ClipboardInteger::Value(41)
+        ));
+        host.snapshot_unreadable.store(true, Ordering::Relaxed);
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(keys(&host), vec![WARN_IF_READ_FAILED, WARN_IF_READ_FAILED]);
+
+        // INCREMENT read-failed re-armed by a landed IF read.
+        let host = MockHost::new(false).with_text("41").snapshot_unreadable();
+        assert!(!increment_clipboard(1, &host));
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(keys(&host), vec![WARN_INCREMENT_READ_FAILED]);
+        host.snapshot_unreadable.store(false, Ordering::Relaxed);
+        assert!(clipboard_matches(&host, "41", ClipboardCompareType::Equals));
+        host.snapshot_unreadable.store(true, Ordering::Relaxed);
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(
+            keys(&host),
+            vec![WARN_INCREMENT_READ_FAILED, WARN_INCREMENT_READ_FAILED]
+        );
+
+        // IF too-large re-armed by a landed integer read (its
+        // 64 KiB cap is far under the IF cap, so the clipboard
+        // provably fits again).
+        let host = MockHost::new(false).with_text("41").text_too_large();
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(keys(&host), vec![WARN_IF_TOO_LARGE]);
+        host.text_too_large.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            clipboard_integer(&host),
+            ClipboardInteger::Value(41)
+        ));
+        host.text_too_large.store(true, Ordering::Relaxed);
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(keys(&host), vec![WARN_IF_TOO_LARGE, WARN_IF_TOO_LARGE]);
+
+        // An oversize read still proves the clipboard readable
+        // (its size was determined), so it re-arms the
+        // read-failed warning without re-arming too-large.
+        let host = MockHost::new(false).with_text("41").snapshot_unreadable();
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(keys(&host), vec![WARN_IF_READ_FAILED]);
+        host.snapshot_unreadable.store(false, Ordering::Relaxed);
+        host.text_too_large.store(true, Ordering::Relaxed);
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        host.text_too_large.store(false, Ordering::Relaxed);
+        host.snapshot_unreadable.store(true, Ordering::Relaxed);
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(
+            keys(&host),
+            vec![WARN_IF_READ_FAILED, WARN_IF_TOO_LARGE, WARN_IF_READ_FAILED]
+        );
+
+        // A landed restore re-arms the write-failed warnings:
+        // the restore write landing proves the clipboard
+        // writable again, like a landed SET/CLEAR.
+        let host = MockHost::new(false).with_text("41").contended();
+        assert!(!increment_clipboard(1, &host));
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(keys(&host), vec![WARN_INCREMENT_WRITE_FAILED]);
+        restore_or_warn(
+            ClipboardSnapshot::Text(Some("41".into())),
+            &host,
+            None,
+            None,
+        );
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(
+            keys(&host),
+            vec![WARN_INCREMENT_WRITE_FAILED, WARN_INCREMENT_WRITE_FAILED]
+        );
+
+        // Deliberate asymmetry: a landed SET does NOT re-arm
+        // the restore-failed loss warning. The TYPE TEXT
+        // dance's own clear/write land before every restore,
+        // so re-arming there would warn on every iteration of
+        // a loop whose restore persistently fails; only a
+        // clean restore re-arms the loss warnings.
+        let host = MockHost::new(false).with_text("keep").restore_fails();
+        restore_or_warn(
+            ClipboardSnapshot::Text(Some("keep".into())),
+            &host,
+            None,
+            None,
+        );
+        assert!(set_clipboard_value("other", &host));
+        restore_or_warn(
+            ClipboardSnapshot::Text(Some("keep".into())),
+            &host,
+            None,
+            None,
+        );
+        assert_eq!(keys(&host), vec!["type-text-clipboard-restore-failed"]);
     }
 
     #[test]
