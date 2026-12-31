@@ -4113,6 +4113,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn set_and_clear_clipboard_warnings_rearm_each_other() {
+        // A landed SET proves the clipboard opens for writing
+        // again, and a landed CLEAR proves the same for a write:
+        // each must re-arm the other's failure warning, or a
+        // second failure after the intervening success stays
+        // latched silent and the next PASTE pastes stale text
+        // with no clue why.
+        let commands = Vec::new();
+        let settings = Settings::default();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let warn_keys = |host: &MockHost| {
+            host.warnings
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|w| w.0.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // CLEAR fails, SET lands, CLEAR fails again: warns twice.
+        host.clipboard_clear_fails.store(true, Ordering::Relaxed);
+        let mut c = ClearClipboardCommand;
+        run(&mut c, 0, &commands, &host, &mut playback, &settings);
+        let mut s = SetClipboardCommand::new("new");
+        run(&mut s, 0, &commands, &host, &mut playback, &settings);
+        let mut c = ClearClipboardCommand;
+        run(&mut c, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(
+            warn_keys(&host),
+            vec![
+                "clear-clipboard-write-failed",
+                "clear-clipboard-write-failed"
+            ]
+        );
+
+        // SET fails (contended gate), CLEAR lands, SET fails
+        // again: warns twice.
+        host.clipboard_clear_fails.store(false, Ordering::Relaxed);
+        host.clipboard_gate_free.store(false, Ordering::Relaxed);
+        let mut s = SetClipboardCommand::new("newer");
+        run(&mut s, 0, &commands, &host, &mut playback, &settings);
+        let mut c = ClearClipboardCommand;
+        run(&mut c, 0, &commands, &host, &mut playback, &settings);
+        let mut s = SetClipboardCommand::new("newest");
+        run(&mut s, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(
+            warn_keys(&host),
+            vec![
+                "clear-clipboard-write-failed",
+                "clear-clipboard-write-failed",
+                "set-clipboard-write-failed",
+                "set-clipboard-write-failed"
+            ]
+        );
+    }
+
     // ---------- date formatting ----------
 
     #[test]
