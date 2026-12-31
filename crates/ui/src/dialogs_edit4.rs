@@ -2721,7 +2721,9 @@ impl UrlDraft {
         // (fullwidth "example" opens `example.com`, a circled
         // letter opens the plain letter, halfwidth katakana
         // opens the fullwidth label; only the dot separators
-        // stay) and for
+        // stay), for the casefold-only mappings NFKC leaves
+        // stable (ᾳ opens αι, ᲀ opens в; pure case folding
+        // stays), and for
         // chars IDNA rejects or silently strips anywhere in a
         // label (bidi controls,
         // private use, U+FFFD, tag chars; soft hyphen, ZWSP,
@@ -2889,6 +2891,7 @@ impl UrlDraft {
                 let is_separator =
                     |c: char| matches!(c, '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}');
                 let nfkc = icu_normalizer::ComposingNormalizerBorrowed::new_nfkc();
+                let uts46 = icu_normalizer::uts46::Uts46MapperBorrowed::new();
                 chars.iter().enumerate().any(|(i, &c)| {
                     // Compatibility-mapped forms beyond the
                     // fullwidth range below: circled and
@@ -2916,6 +2919,36 @@ impl UrlDraft {
                     if !c.is_ascii() && !is_separator(c) {
                         let mut buf = [0u8; 4];
                         if !nfkc.is_normalized(c.encode_utf8(&mut buf)) {
+                            return true;
+                        }
+                        // Casefold-only UTS46 mappings NFKC
+                        // leaves stable: Greek letters with
+                        // ypogegrammeni expand to the vowel plus
+                        // iota (ᾳ opens αι), the combining
+                        // ypogegrammeni U+0345 becomes a full
+                        // iota, and the Cyrillic small letters
+                        // U+1C80..=U+1C88 map onto the ordinary
+                        // letters (ᲀ opens в), so the saved
+                        // spelling is not the host that opens.
+                        // Pure case folding stays accepted: a
+                        // mapping onto the char itself, its
+                        // lower-case or its upper-case form (an
+                        // upper-case IDN label, the small
+                        // Cherokee letters IDNA maps onto their
+                        // capitals) is the same host. An empty
+                        // mapping is an ignored char and a
+                        // U+FFFD mapping a disallowed one; both
+                        // keep their existing handling below
+                        // (the ignored/disallowed lists, and
+                        // emoji labels a browser opens as shown).
+                        let mapped: String =
+                            uts46.map_normalize(std::iter::once(c)).collect();
+                        if !mapped.is_empty()
+                            && !mapped.contains('\u{FFFD}')
+                            && !mapped.chars().eq(std::iter::once(c))
+                            && !mapped.chars().eq(c.to_lowercase())
+                            && !mapped.chars().eq(c.to_uppercase())
+                        {
                             return true;
                         }
                     }
@@ -7848,6 +7881,23 @@ mod tests {
                 "https://\u{30AB}\u{30BF}\u{30AB}\u{30CA}.example/",
                 "https://\u{30AB}\u{30BF}\u{30AB}\u{30CA}.example/",
             ),
+            // The spelling a casefold-mapped host (below) opens
+            // as, and Cherokee in either case: IDNA maps the
+            // small Cherokee letters onto their capitals, which
+            // is case folding, not a different host, like the
+            // upper-case IDN label above.
+            (
+                "https://\u{3B1}\u{3B9}.example/",
+                "https://\u{3B1}\u{3B9}.example/",
+            ),
+            (
+                "https://\u{AB70}.example/",
+                "https://\u{AB70}.example/",
+            ),
+            (
+                "https://\u{13A0}.example/",
+                "https://\u{13A0}.example/",
+            ),
             (
                 "https://\u{24D0}:pass@example.com/",
                 "https://\u{24D0}:pass@example.com/",
@@ -8225,6 +8275,29 @@ mod tests {
             "https://ex\u{FB2E}ample.com/",
             "https://ex%E2%92%90ample.com/",
             "https://ex%EF%BD%B6ample.com/",
+            // Casefold-only UTS46 mappings NFKC leaves stable:
+            // Greek letters with ypogegrammeni/prosgegrammeni
+            // (small and capital) expand to the vowel plus iota
+            // (ᾳ and ᾼ both open αι, ᾀ/ᾈ open ἀι), the combining
+            // ypogegrammeni U+0345 becomes a full iota, and the
+            // Cyrillic small letters U+1C80..=U+1C88 map onto
+            // the ordinary letters (ᲀ opens в, ᲈ opens ꙋ) — so
+            // the saved spelling is not the host that opens,
+            // exactly as with the compatibility forms above.
+            // The percent-encoded spellings decode to the same
+            // chars. Pure case folding (the Cherokee pair and
+            // the upper-case IDN label in the accepted list)
+            // stays accepted.
+            "https://\u{1FB3}.example/",
+            "https://\u{1F80}.example/",
+            "https://\u{1F88}.example/",
+            "https://\u{1FBC}.example/",
+            "https://a\u{345}.example/",
+            "https://\u{345}.example/",
+            "https://\u{1C80}.example/",
+            "https://\u{1C88}.example/",
+            "https://%E1%BE%B3.example/",
+            "https://%E1%B2%80.example/",
             // Quote spellings the paste cleanup does not unwrap
             // (single quotes, a wrapping pair around a URL that
             // itself contains quotes) are not the address itself:

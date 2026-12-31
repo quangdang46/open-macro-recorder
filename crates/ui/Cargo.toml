@@ -28,8 +28,8 @@ directories.workspace = true
 chrono.workspace = true
 ab_glyph = "0.2.32"
 # Canonical decomposition tables for Find's decomposed/precomposed
-# matching (edit_flow::find_search_chars) and NFKC tables for the
-# OPEN WEBSITE host check (dialogs_edit4). Already in the workspace
+# matching (edit_flow::find_search_chars) and NFKC/UTS46 tables for
+# the OPEN WEBSITE host check (dialogs_edit4). Already in the workspace
 # lockfile via Slint, so no new crates enter the tree.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 
