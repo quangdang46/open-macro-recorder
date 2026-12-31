@@ -195,6 +195,11 @@ export component LauncherWindow inherits DialogWindow {
 
     in property <[LauncherRow]> rows;
 
+    // "<hotkey>, playing" while a macro replays, "" when idle —
+    // pushed by Rust in refresh_rows. Feeds the polite live region
+    // below; not painted (the green row tint is the visual mark).
+    in property <string> playing-announcement: "";
+
     /// True while the window is "minimised to tray" — the parent hides the
     /// window and restores it via `show-requested` (tray double-click /
     /// "Show Hotkey Macro Launcher tool" / second-instance ShowMe).
@@ -1459,6 +1464,33 @@ export component LauncherWindow inherits DialogWindow {
                     root.scroll-request = -1;
                 }
             }
+        }
+
+        // Persistent polite live region for playback start. A
+        // global hotkey starts a macro while focus (and the screen
+        // reader) sits in another app, and the row's ", playing"
+        // name flip alone is never announced: rows are rebuilt
+        // wholesale on the playing change, so a live region on the
+        // row itself would be inserted already-changed. This
+        // element exists from window creation and only its label
+        // flips ("" -> "<hotkey>, playing" -> ""), so AT announces
+        // which hotkey started; clearing to "" on finish stays
+        // silent (the playback strip already announces Stopped,
+        // and with hide-play-window set this is the only surface
+        // naming the macro). 1x1 clipped + transparent: no visual
+        // change, but present in the accessibility tree.
+        Text {
+            x: 0px;
+            y: 0px;
+            width: 1px;
+            height: 1px;
+            text: root.playing-announcement;
+            color: transparent;
+            font-size: 1px;
+            overflow: clip;
+            accessible-role: text;
+            accessible-label: root.playing-announcement;
+            accessible-live-region: polite;
         }
 
         // ---- label1: verbatim designer text, Anchor=Bottom ----------------

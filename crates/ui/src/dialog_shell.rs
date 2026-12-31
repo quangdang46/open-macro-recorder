@@ -11943,6 +11943,58 @@ mod tests {
         }
     }
 
+    /// Launcher playback start must be announced, not just named
+    /// on the row: a global hotkey starts a macro while focus sits
+    /// in another app, and `refresh_rows` rebuilds the rows model
+    /// wholesale on the playing change, so a live region on the
+    /// row itself would be inserted already-changed and missed.
+    /// A single persistent 1x1 live region whose label flips
+    /// "" -> "<hotkey>, playing" -> "" announces which hotkey
+    /// started (the strip only says "Playing...", and says
+    /// nothing when hide-play-window is set); clearing stays
+    /// silent so finish is not double-announced with the strip's
+    /// Stopped. Audit pins: main-window caption flips are
+    /// user-initiated (open/save/register, mirrored in the OS
+    /// window title), the update-progress status is set before
+    /// the form shows and never flips, and trial text is static —
+    /// none of those may gain a live region.
+    #[test]
+    fn launcher_playing_start_is_polite_live_region() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+        let launcher = read("ui/launcher_window.slint");
+        assert_eq!(
+            launcher.matches("accessible-live-region: polite;").count(),
+            1,
+            "exactly one persistent launcher live region"
+        );
+        assert!(
+            !launcher.contains("accessible-live-region: assertive;"),
+            "launcher playing state must not interrupt AT"
+        );
+        assert!(
+            launcher.contains("in property <string> playing-announcement:")
+                && launcher.contains("accessible-label: root.playing-announcement;"),
+            "live region must sit on the playing-announcement label"
+        );
+        let bin = read("src/bin/openrecorder-launcher.rs");
+        assert!(
+            bin.contains("window.set_playing_announcement(announcement.into());")
+                && bin.contains(r#"format!("{}, playing", e.hotkey_display())"#),
+            "refresh_rows must feed the live region the playing hotkey"
+        );
+        for (name, rel) in [
+            ("main window", "ui/main_window.slint"),
+            ("update progress", "ui/dialogs/misc_update_progress.slint"),
+            ("trial", "ui/dialogs/misc_trial.slint"),
+        ] {
+            assert!(
+                !read(rel).contains("accessible-live-region"),
+                "{name} text does not flip asynchronously; no live region"
+            );
+        }
+    }
+
     /// Update-failure dialog headline/footer + bulk-timeouts
     /// headline: the reason the dialog opened (free-upgrades
     /// period over, what to do) and its footer lived only in plain
