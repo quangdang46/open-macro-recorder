@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  2b27240b, targeted green `-j1` flock on merged head:
+  engine lock_dir 4/0, ui calendar_day_accessible_name
+  1/0 Xvfb; both fail-first): the single-instance lock
+  dir was created mode 0700 with no heal, so under
+  extreme umask (0777/0277) it landed 0000/0500 and the
+  dir flock silently degraded to file-flock-only on
+  every launch; freshly created lock dirs (and missing
+  ancestors) now heal via the shared settings-store
+  helper (leaf exactly 0700, created shared ancestor
+  regains only owner rwx, symlink/existing dirs
+  untouched). The calendar keyboard-focus day was
+  solid-blue only while its accessible name carried
+  just selected/today, so a screen-reader user could
+  not tell which day Enter would commit; the name now
+  appends ", focused". Residuals: menu (menu_strip/
+  context_menu/menus) and palette popup highlight
+  still color-only, pre-existing 0000 lock dir not
+  healed (degrades until removed), dotnet-created
+  files umask-masked, real AT and Windows/macOS/
+  desktop DOC-20; maintainer decisions, glyph/
+  halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   d7508e38, targeted green `-j1` flock on merged head:
   ui config_dir 7/0 Xvfb, engine extreme_umask 4/0;
   both fail-first): the ui crate config-dir mirror
