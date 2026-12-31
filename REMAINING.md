@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  04125346, targeted green `-j1` flock on merged head:
+  engine single_instance 51/0, ui accessible 19/0 Xvfb;
+  both fail-first): the single-instance/playback lock
+  file itself was created 0600 masked by extreme umask
+  to 0000/0400, so later launches could never reopen it
+  and fell back to forward-first/unguarded (duplicate
+  GUI, overlapping --play) until manual removal; fresh
+  creation is now exclusive and healed to exactly 0600
+  through its own fd, existing/symlink/dir/FIFO entries
+  untouched. The update-failure headline/footer and
+  bulk-timeouts headline were plain Text a screen
+  reader never heard; they now carry accessible text
+  role with their own text (record-strip residual was
+  stale: only its two already-labelled buttons exist,
+  pinned by test). Residuals: fallback-prompt.log and
+  settings save-lock token fresh creation under extreme
+  umask, pre-existing 0000 lock file not healed, real
+  AT and Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   47a7d827, targeted green `-j1` flock on merged head:
   ui linux_autostart/playback_strip 29/0 Xvfb, app
   ensure_shared_dir 1/0; both fail-first): the ui
