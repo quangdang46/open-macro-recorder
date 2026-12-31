@@ -2716,8 +2716,14 @@ impl UrlDraft {
         // the encoded authority delimiters (`%23`, `%2F`,
         // `%3A`, `%40`, …) decode to chars no host may carry,
         // as do the fullwidth/small forms IDNA maps onto that
-        // punctuation. Spaces later in the address (path/query)
-        // stay accepted, as do real userinfo, empty userinfo
+        // punctuation. The same goes for chars IDNA rejects or
+        // silently strips anywhere in a label (bidi controls,
+        // private use, U+FFFD, tag chars; soft hyphen, ZWSP,
+        // BOM and the other ignored format chars), and for
+        // ZWNJ/ZWJ outside their IDNA contexts — the Persian
+        // and Indic spellings stay valid. Spaces later in the
+        // address (path/query) stay accepted, as do real
+        // userinfo, empty userinfo
         // (browsers normalise the bare `@` away and keep a
         // `:pass@` password, so nothing is hidden or lost), an
         // empty port and a bracketed IPv6 host. A bracketed
@@ -2775,6 +2781,148 @@ impl UrlDraft {
                     '\u{FE55}' | '\u{FE56}' | '\u{FE5F}' | '\u{FE64}' | '\u{FE65}' | '\u{FE67}'
                     | '\u{FE68}' | '\u{FE6A}' | '\u{FE6B}' => true,
                     _ => false,
+                })
+            }
+            // Chars IDNA processing rejects outright or silently
+            // strips from a host, anywhere in a label (the
+            // blank-label check below only caught a label made
+            // of nothing else): the bidi controls/marks, private
+            // use, U+FFFD and the other specials, tag chars and
+            // noncharacters name no host a browser can open,
+            // while the ignored format chars (soft hyphen,
+            // zero-width space, BOM, grapheme/word joiner,
+            // Hangul/Khmer/Mongolian fillers, variation
+            // selectors, shorthand/musical format controls) are
+            // dropped, so the browser opens a different host
+            // than the one typed (`ex<soft hyphen>ample.com`
+            // opens `example.com`). ZWNJ/ZWJ are the exception:
+            // they are real IDN spelling in the contexts IDNA
+            // allows — ZWNJ between Arabic-/Syriac-script
+            // letters (the Persian label) and either joiner
+            // after a virama (Indic conjuncts, the label-final
+            // Malayalam chillu) — and reject elsewhere, as a
+            // browser rejects them.
+            fn has_idna_mapped_or_disallowed_host_char(host: &str) -> bool {
+                fn is_virama(c: char) -> bool {
+                    // Canonical combining class 9 (virama).
+                    matches!(
+                        c,
+                        '\u{94D}'
+                            | '\u{9CD}'
+                            | '\u{A4D}'
+                            | '\u{ACD}'
+                            | '\u{B4D}'
+                            | '\u{BCD}'
+                            | '\u{C4D}'
+                            | '\u{CCD}'
+                            | '\u{D3B}'..='\u{D3C}'
+                            | '\u{D4D}'
+                            | '\u{DCA}'
+                            | '\u{E3A}'
+                            | '\u{EBA}'
+                            | '\u{F84}'
+                            | '\u{1039}'..='\u{103A}'
+                            | '\u{1714}'..='\u{1715}'
+                            | '\u{1734}'
+                            | '\u{17D2}'
+                            | '\u{1A60}'
+                            | '\u{1B44}'
+                            | '\u{1BAA}'..='\u{1BAB}'
+                            | '\u{1BF2}'..='\u{1BF3}'
+                            | '\u{2D7F}'
+                            | '\u{A806}'
+                            | '\u{A82C}'
+                            | '\u{A8C4}'
+                            | '\u{A953}'
+                            | '\u{A9C0}'
+                            | '\u{AAF6}'
+                            | '\u{ABED}'
+                            | '\u{10A3F}'
+                            | '\u{11046}'
+                            | '\u{11070}'
+                            | '\u{1107F}'
+                            | '\u{110B9}'
+                            | '\u{11133}'..='\u{11134}'
+                            | '\u{111C0}'
+                            | '\u{11235}'
+                            | '\u{112EA}'
+                            | '\u{1134D}'
+                            | '\u{11442}'
+                            | '\u{114C2}'
+                            | '\u{115BF}'
+                            | '\u{1163F}'
+                            | '\u{116B6}'
+                            | '\u{1172B}'
+                            | '\u{11839}'
+                            | '\u{1193D}'..='\u{1193E}'
+                            | '\u{119E0}'
+                            | '\u{11A34}'
+                            | '\u{11A47}'
+                            | '\u{11A99}'
+                            | '\u{11C3F}'
+                            | '\u{11D44}'..='\u{11D45}'
+                            | '\u{11D97}'
+                            | '\u{11F41}'..='\u{11F42}'
+                    )
+                }
+                fn is_joining_script_letter(c: char) -> bool {
+                    c.is_alphabetic()
+                        && matches!(
+                            c,
+                            '\u{600}'..='\u{6FF}'
+                                | '\u{700}'..='\u{74F}'
+                                | '\u{750}'..='\u{77F}'
+                                | '\u{8A0}'..='\u{8FF}'
+                                | '\u{FB50}'..='\u{FDFF}'
+                                | '\u{FE70}'..='\u{FEFF}'
+                        )
+                }
+                let chars: Vec<char> = host.chars().collect();
+                let is_separator =
+                    |c: char| matches!(c, '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}');
+                chars.iter().enumerate().any(|(i, &c)| {
+                    let prev = i
+                        .checked_sub(1)
+                        .map(|j| chars[j])
+                        .filter(|&p| !is_separator(p));
+                    let next = chars.get(i + 1).copied().filter(|&n| !is_separator(n));
+                    match c {
+                        '\u{200C}' => {
+                            !(prev.is_some_and(is_virama)
+                                && next.is_none_or(|n| n.is_alphabetic() && !n.is_ascii()))
+                                && !(prev.is_some_and(is_joining_script_letter)
+                                    && next.is_some_and(is_joining_script_letter))
+                        }
+                        '\u{200D}' => {
+                            !(prev.is_some_and(is_virama)
+                                && next.is_none_or(|n| n.is_alphabetic() && !n.is_ascii()))
+                        }
+                        '\u{AD}'
+                        | '\u{34F}'
+                        | '\u{61C}'
+                        | '\u{115F}'..='\u{1160}'
+                        | '\u{17B4}'..='\u{17B5}'
+                        | '\u{180B}'..='\u{180F}'
+                        | '\u{200B}'
+                        | '\u{200E}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{206F}'
+                        | '\u{3164}'
+                        | '\u{E000}'..='\u{F8FF}'
+                        | '\u{FDD0}'..='\u{FDEF}'
+                        | '\u{FE00}'..='\u{FE0F}'
+                        | '\u{FEFF}'
+                        | '\u{FFA0}'
+                        | '\u{FFF0}'..='\u{FFFF}'
+                        | '\u{1BCA0}'..='\u{1BCA3}'
+                        | '\u{1D173}'..='\u{1D17A}'
+                        | '\u{E0000}'..='\u{E0FFF}'
+                        | '\u{F0000}'..='\u{FFFFD}'
+                        | '\u{100000}'..='\u{10FFFD}' => true,
+                        // Noncharacters at every plane end.
+                        c if (c as u32) & 0xFFFE == 0xFFFE => true,
+                        _ => false,
+                    }
                 })
             }
             let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
@@ -2854,6 +3002,7 @@ impl UrlDraft {
             !host.is_empty()
                 && !blank_label
                 && !has_forbidden_host_punctuation(&host)
+                && !has_idna_mapped_or_disallowed_host_char(&host)
                 && !host.chars().any(|c| c.is_whitespace() || c.is_control())
                 && port_ok(port)
         }
@@ -7599,6 +7748,22 @@ mod tests {
                 "https://\u{645}\u{6CC}\u{200C}\u{634}\u{648}\u{62F}.example/",
                 "https://\u{645}\u{6CC}\u{200C}\u{634}\u{648}\u{62F}.example/",
             ),
+            // Joiners in the contexts IDNA allows them: ZWJ/ZWNJ
+            // after an Indic virama (including the label-final
+            // Malayalam chillu spelling) and ZWNJ between Syriac
+            // letters, like the Persian label above.
+            (
+                "https://\u{915}\u{94D}\u{200D}\u{937}.example/",
+                "https://\u{915}\u{94D}\u{200D}\u{937}.example/",
+            ),
+            (
+                "https://\u{D15}\u{D4D}\u{200D}.example/",
+                "https://\u{D15}\u{D4D}\u{200D}.example/",
+            ),
+            (
+                "https://\u{712}\u{200C}\u{712}.example/",
+                "https://\u{712}\u{200C}\u{712}.example/",
+            ),
             ("https://example.com./", "https://example.com./"),
             // Userinfo, a port (empty included), a bracketed IPv6
             // host and a backslash path separator are all real
@@ -7849,6 +8014,54 @@ mod tests {
             "https://example.com:99999/path",
             "https://good.example\t@evil.example",
             "https://example.com/\0evil",
+            // IDNA-disallowed or IDNA-ignored chars inside a real
+            // label: a browser rejects the bidi controls/marks,
+            // private-use chars, U+FFFD, interlinear/object
+            // specials and tag chars outright, and silently
+            // strips the ignored format chars (soft hyphen,
+            // zero-width space, BOM, grapheme joiner, word
+            // joiner, Hangul/Khmer/Mongolian fillers, variation
+            // selectors, musical/shorthand format controls), so
+            // `ex<soft hyphen>ample.com` saved here opened
+            // `example.com` — a different host than the one
+            // typed — and the disallowed spellings only failed
+            // at playback. The percent-encoded spellings decode
+            // to the same chars and reject the same way.
+            "https://ex\u{202E}ample.com/",
+            "https://\u{202A}example.com/",
+            "https://ex\u{2066}ample.com/",
+            "https://ex\u{61C}ample.com/",
+            "https://ex\u{200E}ample.com/",
+            "https://ex\u{E000}ample.com/",
+            "https://ex\u{F0000}ample.com/",
+            "https://ex\u{FFFD}ample.com/",
+            "https://ex\u{FFFC}ample.com/",
+            "https://ex\u{E0020}ample.com/",
+            "https://ex\u{AD}ample.com/",
+            "https://ex\u{200B}ample.com/",
+            "https://ex\u{FEFF}ample.com/",
+            "https://ex\u{34F}ample.com/",
+            "https://ex\u{2060}ample.com/",
+            "https://ex\u{3164}ample.com/",
+            "https://ex\u{115F}ample.com/",
+            "https://ex\u{17B4}ample.com/",
+            "https://ex\u{180E}ample.com/",
+            "https://ex\u{180B}ample.com/",
+            "https://ex\u{FE0F}ample.com/",
+            "https://ex\u{E0100}ample.com/",
+            "https://ex\u{1D173}ample.com/",
+            "https://ex%E2%80%AEample.com/",
+            "https://ex%EE%80%80ample.com/",
+            "https://ex%C2%ADample.com/",
+            // Joiners outside the contexts IDNA allows them
+            // (between Latin/CJK letters, at a label edge, in
+            // an emoji sequence) reject in a browser; the
+            // Persian/Indic/Syriac spellings above stay valid.
+            "https://ex\u{200C}ample.com/",
+            "https://ex\u{200D}ample.com/",
+            "https://\u{4E2D}\u{200C}\u{6587}.example/",
+            "https://\u{645}\u{200C}.example/",
+            "https://\u{200C}\u{645}.example/",
             // Quote spellings the paste cleanup does not unwrap
             // (single quotes, a wrapping pair around a URL that
             // itself contains quotes) are not the address itself:
