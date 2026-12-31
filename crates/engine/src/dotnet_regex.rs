@@ -85,10 +85,14 @@
 //!    final `\n`), the character escapes `\e`, `\cX` and a bare
 //!    `\0` (rejected by `regex`; `fancy-regex` reads `\0` as a
 //!    backreference to group 0), `\e` / `\cX` inside a character
-//!    class, and a capture name defined more than once
+//!    class, a capture name defined more than once
 //!    (`(?<w>a)|(?<w>b)` — .NET gives both definitions one group
 //!    number and a capture stack, both engines reject the
-//!    duplicate name). The evaluator implements all of these, so
+//!    duplicate name), and a named group combined with a numbered
+//!    reference (`(?<a>x)(y)\1`, `(?(1)…|…)` — .NET numbers
+//!    unnamed groups before named ones, `fancy-regex` numbers by
+//!    opening paren and rejects the numbered backreference
+//!    outright). The evaluator implements all of these, so
 //!    such patterns route there whole instead of taking the
 //!    invalid-pattern path. The same routing covers the inverse
 //!    mismatch — text both engines evaluate with a DIFFERENT
@@ -141,7 +145,8 @@ pub enum TranslatedPattern {
     /// character-class subtraction, an explicitly numbered group
     /// definition, a multi-digit digit escape, or another construct
     /// only the evaluator implements (`(?n)`, `\Z`, `\e`, `\cX`,
-    /// bare `\0`, a duplicated capture name), so the whole
+    /// bare `\0`, a duplicated capture name, a named group with a
+    /// numbered reference), so the whole
     /// pattern is evaluated by
     /// [`crate::balancing_regex`] instead of either regex engine.
     Balancing(String),
@@ -204,7 +209,8 @@ pub enum UserRegex {
 ///   which `fancy-regex` does not implement), and the other
 ///   evaluator-only constructs (`(?n)` explicit capture, `\Z`,
 ///   `\e`, `\cX`, bare `\0`, `\e`/`\cX` in a class, a capture
-///   name defined twice — see
+///   name defined twice, a named group with a numbered
+///   backreference or numeric conditional — see
 ///   [`contains_evaluator_only_construct`]), and a class containing
 ///   an unescaped `[` or `&&` (literal members in .NET, set
 ///   operations in both engines — see
@@ -1356,7 +1362,18 @@ fn contains_nested_class_or_intersection(pattern: &str) -> bool {
 ///   group number with a capture stack, both engines reject the
 ///   duplicate. A conditional reference (`(?(<w>)…)`) or a
 ///   backreference (`\k<w>`) is not a definition and does not
-///   count.
+///   count;
+/// * a named group definition together with a numbered reference
+///   — a backreference (`\1`) or a numeric conditional
+///   (`(?(1)…|…)`) outside a class. .NET numbers unnamed groups
+///   first and named groups after them, wherever they open, so
+///   in `(?<a>x)(y)\1` group 1 is `(y)`; `fancy-regex` numbers
+///   by opening paren (testing the wrong group in a conditional)
+///   and rejects a numbered backreference outright when any
+///   named group is present, sending a valid .NET pattern down
+///   the invalid-pattern path. The evaluator implements .NET
+///   numbering, so the combination routes there whole. Either
+///   half alone keeps its existing routing.
 ///
 /// Lookalikes inside a class, after a backslash, or in a comment
 /// do not route: `[(?n)]`, `\\Z` and `(?#\Z)` keep their existing
@@ -1368,6 +1385,11 @@ fn contains_evaluator_only_construct(pattern: &str) -> bool {
     // `]` right after `[` or `[^` is a literal, not the class close.
     let mut class_first = false;
     let mut defined_names: Vec<String> = Vec::new();
+    // A numbered backreference / numeric conditional seen outside
+    // a class; only routes when a named group is also defined
+    // (see the doc comment), so it is judged at the end, once
+    // definitions after the reference have been seen too.
+    let mut numbered_reference = false;
     while i < chars.len() {
         let c = chars[i];
         if c == '\\' {
@@ -1380,6 +1402,11 @@ fn contains_evaluator_only_construct(pattern: &str) -> bool {
                     class_first = false;
                 } else if matches!(n, 'Z' | 'e' | 'c' | '0') {
                     return true;
+                } else if n.is_ascii_digit() {
+                    // `\1`–`\9` (a multi-digit escape already
+                    // routes via `contains_multi_digit_digit_escape`,
+                    // but recording it here is harmless).
+                    numbered_reference = true;
                 }
             }
             i += 2;
@@ -1424,6 +1451,13 @@ fn contains_evaluator_only_construct(pattern: &str) -> bool {
                 {
                     return true;
                 }
+                // Numeric conditional `(?(1)…|…)`: a numbered
+                // reference, judged at the end like `\1`. A
+                // lookaround condition (`(?((?=…)…|…)`) starts
+                // with `(?`, not a digit, and does not count.
+                if i + 3 < chars.len() && chars[i + 2] == '(' && chars[i + 3].is_ascii_digit() {
+                    numbered_reference = true;
+                }
                 // Capture-name definition, for the duplicate check.
                 // Lookbehind `(?<=` / `(?<!` is not a definition.
                 let spec = if i + 2 < chars.len()
@@ -1464,7 +1498,7 @@ fn contains_evaluator_only_construct(pattern: &str) -> bool {
             _ => i += 1,
         }
     }
-    false
+    numbered_reference && !defined_names.is_empty()
 }
 
 enum ClassScan {
@@ -2674,6 +2708,39 @@ mod tests {
             r"^(?:(?<w>a)|(?<w>b))+(?(w)c|d)$",
             "abad"
         ));
+    }
+
+    #[test]
+    fn compile_user_regex_named_group_numbering_matches_like_dotnet() {
+        // .NET numbers unnamed groups first (left to right), then
+        // named groups, wherever they open; `fancy-regex` numbers
+        // by opening paren and rejects a numbered backreference
+        // outright when any named group is present. So a pattern
+        // mixing a named group with `\1` used to take the
+        // invalid-pattern path (error dialog, then the IF body
+        // runs), and a numeric conditional silently tested the
+        // wrong group. Both must evaluate with .NET numbering:
+        // here `(y)` is group 1 and `(?<a>x)` is group 2.
+        assert!(balancing_matches(r"^(?<a>x)(y)\1$", "xyy"));
+        assert!(!balancing_matches(r"^(?<a>x)(y)\1$", "xyx"));
+        assert!(balancing_matches(r"^(?<a>x)(y)\2$", "xyx"));
+        assert!(!balancing_matches(r"^(?<a>x)(y)\2$", "xyy"));
+        // A lone named group is group 1.
+        assert!(balancing_matches(r"^(?<a>x) \1$", "x x"));
+        assert!(!balancing_matches(r"^(?<a>x) \1$", "x y"));
+        // Numeric conditional: group 1 is `(y)`, captured even
+        // when the named group did not participate.
+        assert!(balancing_matches(r"^(?<a>x)?(y)(?(1)z|w)$", "yz"));
+        assert!(!balancing_matches(r"^(?<a>x)?(y)(?(1)z|w)$", "yw"));
+        assert!(balancing_matches(r"^(?<a>x)?(y)(?(2)z|w)$", "yw"));
+        assert!(!balancing_matches(r"^(?<a>x)?(y)(?(2)z|w)$", "yz"));
+        // Lookalikes keep their existing routing: a numbered
+        // backreference with no named group, a named backreference,
+        // and a digit escape inside a class (an octal character
+        // escape in .NET, never a backreference).
+        assert_eq!(fancy(r"(x)\1"), r"(x)\1");
+        assert_eq!(fancy(r"(?<a>x)\k<a>"), r"(?P<a>x)\k<a>");
+        assert_eq!(ready(r"(?<a>x)[\1]"), r"(?P<a>x)[\u{1}]");
     }
 
     #[test]
