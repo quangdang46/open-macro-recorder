@@ -56,7 +56,7 @@ use x11rb::rust_connection::RustConnection;
 use super::headless::{
     linux_process_enumeration, linux_process_enumeration_stoppable,
     linux_process_exists_checked_from, linux_process_exists_checked_playback_from_stoppable,
-    linux_process_exists_from, linux_process_list_enumeration_failure, HeadlessHost,
+    linux_process_exists_from_stoppable, linux_process_list_enumeration_failure, HeadlessHost,
     LINUX_PROCESS_ENUMERATION_WARNING_KEYS, LINUX_PROCESS_PARTIAL_ENUMERATION_KEY,
 };
 use super::linux_wayland::{PortalInjector, PortalStream, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
@@ -8094,12 +8094,12 @@ impl PlatformHost for LinuxHost {
         // scan cannot support — unless a stop landed during
         // the scan, which ends the wait quietly instead. A
         // clean scan re-arms the partial-scan warning.
-        let enumeration = linux_process_enumeration();
-        if is_stopped() {
-            return false;
-        }
-        linux_process_exists_from(
-            enumeration,
+        // A stop landing during the `/proc` scan or the
+        // candidate scan abandons the poll (no verdict, no
+        // warning, no scan-failure panic): the enumeration
+        // polls per pid and the matcher per candidate.
+        linux_process_exists_from_stoppable(
+            linux_process_enumeration_stoppable(is_stopped),
             name,
             treat_as_regex,
             Some(&|key, msg| {
@@ -8108,6 +8108,7 @@ impl PlatformHost for LinuxHost {
                 }
             }),
             Some(&|_| self.rearm_process_enumeration_warnings()),
+            is_stopped,
         )
     }
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {

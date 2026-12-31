@@ -19,7 +19,8 @@ use std::mem::{offset_of, size_of};
 
 use crate::backends::macos_pure::{
     process_exists_checked_from_enumeration, process_exists_checked_playback_stoppable,
-    process_exists_from_enumeration, PartialEnumerationRearm,
+    process_exists_from_enumeration, process_exists_from_enumeration_stoppable,
+    PartialEnumerationRearm,
 };
 #[cfg(test)]
 use crate::backends::process_match::process_name_matches;
@@ -333,20 +334,62 @@ pub fn process_exists(process_name: &str, treat_as_regex: bool) -> bool {
 /// enumeration with a match) go through the caller's GUI sink
 /// instead of the stderr-only log, and a clean enumeration
 /// re-arms the partway warning in the host gate.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn process_exists_warned(
     process_name: &str,
     treat_as_regex: bool,
     warn: &dyn Fn(&str, String),
     rearm: PartialEnumerationRearm<'_>,
 ) -> bool {
-    let (names, failure) = process_names_checked();
-    process_exists_from_enumeration(
+    process_exists_warned_stoppable(process_name, treat_as_regex, warn, rearm, &|| false)
+}
+
+/// Stoppable form of [`process_exists_warned`]: a stop
+/// landing during the enumeration or the candidate scan
+/// abandons the WAIT FOR PROCESS poll with `false` and no
+/// verdict, warning or enumeration-failure panic.
+pub fn process_exists_warned_stoppable(
+    process_name: &str,
+    treat_as_regex: bool,
+    warn: &dyn Fn(&str, String),
+    rearm: PartialEnumerationRearm<'_>,
+    is_stopped: &dyn Fn() -> bool,
+) -> bool {
+    if is_stopped() {
+        return false;
+    }
+    let (names, failure) = process_names_checked_stoppable(is_stopped);
+    process_exists_from_enumeration_stoppable(
         names,
         failure,
         process_name,
         treat_as_regex,
         Some(warn),
         rearm,
+        is_stopped,
+    )
+}
+
+/// Headless WAIT FOR PROCESS poll: like
+/// [`process_exists_warned_stoppable`] but warnings keep the
+/// deduplicated stderr log (no GUI sink headless).
+pub fn process_exists_stoppable(
+    process_name: &str,
+    treat_as_regex: bool,
+    is_stopped: &dyn Fn() -> bool,
+) -> bool {
+    if is_stopped() {
+        return false;
+    }
+    let (names, failure) = process_names_checked_stoppable(is_stopped);
+    process_exists_from_enumeration_stoppable(
+        names,
+        failure,
+        process_name,
+        treat_as_regex,
+        None,
+        None,
+        is_stopped,
     )
 }
 

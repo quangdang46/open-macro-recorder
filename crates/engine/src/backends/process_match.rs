@@ -139,6 +139,27 @@ pub(crate) fn process_name_matches_warned(
     treat_as_regex: bool,
     warn: UnsupportedPatternWarning<'_>,
 ) -> bool {
+    process_name_matches_warned_stoppable(names, process_name, treat_as_regex, warn, &|| false)
+}
+
+/// Playback variant of [`process_name_matches_warned`] with the
+/// stop flag (WAIT FOR PROCESS polls this): a stop landing
+/// during the candidate scan abandons it at the next candidate
+/// instead of matching against the whole process list first —
+/// on a huge process list (or with a pattern that is slow per
+/// candidate) the stop hotkey otherwise appeared dead until
+/// the scan finished, and the poll loop's entry check cannot
+/// help once the scan has started. Abandoning returns `false`
+/// with no verdict: the poll loop re-checks the stop flag and
+/// ends the wait, and neither the invalid-pattern panic nor
+/// the unsupported-pattern warning fires for the aborted wait.
+pub(crate) fn process_name_matches_warned_stoppable(
+    names: &[String],
+    process_name: &str,
+    treat_as_regex: bool,
+    warn: UnsupportedPatternWarning<'_>,
+    is_stopped: &dyn Fn() -> bool,
+) -> bool {
     let stripped = strip_exe_suffix(process_name);
     // .NET Framework `GetProcessesByName("")` does NOT throw — it
     // returns an empty array, so `FindProcessByName` falls through to
@@ -149,8 +170,13 @@ pub(crate) fn process_name_matches_warned(
     // folding, not ASCII-only (`Café` == `CAFÉ`); the fold-only edges
     // ('ſ' == 's', 'ı' == 'i') match too via `fold_case_simple`.
     let folded = fold_case_simple(stripped.as_ref());
-    if names.iter().any(|n| fold_case_simple(n) == folded) {
-        return true;
+    for n in names {
+        if is_stopped() {
+            return false;
+        }
+        if fold_case_simple(n) == folded {
+            return true;
+        }
     }
     if treat_as_regex {
         // `new Regex(stripped)` — case-sensitive, unanchored `IsMatch`.
@@ -166,21 +192,63 @@ pub(crate) fn process_name_matches_warned(
         // never evaluated. Those patterns report no match instead, with a
         // log line; only patterns invalid in .NET too keep the panic.
         match compile_user_regex(stripped.as_ref(), false) {
-            UserRegex::Ready(re) => names.iter().any(|n| re.is_match(n)),
-            UserRegex::Fancy(re) => names
-                .iter()
-                .any(|n| fancy_is_match_warned(&re, n, stripped.as_ref(), warn)),
-            UserRegex::Balancing(re) => names.iter().any(|n| re.is_match_warned(n, warn)),
+            UserRegex::Ready(re) => {
+                for n in names {
+                    if is_stopped() {
+                        return false;
+                    }
+                    if re.is_match(n) {
+                        return true;
+                    }
+                }
+                false
+            }
+            UserRegex::Fancy(re) => {
+                for n in names {
+                    if is_stopped() {
+                        return false;
+                    }
+                    if fancy_is_match_warned(&re, n, stripped.as_ref(), warn) {
+                        return true;
+                    }
+                }
+                false
+            }
+            UserRegex::Balancing(re) => {
+                for n in names {
+                    if is_stopped() {
+                        return false;
+                    }
+                    if re.is_match_warned(n, warn) {
+                        return true;
+                    }
+                }
+                false
+            }
             UserRegex::UnsupportedDotNet(what) => {
-                warn_unsupported_process_pattern(warn, stripped.as_ref(), what);
+                if !is_stopped() {
+                    warn_unsupported_process_pattern(warn, stripped.as_ref(), what);
+                }
                 false
             }
             UserRegex::Invalid(e) => {
-                panic!("parsing \"{stripped}\": {e}")
+                if is_stopped() {
+                    false
+                } else {
+                    panic!("parsing \"{stripped}\": {e}")
+                }
             }
         }
     } else {
-        names.iter().any(|n| like(n, stripped.as_ref()))
+        for n in names {
+            if is_stopped() {
+                return false;
+            }
+            if like(n, stripped.as_ref()) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -770,6 +838,55 @@ mod tests {
             process_name_matches_checked_warned_stoppable(&many, "proc0", false, None, &|| true),
             Some(false)
         );
+    }
+
+    /// WAIT FOR PROCESS polls the unchecked matcher: a stop
+    /// landing during the candidate scan must abandon it like
+    /// the checked form above, instead of matching against the
+    /// whole process list first. Abandoning returns `false`
+    /// with no verdict — no invalid-pattern panic and no
+    /// unsupported-pattern warning for the aborted wait.
+    #[test]
+    fn unchecked_stoppable_abandons_scan_on_stop() {
+        let many: Vec<String> = (0..64).map(|i| format!("proc{i}")).collect();
+        assert!(process_name_matches_warned_stoppable(
+            &many,
+            "proc63",
+            false,
+            None,
+            &|| false
+        ));
+        let polls = std::cell::Cell::new(0usize);
+        let stopped_mid_scan = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 1
+        };
+        assert!(
+            !process_name_matches_warned_stoppable(&many, "proc63", false, None, &stopped_mid_scan),
+            "stop during the candidate scan must abandon it"
+        );
+        // Invalid pattern abandoned mid-scan: no panic.
+        let polls = std::cell::Cell::new(0usize);
+        let stopped_mid_scan = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 1
+        };
+        assert!(!process_name_matches_warned_stoppable(
+            &many,
+            "([",
+            true,
+            None,
+            &stopped_mid_scan
+        ));
+        // Already stopped: even a first-candidate exact match
+        // is not reported.
+        assert!(!process_name_matches_warned_stoppable(
+            &many,
+            "proc0",
+            false,
+            None,
+            &|| true
+        ));
     }
 
     #[test]

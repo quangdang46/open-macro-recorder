@@ -890,8 +890,10 @@ impl PlatformHost for WindowsHost {
         // warn-once GUI warning for an unevaluatable pattern
         // instead of the stderr-only log. The warning is
         // suppressed when a stop lands during
-        // enumeration/matching, like the window query above.
-        process::process_exists_warned(
+        // enumeration/matching, like the window query above,
+        // and the snapshot walk itself abandons on stop
+        // instead of walking the whole process list.
+        process::process_exists_warned_stoppable(
             name,
             treat_as_regex,
             &|key, msg| {
@@ -900,6 +902,7 @@ impl PlatformHost for WindowsHost {
                 }
             },
             Some(&|_| self.rearm_process_enumeration_warnings()),
+            is_stopped,
         )
     }
     /// `btnTest_Click` variant — `None` on the specified throw paths.

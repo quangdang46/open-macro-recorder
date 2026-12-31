@@ -1561,10 +1561,10 @@ impl PlatformHost for MacosHost {
         // a match collected before a partway enumeration
         // failure) instead of the stderr-only log. The warning
         // is suppressed when a stop lands during
-        // enumeration/matching, like the window query above; a
-        // clean enumeration still re-arms the partway warning
-        // even if a stop landed during it.
-        process::process_exists_warned(
+        // enumeration/matching, like the window query above,
+        // and the enumeration/record walk itself abandons on
+        // stop instead of walking the whole process list.
+        process::process_exists_warned_stoppable(
             name,
             treat_as_regex,
             &|key, msg| {
@@ -1573,6 +1573,7 @@ impl PlatformHost for MacosHost {
                 }
             },
             Some(&|_| self.rearm_process_enumeration_warnings()),
+            is_stopped,
         )
     }
 

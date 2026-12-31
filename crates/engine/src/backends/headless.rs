@@ -283,6 +283,19 @@ impl PlatformHost for HeadlessHost {
         crate::backends::windows::process::process_exists(name, treat_as_regex)
     }
     #[cfg(windows)]
+    fn process_exists_stoppable(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        crate::backends::windows::process::process_exists_stoppable(
+            name,
+            treat_as_regex,
+            is_stopped,
+        )
+    }
+    #[cfg(windows)]
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
         crate::backends::windows::process::process_exists_checked(name, treat_as_regex, None)
     }
@@ -316,6 +329,15 @@ impl PlatformHost for HeadlessHost {
     #[cfg(target_os = "macos")]
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
         crate::backends::macos::process::process_exists(name, treat_as_regex)
+    }
+    #[cfg(target_os = "macos")]
+    fn process_exists_stoppable(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        crate::backends::macos::process::process_exists_stoppable(name, treat_as_regex, is_stopped)
     }
     #[cfg(target_os = "macos")]
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
@@ -383,8 +405,23 @@ impl PlatformHost for HeadlessHost {
     }
     #[cfg(target_os = "linux")]
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
-        linux_process_exists_from(
-            linux_process_enumeration(),
+        self.process_exists_stoppable(name, treat_as_regex, &|| false)
+    }
+    #[cfg(target_os = "linux")]
+    fn process_exists_stoppable(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> bool {
+        if is_stopped() {
+            return false;
+        }
+        // WAIT FOR PROCESS polls this: a stop landing during
+        // the `/proc` scan or the candidate scan abandons the
+        // poll (no verdict, no scan-failure panic).
+        linux_process_exists_from_stoppable(
+            linux_process_enumeration_stoppable(is_stopped),
             name,
             treat_as_regex,
             None,
@@ -393,6 +430,7 @@ impl PlatformHost for HeadlessHost {
                     super::linux::forget_pending_warning_key(key);
                 }
             }),
+            is_stopped,
         )
     }
     // Linux `OPEN WEBSITE`/`OPEN FILE`: the shell-launch semantics of
@@ -3446,6 +3484,7 @@ fn linux_rearm_process_partial_enumeration_warning(
 /// failure panics naming it instead of reporting a not-found
 /// the scan cannot support.
 #[cfg(target_os = "linux")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn linux_process_exists_from(
     enumeration: LinuxProcessEnumeration,
     searched: &str,
@@ -3453,6 +3492,30 @@ pub(super) fn linux_process_exists_from(
     warn: Option<&dyn Fn(&str, String)>,
     rearm: super::windows_pure::PartialEnumerationRearm<'_>,
 ) -> bool {
+    linux_process_exists_from_stoppable(enumeration, searched, treat_as_regex, warn, rearm, &|| {
+        false
+    })
+}
+
+/// Stoppable form of [`linux_process_exists_from`]: a stop
+/// landing during the `/proc` scan or the candidate scan
+/// abandons the WAIT FOR PROCESS poll with `false` and no
+/// verdict — the scan-failure panic, the partway-match
+/// warning and the clean-scan re-arm are all suppressed for
+/// the abort the user asked for. The poll loop re-checks
+/// the stop flag and ends the wait.
+#[cfg(target_os = "linux")]
+pub(super) fn linux_process_exists_from_stoppable(
+    enumeration: LinuxProcessEnumeration,
+    searched: &str,
+    treat_as_regex: bool,
+    warn: Option<&dyn Fn(&str, String)>,
+    rearm: super::windows_pure::PartialEnumerationRearm<'_>,
+    is_stopped: &dyn Fn() -> bool,
+) -> bool {
+    if is_stopped() {
+        return false;
+    }
     let LinuxProcessEnumeration { names, failure } = enumeration;
     if failure.is_none() {
         linux_rearm_process_partial_enumeration_warning(rearm);
@@ -3465,12 +3528,16 @@ pub(super) fn linux_process_exists_from(
             );
         }
     }
-    let found = crate::backends::process_match::process_name_matches_warned(
+    let found = crate::backends::process_match::process_name_matches_warned_stoppable(
         &names,
         searched,
         treat_as_regex,
         warn,
+        is_stopped,
     );
+    if is_stopped() {
+        return false;
+    }
     match (found, failure) {
         (true, Some(detail)) => {
             let (key, msg) = linux_process_match_partial_enumeration_warning(searched, &detail);

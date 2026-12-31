@@ -747,8 +747,11 @@ pub trait PlatformHost: Send + Sync {
     /// enough for a stop to land mid-poll, and the GUI backends'
     /// warn-once regex warning (unevaluatable pattern / step-limit
     /// abort) must not queue for the aborted wait or burn its
-    /// one-time dedup slot. Backends override to gate the warning
-    /// sink on `is_stopped`; the default keeps the plain form with
+    /// one-time dedup slot. Backends override to poll
+    /// `is_stopped` through the enumeration and matching (a stop
+    /// mid-poll abandons it with `false` and no verdict, warning
+    /// or enumeration-failure panic) and to gate the warning
+    /// sink on it; the default keeps the plain form with
     /// the entry gate: a stop already set enumerates nothing.
     fn process_exists_stoppable(
         &self,

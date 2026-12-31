@@ -748,6 +748,38 @@ pub fn process_exists_from_enumeration(
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
     rearm: PartialEnumerationRearm<'_>,
 ) -> bool {
+    process_exists_from_enumeration_stoppable(
+        names,
+        failure,
+        searched,
+        treat_as_regex,
+        warn,
+        rearm,
+        &|| false,
+    )
+}
+
+/// Stoppable form of [`process_exists_from_enumeration`]: a
+/// stop landing during the enumeration or the candidate scan
+/// abandons the WAIT FOR PROCESS poll with `false` and no
+/// verdict — the enumeration-failure panic, the partway-match
+/// warning and the clean-scan re-arm are all suppressed for
+/// the abort the user asked for (an abandoned scan proves
+/// nothing about recovery, so it must not re-arm either).
+/// The poll loop re-checks the stop flag and ends the wait.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn process_exists_from_enumeration_stoppable(
+    names: Vec<String>,
+    failure: Option<String>,
+    searched: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    rearm: PartialEnumerationRearm<'_>,
+    is_stopped: &dyn Fn() -> bool,
+) -> bool {
+    if is_stopped() {
+        return false;
+    }
     if failure.is_none() {
         rearm_partial_enumeration_warning(PROCESS_PARTIAL_ENUMERATION_KEY, rearm);
     }
@@ -756,12 +788,16 @@ pub fn process_exists_from_enumeration(
             panic!("{}", process_enumeration_failure(Some(searched), detail));
         }
     }
-    let found = crate::backends::process_match::process_name_matches_warned(
+    let found = crate::backends::process_match::process_name_matches_warned_stoppable(
         &names,
         searched,
         treat_as_regex,
         warn,
+        is_stopped,
     );
+    if is_stopped() {
+        return false;
+    }
     match (found, failure) {
         (true, Some(detail)) => {
             let (key, msg) = process_match_partial_enumeration_warning(searched, &detail);
@@ -2187,6 +2223,47 @@ mod tests {
             process_exists_checked_playback(names(), None, "notepad", false, None, None),
             Some(true)
         );
+    }
+
+    /// WAIT FOR PROCESS polls the unchecked form: a stop
+    /// landing during the enumeration/candidate scan abandons
+    /// the poll with no verdict — neither the
+    /// enumeration-failure panic nor the partway-match
+    /// warning fires for the abort, like the checked form.
+    #[test]
+    fn unchecked_stoppable_abandons_without_panic_or_warning() {
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let sink = |key: &str, msg: String| {
+            warnings.borrow_mut().push((key.to_string(), msg));
+        };
+        assert!(!process_exists_from_enumeration_stoppable(
+            Vec::new(),
+            Some("CreateToolhelp32Snapshot failed: Error(5)".to_string()),
+            "notepad",
+            false,
+            Some(&sink),
+            None,
+            &|| true,
+        ));
+        assert!(!process_exists_from_enumeration_stoppable(
+            vec!["notepad".to_string()],
+            Some("CreateToolhelp32Snapshot failed: Error(5)".to_string()),
+            "notepad",
+            false,
+            Some(&sink),
+            None,
+            &|| true,
+        ));
+        assert!(warnings.borrow().is_empty(), "{:?}", warnings.borrow());
+        assert!(process_exists_from_enumeration_stoppable(
+            vec!["notepad".to_string()],
+            None,
+            "notepad",
+            false,
+            Some(&sink),
+            None,
+            &|| false,
+        ));
     }
 
     #[test]
