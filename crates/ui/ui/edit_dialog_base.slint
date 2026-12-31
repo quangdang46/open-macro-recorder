@@ -230,6 +230,11 @@ export component DlgButton inherits Rectangle {
     in property <color> hc-gray-text: #808080;
     in property <color> hc-border: #ffffff;
     in property <string> text: "";
+    /// Accessible name override for buttons whose visible text does
+    /// not say what they act on (the image dialogs' two identical
+    /// "Capture..." buttons capture different targets). Empty keeps
+    /// the visible text as the accessible name.
+    in property <string> accessible-name: "";
     in property <bool> enabled: true;
     // `FontStyle.Bold` buttons (TrialForm Evaluate, expired-state
     // Purchase).
@@ -271,7 +276,7 @@ export component DlgButton inherits Rectangle {
         height: 100%;
         enabled: root.enabled;
         accessible-role: button;
-        accessible-label: root.text;
+        accessible-label: root.accessible-name != "" ? root.accessible-name : root.text;
         accessible-enabled: root.enabled;
         accessible-action-default => { if (root.enabled) { root.clicked(); } }
         // the desktop UI: Enter activates the FOCUSED Button (its Click), so a

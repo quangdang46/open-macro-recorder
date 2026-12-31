@@ -151,6 +151,7 @@ export component EditIfImageForm inherits EditDialogBase {
         width: 75px;
         height: 23px;
         text: "Capture...";
+        accessible-name: "Capture image to search for...";
         clicked => { root.capture-image(); }
     }
 
@@ -387,6 +388,7 @@ export component EditIfImageForm inherits EditDialogBase {
         width: 75px;
         height: 23px;
         text: "Capture...";
+        accessible-name: "Capture search region...";
         enabled: root.specific-region;
         clicked => { root.capture-rect(); }
     }
