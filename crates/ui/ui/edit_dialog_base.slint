@@ -2323,6 +2323,10 @@ export component QuestionLink inherits Rectangle {
     width: 13px;
     height: 13px;
     in property <bool> enabled: true;
+    /// Accessible name override: a bare "?" says nothing about which
+    /// field it explains, and a dialog can carry two of them (the
+    /// Mouse dialog's offset vs randomize links). Empty keeps "Help".
+    in property <string> accessible-name: "";
 
     // the desktop UI keyboard focus: LinkLabel is a tab stop, Space "clicks" the
     // link, and the dotted focus rectangle shows while focused.
@@ -2331,7 +2335,7 @@ export component QuestionLink inherits Rectangle {
         height: 100%;
         enabled: root.enabled;
         accessible-role: button;
-        accessible-label: "Help";
+        accessible-label: root.accessible-name != "" ? root.accessible-name : "Help";
         accessible-enabled: root.enabled;
         accessible-action-default => { if (root.enabled) { root.clicked(); } }
         // LinkLabel activates on Enter as well as Space.
