@@ -2716,10 +2716,12 @@ impl UrlDraft {
         // the encoded authority delimiters (`%23`, `%2F`,
         // `%3A`, `%40`, …) decode to chars no host may carry,
         // as do the fullwidth/small forms IDNA maps onto that
-        // punctuation. The same goes for the fullwidth ASCII
-        // variants UTS46 maps onto a different host (a
-        // fullwidth "example" opens `example.com`; only the
-        // fullwidth dot stays, as a label separator) and for
+        // punctuation. The same goes for the compatibility-
+        // mapped forms UTS46 rewrites onto a different host
+        // (fullwidth "example" opens `example.com`, a circled
+        // letter opens the plain letter, halfwidth katakana
+        // opens the fullwidth label; only the dot separators
+        // stay) and for
         // chars IDNA rejects or silently strips anywhere in a
         // label (bidi controls,
         // private use, U+FFFD, tag chars; soft hyphen, ZWSP,
@@ -2886,7 +2888,37 @@ impl UrlDraft {
                 let chars: Vec<char> = host.chars().collect();
                 let is_separator =
                     |c: char| matches!(c, '.' | '\u{3002}' | '\u{FF0E}' | '\u{FF61}');
+                let nfkc = icu_normalizer::ComposingNormalizerBorrowed::new_nfkc();
                 chars.iter().enumerate().any(|(i, &c)| {
+                    // Compatibility-mapped forms beyond the
+                    // fullwidth range below: circled and
+                    // parenthesised letters/digits, super- and
+                    // subscripts, roman numerals, ligatures, the
+                    // Kelvin sign, long s, halfwidth katakana and
+                    // hangul, micro/ohm/angstrom signs, squared
+                    // and CJK-compatibility forms, fractions,
+                    // ordinal indicators, modifier letters and
+                    // the like. UTS46 mapping is built on NFKC,
+                    // and no char NFKC rewrites is kept verbatim
+                    // by a browser: it either opens the mapped
+                    // host (`exⓐample` opens `exaample`, halfwidth
+                    // katakana opens the fullwidth label) or
+                    // refuses the char outright (small forms,
+                    // presentation forms). Judged per char, so a
+                    // decomposed IDN spelling (base letter plus
+                    // combining mark, each stable on its own) and
+                    // case folding (an upper-case IDN label) stay
+                    // accepted, as do the deviation spellings
+                    // sharp s and final sigma, which NFKC leaves
+                    // alone. The label separators are exempt:
+                    // they separate labels rather than mapping
+                    // onto a different host char.
+                    if !c.is_ascii() && !is_separator(c) {
+                        let mut buf = [0u8; 4];
+                        if !nfkc.is_normalized(c.encode_utf8(&mut buf)) {
+                            return true;
+                        }
+                    }
                     let prev = i
                         .checked_sub(1)
                         .map(|j| chars[j])
@@ -7792,6 +7824,38 @@ mod tests {
                 "https://example\u{FF0E}com/",
                 "https://example\u{FF0E}com/",
             ),
+            // The other IDNA label separators, and IDN spellings
+            // compatibility mapping leaves alone: sharp s and
+            // final sigma (deviations a browser keeps), an
+            // upper-case IDN label (case folding is not a
+            // different host), and ordinary katakana (unlike
+            // its halfwidth form below). Compatibility-mapped
+            // chars outside the host are data too: a circled
+            // letter in the user name or path is percent-encoded
+            // as shown, not mapped.
+            (
+                "https://example\u{FF61}com/",
+                "https://example\u{FF61}com/",
+            ),
+            (
+                "https://example\u{3002}com/",
+                "https://example\u{3002}com/",
+            ),
+            ("https://stra\u{DF}e.example/", "https://stra\u{DF}e.example/"),
+            ("https://ex\u{3C2}ample.example/", "https://ex\u{3C2}ample.example/"),
+            ("https://M\u{DC}NCHEN.example/", "https://M\u{DC}NCHEN.example/"),
+            (
+                "https://\u{30AB}\u{30BF}\u{30AB}\u{30CA}.example/",
+                "https://\u{30AB}\u{30BF}\u{30AB}\u{30CA}.example/",
+            ),
+            (
+                "https://\u{24D0}:pass@example.com/",
+                "https://\u{24D0}:pass@example.com/",
+            ),
+            (
+                "https://example.com/\u{24D0}",
+                "https://example.com/\u{24D0}",
+            ),
             (
                 "https://e\u{301}xample.com/",
                 "https://e\u{301}xample.com/",
@@ -8117,6 +8181,50 @@ mod tests {
             "https://ex\u{FF01}ample.com/",
             "https://\u{FF25}XAMPLE.com/",
             "https://%EF%BD%85xample.com/",
+            // The other compatibility-mapped host forms: UTS46
+            // mapping rewrites each of these onto a different
+            // host before IDNA (circled/parenthesised letters
+            // and digits, super/subscripts, roman numerals,
+            // ligatures, the Kelvin sign, long s, halfwidth
+            // katakana/hangul, micro/ohm/angstrom signs, squared
+            // and CJK-compatibility forms, vulgar fractions,
+            // ordinal indicators, modifier letters, unit/numero/
+            // telephone symbols), so the saved spelling is not
+            // the host that opens; a few (the small full stop,
+            // presentation forms) a browser refuses outright.
+            // The percent-encoded spelling decodes to the same
+            // chars. Only the label separators above stay.
+            "https://ex\u{24D0}ample.com/",
+            "https://ex\u{2460}ample.com/",
+            "https://ex\u{249C}ample.com/",
+            "https://ex\u{B2}ample.com/",
+            "https://ex\u{207F}ample.com/",
+            "https://ex\u{2082}ample.com/",
+            "https://ex\u{2167}ample.com/",
+            "https://ex\u{FB00}ample.com/",
+            "https://ex\u{132}ample.com/",
+            "https://ex\u{212A}ample.com/",
+            "https://ex\u{17F}ample.com/",
+            "https://ex\u{FF76}ample.com/",
+            "https://ex\u{FF65}ample.com/",
+            "https://ex\u{FFA1}ample.com/",
+            "https://ex\u{B5}ample.com/",
+            "https://ex\u{2126}ample.com/",
+            "https://ex\u{212B}ample.com/",
+            "https://ex\u{3300}ample.com/",
+            "https://ex\u{F900}ample.com/",
+            "https://ex\u{BD}ample.com/",
+            "https://ex\u{AA}ample.com/",
+            "https://ex\u{1D43}ample.com/",
+            "https://ex\u{33A1}ample.com/",
+            "https://ex\u{2116}ample.com/",
+            "https://ex\u{2121}ample.com/",
+            "https://ex\u{203C}ample.com/",
+            "https://ex\u{FE50}ample.com/",
+            "https://ex\u{FE52}ample.com/",
+            "https://ex\u{FB2E}ample.com/",
+            "https://ex%E2%92%90ample.com/",
+            "https://ex%EF%BD%B6ample.com/",
             // Quote spellings the paste cleanup does not unwrap
             // (single quotes, a wrapping pair around a URL that
             // itself contains quotes) are not the address itself:

@@ -176,6 +176,30 @@ fn rearm_clipboard_not_integer_warnings(host: &dyn PlatformHost, text: &str) {
     }
 }
 
+/// A clipboard text read's outcome, for the readers that are
+/// not themselves warning sources (`clipboard_text`, the TYPE
+/// TEXT snapshot baseline and dance-internal re-checks): a
+/// landed read re-arms the read-failed warnings, and the IF
+/// too-large warning when the text seen fits the IF cap; an
+/// oversize read re-arms read-failed only (its size was
+/// determined, so the clipboard was readable, but it does
+/// not prove the contents fit again); a failed read
+/// (`Text(None)`) re-arms nothing. Not-integer re-arming
+/// stays with the caller, which knows whether the text seen
+/// is the user's contents or the dance's own typed text.
+fn rearm_on_clipboard_read(host: &dyn PlatformHost, read: &ClipboardTextRead) {
+    match read {
+        ClipboardTextRead::Text(Some(text)) => {
+            rearm_clipboard_read_failed_warnings(host);
+            if text.len() <= MAX_CLIPBOARD_SNAPSHOT_BYTES {
+                host.forget_backend_warning_key(WARN_IF_TOO_LARGE);
+            }
+        }
+        ClipboardTextRead::Text(None) => {}
+        ClipboardTextRead::TooLarge => rearm_clipboard_read_failed_warnings(host),
+    }
+}
+
 /// Opaque clipboard snapshot — implementation of the `object` returned by
 /// `ClipboardHelper.Snapshot()`. `Formats` wraps whatever
 /// `PlatformHost::clipboard_snapshot_formats` produced (the Windows backend
@@ -254,8 +278,11 @@ fn snapshot_all_capped_with_baseline(
     // The baseline read landed before the snapshot: if it
     // provably saw an integer clipboard, a later non-integer
     // INCREMENT/REPEAT skip is a new stretch and warns again.
-    if let Some(ClipboardTextRead::Text(Some(text))) = &baseline {
-        rearm_clipboard_not_integer_warnings(host, text);
+    if let Some(baseline) = &baseline {
+        rearm_on_clipboard_read(host, baseline);
+        if let ClipboardTextRead::Text(Some(text)) = baseline {
+            rearm_clipboard_not_integer_warnings(host, text);
+        }
     }
     // Text-channel fallback shared by the degraded snapshots:
     // the text alone may fit/read even when the formats together
@@ -265,13 +292,20 @@ fn snapshot_all_capped_with_baseline(
         Some(ClipboardTextRead::Text(text)) => text.clone(),
         Some(ClipboardTextRead::TooLarge) => None,
         None => match host.clipboard_get_text_capped(max_bytes) {
-            ClipboardTextRead::Text(text) => {
+            read @ ClipboardTextRead::Text(_) => {
+                rearm_on_clipboard_read(host, &read);
+                let ClipboardTextRead::Text(text) = read else {
+                    unreachable!()
+                };
                 if let Some(text) = &text {
                     rearm_clipboard_not_integer_warnings(host, text);
                 }
                 text
             }
-            ClipboardTextRead::TooLarge => None,
+            ClipboardTextRead::TooLarge => {
+                rearm_on_clipboard_read(host, &ClipboardTextRead::TooLarge);
+                None
+            }
         },
     };
     match host.clipboard_snapshot_formats_capped(max_bytes) {
@@ -284,6 +318,7 @@ fn snapshot_all_capped_with_baseline(
         },
         ClipboardFormatsSnapshot::Unsupported => {
             let read = baseline.unwrap_or_else(|| host.clipboard_get_text_capped(max_bytes));
+            rearm_on_clipboard_read(host, &read);
             if let ClipboardTextRead::Text(Some(text)) = &read {
                 rearm_clipboard_not_integer_warnings(host, text);
             }
@@ -512,13 +547,26 @@ fn clipboard_loss_warnings() -> [(&'static str, String); 5] {
 /// A NUL in `expected` truncates the text channel on some
 /// backends, so its pre-NUL prefix also counts as unchanged.
 fn clipboard_changed_since(host: &dyn PlatformHost, expected: &str) -> bool {
-    match host.clipboard_get_text_capped(expected.len()) {
+    let read = host.clipboard_get_text_capped(expected.len());
+    rearm_on_clipboard_read(host, &read);
+    match read {
         ClipboardTextRead::TooLarge => true,
         ClipboardTextRead::Text(Some(current)) => {
-            current != expected
+            let changed = current != expected
                 && expected
                     .split_once('\0')
-                    .is_none_or(|(prefix, _)| current != prefix)
+                    .is_none_or(|(prefix, _)| current != prefix);
+            if changed {
+                // A newer copy the user made during the dance:
+                // if it is an integer, a later non-integer
+                // skip is a new stretch. The unchanged case is
+                // the dance's own cleared/typed contents, which
+                // must not re-arm — typing an integer in a loop
+                // would then warn on every INCREMENT iteration,
+                // the asymmetry a landed SET already has.
+                rearm_clipboard_not_integer_warnings(host, &current);
+            }
+            changed
         }
         ClipboardTextRead::Text(None) => false,
     }
@@ -554,6 +602,13 @@ fn clipboard_changed_under_dance(
                 _ => MAX_CLIPBOARD_SNAPSHOT_BYTES,
             };
             let current = host.clipboard_get_text_capped(cap);
+            rearm_on_clipboard_read(host, &current);
+            if let ClipboardTextRead::Text(Some(text)) = &current {
+                // Nothing of the dance's own is on the
+                // clipboard in this branch, so an integer seen
+                // here is the user's contents.
+                rearm_clipboard_not_integer_warnings(host, text);
+            }
             clipboard_changed_since_snapshot(baseline, &current)
         }
     };
@@ -1374,6 +1429,11 @@ pub fn type_text_via_clipboard(
             _ => MAX_CLIPBOARD_SNAPSHOT_BYTES,
         };
         let current = host.clipboard_get_text_capped(cap);
+        rearm_on_clipboard_read(host, &current);
+        if let ClipboardTextRead::Text(Some(text)) = &current {
+            // Still the user's contents, before the clear.
+            rearm_clipboard_not_integer_warnings(host, text);
+        }
         let current_counter = host.clipboard_change_counter();
         if playback.is_stopped() {
             // Abort before the clear: the clipboard is still
@@ -1778,8 +1838,15 @@ pub(crate) fn clipboard_integer(host: &dyn PlatformHost) -> ClipboardInteger {
 /// Bounded by [`MAX_CLIPBOARD_SNAPSHOT_BYTES`]: an oversize
 /// clipboard reads as `None` instead of being materialized whole.
 pub fn clipboard_text(host: &dyn PlatformHost) -> Option<String> {
-    match host.clipboard_get_text_capped(MAX_CLIPBOARD_SNAPSHOT_BYTES) {
-        ClipboardTextRead::Text(text) => text,
+    let read = host.clipboard_get_text_capped(MAX_CLIPBOARD_SNAPSHOT_BYTES);
+    rearm_on_clipboard_read(host, &read);
+    match read {
+        ClipboardTextRead::Text(text) => {
+            if let Some(text) = &text {
+                rearm_clipboard_not_integer_warnings(host, text);
+            }
+            text
+        }
         ClipboardTextRead::TooLarge => None,
     }
 }
@@ -3492,19 +3559,9 @@ mod tests {
         // a loop whose restore persistently fails; only a
         // clean restore re-arms the loss warnings.
         let host = MockHost::new(false).with_text("keep").restore_fails();
-        restore_or_warn(
-            ClipboardSnapshot::Text(Some("keep".into())),
-            &host,
-            None,
-            None,
-        );
+        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host, None, None);
         assert!(set_clipboard_value("other", &host));
-        restore_or_warn(
-            ClipboardSnapshot::Text(Some("keep".into())),
-            &host,
-            None,
-            None,
-        );
+        restore_or_warn(ClipboardSnapshot::Text(Some("keep".into())), &host, None, None);
         assert_eq!(keys(&host), vec!["type-text-clipboard-restore-failed"]);
     }
 
@@ -3572,6 +3629,166 @@ mod tests {
         *host.text.lock().unwrap() = "xyz".to_string();
         assert!(!increment_clipboard(1, &host));
         assert_eq!(keys(&host).len(), 2, "warnings {:?}", host.warnings());
+    }
+
+    #[test]
+    fn clipboard_text_and_dance_rechecks_rearm_read_warnings() {
+        // `clipboard_text` and the TYPE TEXT dance's internal
+        // re-check reads landed without re-arming anything: a
+        // read that provably saw a readable (or integer)
+        // clipboard left the read-failed / too-large /
+        // not-integer warnings latched, so the next failure
+        // after that intervening success stayed silent. The
+        // dance's own typed text is the exception for
+        // not-integer: re-arming on it would warn on every
+        // iteration of a TYPE-an-integer / INCREMENT loop,
+        // the same asymmetry a landed SET already has.
+        let keys = |host: &MockHost| host.warnings().into_iter().map(|w| w.0).collect::<Vec<_>>();
+
+        // clipboard_text landing on an integer re-arms both
+        // not-integer keys; landing on non-integer text does
+        // not.
+        let host = MockHost::new(false).with_text("abc");
+        assert!(!increment_clipboard(1, &host));
+        host.queue_backend_warning(WARN_REPEAT_NOT_INTEGER, "repeat".to_string());
+        *host.text.lock().unwrap() = "41".to_string();
+        assert_eq!(clipboard_text(&host).as_deref(), Some("41"));
+        *host.text.lock().unwrap() = "xyz".to_string();
+        assert!(!increment_clipboard(1, &host));
+        host.queue_backend_warning(WARN_REPEAT_NOT_INTEGER, "repeat".to_string());
+        assert_eq!(
+            keys(&host),
+            vec![
+                WARN_INCREMENT_NOT_INTEGER,
+                WARN_REPEAT_NOT_INTEGER,
+                WARN_INCREMENT_NOT_INTEGER,
+                WARN_REPEAT_NOT_INTEGER,
+            ]
+        );
+        *host.text.lock().unwrap() = "hello".to_string();
+        assert_eq!(clipboard_text(&host).as_deref(), Some("hello"));
+        *host.text.lock().unwrap() = "xyz".to_string();
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(keys(&host).len(), 4, "warnings {:?}", host.warnings());
+
+        // clipboard_text landing re-arms read-failed and
+        // too-large; an oversize clipboard_text read re-arms
+        // read-failed only.
+        let host = MockHost::new(false).with_text("41").snapshot_unreadable();
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(keys(&host), vec![WARN_IF_READ_FAILED]);
+        host.snapshot_unreadable.store(false, Ordering::Relaxed);
+        assert_eq!(clipboard_text(&host).as_deref(), Some("41"));
+        host.snapshot_unreadable.store(true, Ordering::Relaxed);
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(keys(&host), vec![WARN_IF_READ_FAILED, WARN_IF_READ_FAILED]);
+
+        let host = MockHost::new(false).with_text("41").text_too_large();
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(keys(&host), vec![WARN_IF_TOO_LARGE]);
+        // Oversize outcome: readable, so read-failed re-arms,
+        // but too-large itself stays latched.
+        assert_eq!(clipboard_text(&host), None);
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(keys(&host), vec![WARN_IF_TOO_LARGE]);
+        host.text_too_large.store(false, Ordering::Relaxed);
+        assert_eq!(clipboard_text(&host).as_deref(), Some("41"));
+        host.text_too_large.store(true, Ordering::Relaxed);
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(keys(&host), vec![WARN_IF_TOO_LARGE, WARN_IF_TOO_LARGE]);
+
+        // A landed TYPE TEXT snapshot baseline re-arms the
+        // read-failed and too-large warnings, not only
+        // not-integer.
+        let host = MockHost::new(false).with_text("41").snapshot_unreadable();
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        host.snapshot_unreadable.store(false, Ordering::Relaxed);
+        let _ = snapshot_with_baseline(&host);
+        host.snapshot_unreadable.store(true, Ordering::Relaxed);
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(keys(&host), vec![WARN_IF_READ_FAILED, WARN_IF_READ_FAILED]);
+
+        let host = MockHost::new(false).with_text("41").text_too_large();
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        host.text_too_large.store(false, Ordering::Relaxed);
+        let _ = snapshot_with_baseline(&host);
+        host.text_too_large.store(true, Ordering::Relaxed);
+        assert!(!clipboard_matches(
+            &host,
+            "41",
+            ClipboardCompareType::Contains
+        ));
+        assert_eq!(keys(&host), vec![WARN_IF_TOO_LARGE, WARN_IF_TOO_LARGE]);
+
+        // Dance re-checks: a newer integer copy seen by the
+        // changed checks re-arms not-integer; the dance's own
+        // typed integer and a newer non-integer copy do not.
+        let host = MockHost::new(false).with_text("abc");
+        assert!(!increment_clipboard(1, &host));
+        *host.text.lock().unwrap() = "41".to_string();
+        assert!(clipboard_changed_since(&host, "hello"));
+        *host.text.lock().unwrap() = "xyz".to_string();
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(
+            keys(&host),
+            vec![WARN_INCREMENT_NOT_INTEGER, WARN_INCREMENT_NOT_INTEGER]
+        );
+        // Own typed text: unchanged, and no re-arm.
+        *host.text.lock().unwrap() = "41".to_string();
+        assert!(!clipboard_changed_since(&host, "41"));
+        *host.text.lock().unwrap() = "xyz".to_string();
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(keys(&host).len(), 2, "warnings {:?}", host.warnings());
+        // Newer non-integer copy: changed, but no re-arm.
+        *host.text.lock().unwrap() = "hello".to_string();
+        assert!(clipboard_changed_since(&host, "typed"));
+        *host.text.lock().unwrap() = "xyz".to_string();
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(keys(&host).len(), 2, "warnings {:?}", host.warnings());
+        // The no-expected-state branch (clear never landed /
+        // adopted snapshot) likewise sees the user's integer.
+        *host.text.lock().unwrap() = "41".to_string();
+        assert!(clipboard_changed_under_dance(
+            &host,
+            None,
+            &ClipboardTextRead::Text(Some("abc".to_string())),
+            None,
+        ));
+        *host.text.lock().unwrap() = "xyz".to_string();
+        assert!(!increment_clipboard(1, &host));
+        assert_eq!(keys(&host).len(), 3, "warnings {:?}", host.warnings());
     }
 
     #[test]
