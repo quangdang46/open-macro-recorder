@@ -12028,6 +12028,53 @@ mod tests {
         }
     }
 
+    /// Pixel dialogs (residual of the image Capture batch): IF Pixel
+    /// Color's sole "Capture..." opens the color picker and returns
+    /// X, Y and RGB, while Find Pixel / IF Pixel Found each pair a
+    /// descriptive "Pick a color..." with a bare region "Capture..."
+    /// inside the search-rectangle group. A screen reader announced
+    /// only "Capture...", naming neither target, unlike the image
+    /// dialogs fixed earlier. Each must carry a descriptive
+    /// accessible name via the DlgButton override; visible text
+    /// stays "Capture...".
+    #[test]
+    fn pixel_capture_buttons_carry_descriptive_accessible_names() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+
+        let if_pixel = read("ui/dialogs/edit3_if_pixel.slint");
+        assert_eq!(
+            if_pixel.matches("text: \"Capture...\";").count(),
+            1,
+            "IF Pixel Color: visible Capture button remains"
+        );
+        assert_eq!(
+            if_pixel
+                .matches("accessible-name: \"Capture pixel color and coordinates...\";")
+                .count(),
+            1,
+            "IF Pixel Color: Capture must name its color+coords target"
+        );
+
+        for rel in [
+            "ui/dialogs/edit3_find_pixel.slint",
+            "ui/dialogs/edit3_if_pixel_found.slint",
+        ] {
+            let src = read(rel);
+            assert_eq!(
+                src.matches("text: \"Capture...\";").count(),
+                1,
+                "{rel}: visible Capture button remains"
+            );
+            assert_eq!(
+                src.matches("accessible-name: \"Capture search region...\";")
+                    .count(),
+                1,
+                "{rel}: region Capture must name its target"
+            );
+        }
+    }
+
     /// Main-surface accessible audit (residual of the combo batch):
     /// caption/toolbar/menu/palette/strip/launcher/command-list
     /// interactive elements had no accessible role/label/action at
