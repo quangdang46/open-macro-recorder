@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  47a7d827, targeted green `-j1` flock on merged head:
+  ui linux_autostart/playback_strip 29/0 Xvfb, app
+  ensure_shared_dir 1/0; both fail-first): the ui
+  crate's autostart dirs (macOS LaunchAgents, Linux
+  icon-theme chain, XDG autostart) used plain
+  create_dir_all, so under extreme umask (0777/0277)
+  they minted 0000/0500 and later launches kept
+  failing; they now reuse the app crate's
+  ensure_shared_dir (heals only self-created dirs,
+  existing/symlink/race-won untouched). The playback
+  strip status and play-count labels were plain Text
+  with no accessible role/label, so a screen-reader
+  user heard the buttons but not playback status or
+  count; both now carry accessible-role text with
+  their own text. Residuals: update-failure
+  headline/footer and record-strip plain Text, macOS
+  LaunchAgents site not compile-checked on Linux,
+  real AT and Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   5c6ca4b5, targeted green `-j1` flock on merged head:
   app extreme_umask/ensure_shared_dir/file_assoc/launchd
   57/0, ui about_dialog_text/accessible 17/0 Xvfb; both
