@@ -11448,18 +11448,20 @@ mod tests {
         );
     }
 
-    /// Calendar day cells: the selected day (light-blue fill) and
-    /// today (amber fill) are marked by colour alone, but every
-    /// cell's accessible name was just its ISO date — a screen
-    /// reader user browsing the 42 day buttons heard 42 identical-
-    /// shaped dates with no sign which one is the current value or
-    /// which is today, unlike the combo dropdown rows whose
-    /// selected state is announced. Slint buttons have no
+    /// Calendar day cells: the selected day (light-blue fill),
+    /// today (amber fill) and the keyboard focus day (solid-blue
+    /// fill, moved by arrows and committed by Enter) are marked
+    /// by colour alone, but every cell's accessible name was just
+    /// its ISO date — a screen reader user browsing the 42 day
+    /// buttons heard 42 identical-shaped dates with no sign which
+    /// one is the current value, which is today, or which day
+    /// Enter would commit, unlike the combo dropdown rows whose
+    /// highlighted state is announced. Slint buttons have no
     /// selected-item property, so the state rides in the name
     /// (same idiom as command-list nesting level); plain days keep
     /// the bare date.
     #[test]
-    fn calendar_day_accessible_name_carries_selected_and_today() {
+    fn calendar_day_accessible_name_carries_selected_today_and_focused() {
         let picker = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("ui/dialogs/win_datetime_picker.slint"),
@@ -11470,9 +11472,10 @@ mod tests {
                 "accessible-label: day-cell.cy.to-string-unlocalized() \
                  + \"-\" + root.pad2(day-cell.cm) + \"-\" + root.pad2(day-cell.cd) \
                  + (day-cell.sel ? \", selected\" : \"\") \
-                 + (day-cell.today-mark ? \", today\" : \"\");"
+                 + (day-cell.today-mark ? \", today\" : \"\") \
+                 + (day-cell.foc ? \", focused\" : \"\");"
             ),
-            "calendar day accessible name must carry selected/today state"
+            "calendar day accessible name must carry selected/today/focused state"
         );
     }
 

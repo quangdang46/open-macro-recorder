@@ -374,17 +374,7 @@ impl SingleInstanceGuard {
                 )));
             }
         }
-        // Owner-only at creation: `flock(LOCK_EX)` works on a
-        // read-only fd, so a world-readable lock directory in a
-        // traversable config dir would let any other local user
-        // hold this flock and block every launch.
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&lock_dir)?;
+        create_lock_dir(&lock_dir)?;
         for _ in 0..10 {
             let file = OpenOptions::new().read(true).open(&lock_dir)?;
             match flock_exclusive(file) {
@@ -504,6 +494,59 @@ impl SingleInstanceGuard {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Create the lock directory (and any missing ancestors, as
+/// the old recursive create did) owner-only: `flock(LOCK_EX)`
+/// works on a read-only fd, so a world-readable lock directory
+/// in a traversable config dir would let any other local user
+/// hold this flock and block every launch.
+///
+/// `mkdir`'s mode is masked by the process umask, so under an
+/// extreme umask (`0777`, or `0277` stripping owner write) a
+/// directory created here lands `0000`/`0500` despite the
+/// requested `0700` — opening/flocking it, or creating the
+/// `held` marker inside it, then fails and every launch
+/// silently degrades to the file flock alone. Heal a
+/// directory this call creates back to usable owner access
+/// before descending (the leaf exactly `0700`, a created
+/// shared ancestor only regaining owner `rwx`), reusing the
+/// settings store's helper with its symlink/identity guards.
+/// An existing directory — including one a concurrent creator
+/// won the race for — is left exactly as found; the caller's
+/// best-effort tightening still strips group/other from it
+/// once the flock lands.
+#[cfg(unix)]
+fn create_lock_dir(lock_dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut missing: Vec<&Path> = Vec::new();
+    let mut cursor = Some(lock_dir);
+    while let Some(path) = cursor {
+        if path.as_os_str().is_empty() || std::fs::symlink_metadata(path).is_ok() {
+            break;
+        }
+        missing.push(path);
+        cursor = path.parent();
+    }
+    // `missing` is leaf-first; create root-first, leaf last,
+    // healing each created level before descending into it.
+    for (index, path) in missing.iter().rev().enumerate() {
+        let is_leaf = index + 1 == missing.len();
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(path) {
+            Ok(()) => {
+                crate::settings_store::heal_freshly_created_dir_mode(path, is_leaf);
+            }
+            // Another creator got there first (or an ancestor
+            // is a symlink to a directory): fine as long as a
+            // directory is there now, and it is not ours to
+            // chmod.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Open (creating) the lock file. On Unix, fall back to a read-only
@@ -3404,6 +3447,152 @@ mod tests {
             .expect("symlinked lock file must still acquire");
         assert_eq!(mode(&victim), 0o644);
         drop(g1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Child half of [`fresh_lock_dir_survives_extreme_umask`]:
+    /// runs alone in its own process (the parent passes
+    /// `--exact`) so it can set a process-wide umask.
+    #[cfg(unix)]
+    #[test]
+    fn extreme_umask_lock_dir_child() {
+        let (Ok(dir), Ok(mask)) = (
+            std::env::var("OMR_EXTREME_UMASK_LOCK_CHILD_DIR"),
+            std::env::var("OMR_EXTREME_UMASK_LOCK_CHILD_MASK"),
+        ) else {
+            return;
+        };
+        let mask = u32::from_str_radix(&mask, 8).unwrap();
+        // SAFETY: umask has no preconditions; this process runs
+        // only this test (the parent passes `--exact`).
+        unsafe { libc::umask(mask as libc::mode_t) };
+        let dir = PathBuf::from(dir);
+        let _guard = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+            .expect("lock must acquire under extreme umask");
+        // The directory flock itself must be held, not silently
+        // degraded away: deleting the lock file under the live
+        // guard must not admit a second instance.
+        std::fs::remove_file(dir.join("recorder.instance.lock")).unwrap();
+        match SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir) {
+            Err(AcquireError::AlreadyRunning) => {}
+            other => panic!(
+                "expected AlreadyRunning from the lock directory flock, got {:?}",
+                other.map(|_| ())
+            ),
+        }
+        // The directory-lock creation also recreates a missing
+        // ancestor chain (its recursive create always did); the
+        // created shared ancestor must be healed too.
+        let direct_parent = dir.parent().unwrap().join("direct-shared");
+        let _direct =
+            SingleInstanceGuard::try_acquire_dir_lock(&direct_parent, "recorder.instance.lock")
+                .expect("direct lock directory must acquire under extreme umask")
+                .expect("direct lock directory flock must be taken");
+    }
+
+    /// `mkdir`'s mode is masked by the process umask, so under
+    /// an extreme umask (`0777`, or `0277` stripping owner
+    /// write) a fresh lock directory was minted `0000`/`0500`
+    /// despite the requested `0700`: opening/flocking it (or
+    /// creating the `held` marker inside it) failed and the
+    /// acquire silently degraded to the file flock alone on
+    /// every launch, losing the delete-and-recreate hardening.
+    /// A lock directory this call creates must land exactly
+    /// `0700`, like a freshly created config directory.
+    #[cfg(unix)]
+    #[test]
+    fn fresh_lock_dir_survives_extreme_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let root = temp_dir("lock-dir-umask");
+
+        for mask in [0o777u32, 0o277] {
+            let parent = root.join(format!("mask-{mask:o}"));
+            let dir = parent.join("OpenMacroRecorder");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "single_instance::tests::extreme_umask_lock_dir_child",
+                    "--nocapture",
+                ])
+                .env("OMR_EXTREME_UMASK_LOCK_CHILD_DIR", &dir)
+                .env("OMR_EXTREME_UMASK_LOCK_CHILD_MASK", format!("{mask:o}"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "lock acquire under umask {mask:o} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let lock_dir = dir.join("recorder.instance.lock.d");
+            assert_eq!(mode(&lock_dir), 0o700, "lock dir under umask {mask:o}");
+            assert!(
+                lock_dir.join("held").exists(),
+                "held marker missing under umask {mask:o}"
+            );
+            assert_eq!(
+                mode(&parent.join("direct-shared")) & 0o700,
+                0o700,
+                "created ancestor under umask {mask:o} lacks owner access"
+            );
+            assert_eq!(
+                mode(
+                    &parent
+                        .join("direct-shared")
+                        .join("recorder.instance.lock.d")
+                ),
+                0o700,
+                "direct lock dir under umask {mask:o}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The extreme-umask heal applies only to a lock directory
+    /// this call creates. An existing read-only lock directory
+    /// keeps its owner bits (the flock still works from a
+    /// read-only fd), and a symlink squatting the lock
+    /// directory path never has its target chmod-ed.
+    #[cfg(unix)]
+    #[test]
+    fn existing_lock_dir_and_symlink_target_are_not_healed() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        let dir = temp_dir("lock-dir-existing-readonly");
+        let lock_dir = dir.join("recorder.instance.lock.d");
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let guard = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+            .expect("existing read-only lock dir must still acquire");
+        assert_eq!(mode(&lock_dir), 0o500, "existing lock dir was chmod-ed");
+        drop(guard);
+        let _ = std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("lock-dir-symlink-target");
+        let target = dir.join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("recorder.instance.lock.d")).unwrap();
+        let guard = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+            .expect("symlinked lock dir must degrade to the file lock");
+        assert_eq!(mode(&target), 0o500, "symlink target was chmod-ed");
+        drop(guard);
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

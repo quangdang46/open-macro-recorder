@@ -736,11 +736,13 @@ export component WinDateTimePicker inherits Rectangle {
                     && cd == root.focus-day;
 
                 accessible-role: button;
-                // Selected/today are colour-only marks (light-blue /
-                // amber fill); carry them in the name so a screen
-                // reader user browsing the day buttons can tell the
-                // current value and today from the other 40 dates.
-                accessible-label: day-cell.cy.to-string-unlocalized() + "-" + root.pad2(day-cell.cm) + "-" + root.pad2(day-cell.cd) + (day-cell.sel ? ", selected" : "") + (day-cell.today-mark ? ", today" : "");
+                // Selected/today/focused are colour-only marks
+                // (light-blue / amber / solid-blue fill); carry them
+                // in the name so a screen reader user browsing the
+                // day buttons can tell the current value, today and
+                // the keyboard focus day (arrows move it, Enter
+                // commits it) from the other 40 dates.
+                accessible-label: day-cell.cy.to-string-unlocalized() + "-" + root.pad2(day-cell.cm) + "-" + root.pad2(day-cell.cd) + (day-cell.sel ? ", selected" : "") + (day-cell.today-mark ? ", today" : "") + (day-cell.foc ? ", focused" : "");
                 accessible-enabled: root.enabled;
                 accessible-action-default => { if (root.enabled) { root.pick-day(day-cell.cy, day-cell.cm, day-cell.cd); } }
                 background: foc ? root.high-contrast ? root.hc-highlight : #0078d7
