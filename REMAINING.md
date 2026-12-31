@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  b9bb1642, targeted green `-j1` flock on merged head:
+  engine macro_path 8/0 + copy_file 12/0, ui
+  mouse_help/type_text + dialog_fields labels 2/0 Xvfb;
+  ui fail-first): COPY FILE destination resolution on
+  Unix scanned every separator prefix with quadratic
+  work, so a megabyte destination (one macro line) hung
+  playback ~85s past its stop check even for a no-op
+  copy; the literal-backslash-parent scan is now a
+  single pass bounded at PATH_MAX with identical
+  verdicts (fuzz-checked equivalence). The TYPE TEXT
+  editor was the sole unnamed dialog field and both
+  Mouse "?" help links announced bare "Help"; the
+  editor now carries a field label and the links
+  distinct names, with the label test's exemption
+  removed. Residuals: RUN CSHARP temp-tree cleanup
+  O(tree), IF PROCESS EXISTS enumeration not polling
+  stop mid-pass, Windows compile of the scan helper,
+  plain notes in individual dialogs, real AT and
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   b5d7f839, targeted green `-j1` flock on merged head:
   engine file_exists 16/0, ui edit_dialog_instruction_line
   1/0 Xvfb; ui fail-first, engine new-API fail-first):
