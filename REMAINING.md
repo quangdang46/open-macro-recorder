@@ -10927,6 +10927,25 @@ evidence from the named platform before it is marked done.
   real AT and DOC-20; maintainer decisions,
   glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-31 (merged head
+  4823327c, targeted green `-j1` flock on merged head:
+  engine copy_file_atomic non-regular-source 1/0, ui
+  accessible 24/0 Xvfb; both fail-first): COPY FILE
+  source (and in-place fallback ends) opened blindly,
+  so a FIFO swapped in after the stat hung playback
+  in open() beyond the stop flag and a device source
+  streamed unbounded or truncated the destination;
+  opens now judge the fd regular (O_NONBLOCK on unix)
+  and refuse non-regular ends, destination bytes kept.
+  IF Pixel Color / Find Pixel / IF Pixel Found sole
+  "Capture..." buttons announced no target; they now
+  carry descriptive accessible names (Settings notes /
+  launcher footer residual was already fixed, pinned).
+  Residuals: Windows named-pipe open unverified,
+  source swapped to another regular file still copies
+  it, real AT and DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
