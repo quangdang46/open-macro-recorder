@@ -4351,15 +4351,56 @@ fn take_in_place_backup(path: &Path, old_len: u64, growth: u64, cap: u64) -> Opt
 /// the in-place writers write through it. Anything else is
 /// `None`, degrading to the no-snapshot behaviour.
 fn open_in_place_backup_source(path: &Path) -> Option<fs::File> {
+    open_regular_file(path, false).ok()
+}
+
+/// Open `path` (for reading, or for in-place writing) only if it
+/// is a regular file. The path can be replaced between any stat
+/// that judged it and this open (a sync tool, a stray cleanup),
+/// and opening the replacement blindly would block forever on a
+/// swapped-in FIFO (or a symlink to one) \u2014 a COPY FILE source
+/// parked the playback worker in `open`, beyond the stop flag's
+/// reach, and a device like `/dev/zero` streamed without end.
+/// On unix the open is non-blocking so even a swap landing
+/// between a metadata check and the open cannot park it; the
+/// opened fd is then judged regular before any byte moves. A
+/// symlink to a regular file still qualifies, as before \u2014 the
+/// in-place writers write through it. `O_NONBLOCK` has no effect
+/// on regular-file IO, so the returned handle behaves normally.
+fn open_regular_file(path: &Path, write: bool) -> io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
-    opts.read(true);
+    if write {
+        opts.write(true);
+    } else {
+        opts.read(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    let file = opts.open(path).ok()?;
-    file.metadata().is_ok_and(|md| md.is_file()).then_some(file)
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(e) => {
+            // A FIFO opened for writing fails ENXIO before the fd
+            // judge below can run; report the same refusal as a
+            // non-regular fd instead of the raw OS error.
+            if fs::metadata(path).is_ok_and(|md| !md.is_file()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is not a regular file", path.display()),
+                ));
+            }
+            return Err(e);
+        }
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
 }
 
 fn read_in_place_backup(path: &Path, old_len: u64) -> Option<Vec<u8>> {
@@ -4529,7 +4570,7 @@ fn write_bytes_in_place_with_cap(
 ) -> io::Result<()> {
     let old_len = fs::metadata(path).map(|md| md.len()).unwrap_or(0);
     ensure_space_for_in_place(path, old_len, Some(bytes.len() as u64))?;
-    let mut file = fs::OpenOptions::new().write(true).open(path)?;
+    let mut file = open_regular_file(path, true)?;
     let old_len = file.metadata().map(|md| md.len()).unwrap_or(old_len);
     let new_len = bytes.len() as u64;
     let mut backup =
@@ -4710,7 +4751,7 @@ fn copy_in_place_with_cap_stoppable(
 ) -> io::Result<()> {
     // Open the source before touching the destination: a missing or
     // unreadable source must leave the destination whole.
-    let mut source = fs::File::open(from)?;
+    let mut source = open_regular_file(from, false)?;
     let source_len = source
         .metadata()
         .ok()
@@ -4719,7 +4760,7 @@ fn copy_in_place_with_cap_stoppable(
         .or(new_len);
     let old_len = fs::metadata(to).map(|md| md.len()).unwrap_or(0);
     ensure_space_for_in_place(to, old_len, source_len)?;
-    let mut file = fs::OpenOptions::new().write(true).open(to)?;
+    let mut file = open_regular_file(to, true)?;
     let old_len = file.metadata().map(|md| md.len()).unwrap_or(old_len);
     let growth = source_len
         .map(|len| len.saturating_sub(old_len))
@@ -6628,7 +6669,7 @@ pub fn copy_file_atomic_stoppable(
     // only closes the no-op bypass.
     ensure_not_mangled_windows_write_path(to)?;
     let aborted = AtomicBool::new(false);
-    let source = fs::File::open(from)?;
+    let source = open_regular_file(from, false)?;
     // Copying a file onto itself (same spelling, symlink back to
     // the source, or a hard link) is a no-op: the destination
     // already holds exactly the source bytes, and the in-place
@@ -18227,6 +18268,69 @@ mod tests {
         assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
 
         let err = write_json_atomic(&fifo, "{}").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+    }
+
+    /// A non-regular COPY FILE source must be refused, not opened
+    /// blindly: a FIFO swapped in after the command's stat parked
+    /// the playback worker in `open` forever (stop cannot interrupt
+    /// it), and a device like `/dev/zero` streamed without end into
+    /// the destination tmp. The destination keeps its old bytes.
+    #[cfg(unix)]
+    #[test]
+    fn copy_file_atomic_refuses_non_regular_source_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        let dir = temp_file("copy-non-regular-source")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let fifo = dir.join("pipe-src.bin");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        let dst = dir.join("dst.bin");
+        fs::write(&dst, b"old").unwrap();
+
+        // Thread + timeout so a blocking open fails this test
+        // instead of hanging the suite; opening a writer then
+        // releases the parked reader for cleanup.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (src, out) = (fifo.clone(), dst.clone());
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(copy_file_atomic(&src, &out).map_err(|e| e.kind()));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if result.is_err() {
+            let _writer = fs::OpenOptions::new().write(true).open(&fifo);
+            drop(_writer);
+            let _ = worker.join();
+            panic!("copy from a FIFO source blocked instead of refusing it");
+        }
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), Err(io::ErrorKind::InvalidInput));
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+
+        // A character device is refused the same way (it used to
+        // copy as an empty file, truncating the destination).
+        let err = copy_file_atomic(Path::new("/dev/null"), &dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+
+        // The in-place fallback re-opens both ends by path, so a
+        // FIFO swapped in at either end is refused there too
+        // instead of parking the open (source) or streaming the
+        // new bytes into a pipe (destination).
+        let err = copy_in_place_with(&fifo, &dst, None, &mut |_, _, _, _| Ok(0)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        let src = dir.join("src.bin");
+        fs::write(&src, b"payload").unwrap();
+        let err = copy_in_place_with(&src, &fifo, Some(7), &mut |_, _, _, _| Ok(0)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+        let err = write_bytes_in_place(&fifo, b"clobber").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
     }
