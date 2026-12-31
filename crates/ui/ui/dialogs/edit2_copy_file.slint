@@ -98,6 +98,7 @@ export component EditCopyFileForm inherits EditDialogBase {
         width: 75px;
         height: 23px;
         text: "browse...";
+        accessible-name: "Browse for source file...";
         clicked => { root.browse-from(); }
     }
 
@@ -138,6 +139,7 @@ export component EditCopyFileForm inherits EditDialogBase {
         width: 75px;
         height: 23px;
         text: "browse...";
+        accessible-name: "Browse for destination file...";
         clicked => { root.browse-to(); }
     }
     } // dlg-keys

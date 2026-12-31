@@ -12287,6 +12287,63 @@ mod tests {
         }
     }
 
+    /// File-path dialogs (residual of the Capture batches): every
+    /// browse button's visible text is identically "browse...", and
+    /// COPY FILE carries two of them (From source vs To destination,
+    /// the latter a save dialog), so a screen reader announced
+    /// indistinguishable "browse..." buttons naming no target field.
+    /// Each must carry a descriptive accessible name via the
+    /// DlgButton override; visible text stays "browse...".
+    #[test]
+    fn browse_buttons_carry_descriptive_accessible_names() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+
+        for (rel, names) in [
+            (
+                "ui/dialogs/edit2_copy_file.slint",
+                &[
+                    "accessible-name: \"Browse for source file...\";",
+                    "accessible-name: \"Browse for destination file...\";",
+                ][..],
+            ),
+            (
+                "ui/dialogs/edit2_del_file.slint",
+                &["accessible-name: \"Browse for file to delete...\";"][..],
+            ),
+            (
+                "ui/dialogs/edit2_file_open.slint",
+                &["accessible-name: \"Browse for file or program...\";"][..],
+            ),
+            (
+                "ui/dialogs/edit2_if_file_exists.slint",
+                &["accessible-name: \"Browse for file to check...\";"][..],
+            ),
+            (
+                "ui/dialogs/edit4_play_macro.slint",
+                &["accessible-name: \"Browse for macro file...\";"][..],
+            ),
+            (
+                "ui/dialogs/launcher_edit_hotkey.slint",
+                &["accessible-name: \"Browse for macro file...\";"][..],
+            ),
+        ] {
+            let src = read(rel);
+            assert_eq!(
+                src.matches("text: \"browse...\";").count(),
+                names.len(),
+                "{rel}: visible browse buttons remain"
+            );
+            for needle in names {
+                assert_eq!(
+                    src.matches(needle).count(),
+                    1,
+                    "{rel}: exactly one browse button named by target: {needle}"
+                );
+            }
+        }
+    }
+
     /// Main-surface accessible audit (residual of the combo batch):
     /// caption/toolbar/menu/palette/strip/launcher/command-list
     /// interactive elements had no accessible role/label/action at
