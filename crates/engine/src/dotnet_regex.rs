@@ -90,7 +90,14 @@
 //!    number and a capture stack, both engines reject the
 //!    duplicate name). The evaluator implements all of these, so
 //!    such patterns route there whole instead of taking the
-//!    invalid-pattern path.
+//!    invalid-pattern path. The same routing covers the inverse
+//!    mismatch — text both engines evaluate with a DIFFERENT
+//!    meaning than .NET: an unescaped `[` or `&&` inside a
+//!    character class is a literal member in .NET (no nested-class
+//!    union, POSIX classes or intersection), but set operations
+//!    in both engines (`[a&&b]` is the empty intersection there),
+//!    so those patterns route to the evaluator's .NET class
+//!    parser instead of silently matching a different language.
 //! 4. **Detect** the constructs no engine here can evaluate —
 //!    unparseable conditional forms and the evaluator's own bounded
 //!    subset limits — and report them as
@@ -198,7 +205,10 @@ pub enum UserRegex {
 ///   evaluator-only constructs (`(?n)` explicit capture, `\Z`,
 ///   `\e`, `\cX`, bare `\0`, `\e`/`\cX` in a class, a capture
 ///   name defined twice — see
-///   [`contains_evaluator_only_construct`]) route the whole pattern,
+///   [`contains_evaluator_only_construct`]), and a class containing
+///   an unescaped `[` or `&&` (literal members in .NET, set
+///   operations in both engines — see
+///   [`contains_nested_class_or_intersection`]) route the whole pattern,
 ///   untranslated, to [`TranslatedPattern::Balancing`] — the
 ///   caller must not compile it with either regex engine. `\G` translates to
 ///   `\A`: exact for every call site here (all single-shot `is_match`
@@ -235,6 +245,7 @@ fn translate_dotnet_pattern_depth(pattern: &str, depth: usize) -> TranslatedPatt
         || contains_class_subtraction_or_numbered_group(pattern)
         || contains_multi_digit_digit_escape(pattern)
         || contains_evaluator_only_construct(pattern)
+        || contains_nested_class_or_intersection(pattern)
     {
         return TranslatedPattern::Balancing(pattern.to_string());
     }
@@ -1156,8 +1167,10 @@ fn contains_capturing_lookaround_conditional(pattern: &str) -> bool {
 /// `(?(<2>)…)`, `(?(2)…)`) and backreferences (`\k<2>`) are not
 /// definitions and do not route; subtraction-looking text inside a
 /// class that is not subtraction (a literal `-`, `[a-]`, `[-a]`,
-/// `[a\-[]`, a class that already closed) does not route either —
-/// see [`scan_class_for_subtraction`].
+/// a class that already closed) does not route either — see
+/// [`scan_class_for_subtraction`]. (`[a\-[]` is not subtraction,
+/// but its unescaped inner `[` routes via
+/// [`contains_nested_class_or_intersection`].)
 fn contains_class_subtraction_or_numbered_group(pattern: &str) -> bool {
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0;
@@ -1248,6 +1261,67 @@ fn contains_multi_digit_digit_escape(pattern: &str) -> bool {
             '[' => i = skip_class(&chars, i),
             '(' if i + 3 < chars.len() && chars[i + 1] == '?' && chars[i + 2] == '#' => {
                 match chars[i + 3..].iter().position(|&c| c == ')') {
+                    Some(rel) => i += 3 + rel + 1,
+                    None => return false,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// True when a character class contains an unescaped `[` or `&&`,
+/// ignoring escapes and `(?#…)` comments. .NET has no nested-class
+/// union, POSIX classes or `&&` intersection: inside a class `[`
+/// is a literal member (the subtraction spelling `-[` aside, which
+/// already routes via
+/// [`contains_class_subtraction_or_numbered_group`]) and `&` is a
+/// literal too, so `[a&&b]` matches `a`, `&` or `b` and
+/// `^[a[b]]$` / `^[[:alpha:]]$` match a class character plus the
+/// trailing literal `]`. Both regex engines read the same text as
+/// set operations instead — `[a&&b]` is the empty intersection
+/// there, matching nothing at all — so such patterns route whole
+/// to the balancing evaluator, whose class parser implements the
+/// .NET reading. The scan is conservative: a `[` that is the
+/// class's only member (`[[]`, where both readings agree) routes
+/// too, rather than special-casing it.
+fn contains_nested_class_or_intersection(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut in_class = false;
+    // `]` right after `[` or `[^` is a literal, not the class close.
+    let mut class_first = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            if in_class {
+                class_first = false;
+            }
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if c == '[' || (c == '&' && chars.get(i + 1) == Some(&'&')) {
+                return true;
+            }
+            if c == ']' && !class_first {
+                in_class = false;
+            }
+            if c != '^' || !class_first {
+                class_first = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '[' => {
+                in_class = true;
+                class_first = true;
+                i += 1;
+            }
+            '(' if i + 3 < chars.len() && chars[i + 1] == '?' && chars[i + 2] == '#' => {
+                match chars[i + 3..].iter().position(|&x| x == ')') {
                     Some(rel) => i += 3 + rel + 1,
                     None => return false,
                 }
@@ -1923,16 +1997,27 @@ mod tests {
         }
         // False positives must not route — existing routing is
         // bit-for-bit for patterns without the constructs: literal
-        // `-` in a class, ranges, an escaped `-` before `[`, a
-        // class that already closed, named groups, lookbehind, and
-        // subtraction/numbered lookalikes in a class, escape or
-        // comment.
+        // `-` in a class, ranges, a class that already closed,
+        // named groups, lookbehind, and subtraction/numbered
+        // lookalikes in a class, escape or comment. (An escaped
+        // `-` before `[` and a leading nested `[` are not
+        // subtraction, but the unescaped `[` inside the class is
+        // a literal member in .NET and a nested class in both
+        // engines, so those two route to the evaluator — see
+        // `compile_user_regex_class_brackets_and_ampersands_match_like_dotnet`.)
         assert_eq!(ready("[a-]"), "[a-]");
         assert_eq!(ready("[-a]"), "[-a]");
         assert_eq!(ready("[a-b-c]"), "[a-b-c]");
         assert_eq!(ready("[--0]"), "[--0]");
-        assert_eq!(ready(r"[a\-[]"), r"[a\-[]");
-        assert_eq!(ready("[[a]-[b]]"), "[[a]-[b]]");
+        for pat in [r"[a\-[]", "[[a]-[b]]"] {
+            assert!(
+                matches!(
+                    translate_dotnet_pattern(pat),
+                    TranslatedPattern::Balancing(_)
+                ),
+                "{pat:?} should route to the balancing evaluator"
+            );
+        }
         assert_eq!(ready("[(?<2>a)]"), "[(?<2>a)]");
         assert_eq!(ready(r"\(?<2>a)"), r"\(?<2>a)");
         assert_eq!(ready("(?#[a-[b]])z"), "z");
@@ -2589,6 +2674,37 @@ mod tests {
             r"^(?:(?<w>a)|(?<w>b))+(?(w)c|d)$",
             "abad"
         ));
+    }
+
+    #[test]
+    fn compile_user_regex_class_brackets_and_ampersands_match_like_dotnet() {
+        // .NET has no nested-class union, POSIX classes or `&&`
+        // intersection: an unescaped `[` inside a class is a
+        // literal member (subtraction `-[` aside) and `&` is a
+        // literal too. The `regex` crate reads all three as set
+        // operations, so these patterns silently matched a
+        // different language: `[a&&b]` was the empty intersection
+        // (matching nothing, not even `a`), and `^[a[b]]$` /
+        // `^[[:alpha:]]$` matched one character where .NET
+        // requires the class character plus the trailing literal
+        // `]`. They must evaluate with .NET class semantics.
+        assert!(balancing_matches(r"^[a&&b]$", "a"));
+        assert!(balancing_matches(r"^[a&&b]$", "&"));
+        assert!(balancing_matches(r"^[a&&b]$", "b"));
+        assert!(!balancing_matches(r"^[a&&b]$", "c"));
+        assert!(balancing_matches(r"^[a[b]]$", "a]"));
+        assert!(balancing_matches(r"^[a[b]]$", "[]"));
+        assert!(balancing_matches(r"^[a[b]]$", "b]"));
+        assert!(!balancing_matches(r"^[a[b]]$", "a"));
+        assert!(balancing_matches(r"^[[:alpha:]]$", "a]"));
+        assert!(balancing_matches(r"^[[:alpha:]]$", ":]"));
+        assert!(!balancing_matches(r"^[[:alpha:]]$", "a"));
+        assert!(!balancing_matches(r"^[[:alpha:]]$", "z"));
+        // Escaped lookalikes keep their existing routing: `\[`
+        // and `\&` are plain literals in both engines.
+        assert_eq!(ready(r"[\[a]"), r"[\[a]");
+        assert_eq!(ready(r"[a\&\&b]"), r"[a\&\&b]");
+        assert_eq!(ready(r"\[a&&b]"), r"\[a&&b]");
     }
 
     #[test]
