@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  cceb24f7, targeted green `-j1` flock on merged head:
+  engine process_match/checked_playback_stoppable/
+  commands_if 66/0, ui accessible 26/0 Xvfb; both
+  fail-first): IF PROCESS EXISTS enumerated/matched the
+  whole process list without polling the playback stop
+  flag, so stop appeared dead on huge lists; Linux
+  /proc, Windows snapshot and macOS sysctl walks plus
+  the shared matcher now poll per entry/candidate and
+  abandon with no verdict, error, warning or branch
+  jump (dialog Test unchanged; Windows/macOS
+  cross-check green, not run on real machines). The
+  wildcard-pattern NOTE in 9 match dialogs was plain
+  Text a screen reader never heard; it now carries
+  accessible text role + label in all 9. Residuals:
+  WAIT FOR PROCESS enumeration still entry-gated only,
+  RUN CSHARP temp-tree cleanup O(tree), plain notes in
+  other dialogs (Mouse F2/F3 hint, timeout 0=infinite,
+  Find/If Image notes, C# IMPORTANT, Schedule,
+  ColorPicker, overlay, Welcome, Exception), real AT
+  and Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   b9bb1642, targeted green `-j1` flock on merged head:
   engine macro_path 8/0 + copy_file 12/0, ui
   mouse_help/type_text + dialog_fields labels 2/0 Xvfb;
