@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  647479f7, targeted green `-j1` flock on merged head:
+  engine save_lock 7/0, ui settings-notes/launcher-footer
+  accessible 1/0 Xvfb; both fail-first): a leftover
+  settings save-lock with a future mtime (clock stepped
+  back, restored backup, touched) never read as stale,
+  so every save spun the full 10s deadline, proceeded
+  unlocked, and left the file to repeat; continuous
+  observation of the same lock identity for the 5s stale
+  window now breaks it (identity re-verified before
+  removal, live holder still waited on, replacement lock
+  restarts the window). The Settings informational notes
+  (next-launch %, infinite-playback 0, system-wide
+  hotkeys) and launcher footer how-to were plain Text a
+  screen reader never heard; they now carry accessible
+  text role with their own text (field captions stay
+  plain to avoid double-announcing control field-labels).
+  Residuals: identity-collision in principle (inode reuse
+  + identical timestamps + unreadable token in one stale
+  window, no weaker than prior mtime check), tiny
+  re-verify/remove race (pre-existing, narrowed),
+  Windows/macOS compile of identity code, real AT and
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   470996c3, targeted green `-j1` flock on merged head:
   engine save_lock 3/0, ui failure_log/accessible 25/0
   Xvfb; both fail-first): the settings save-lock token
