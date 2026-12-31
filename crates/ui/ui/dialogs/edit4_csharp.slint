@@ -170,6 +170,10 @@ export component EditCSharpForm inherits DialogWindow {
         y: parent.height - 128px;
         width: 660px;
         text: "IMPORTANT: This code MUST contan a class named \"Program\" with a static method \"Main\".";
+        // Note with no owning control: accessible text,
+        // else a screen reader never hears it.
+        accessible-role: text;
+        accessible-label: "IMPORTANT: This code MUST contan a class named \"Program\" with a static method \"Main\".";
         color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         wrap: word-wrap;
     }

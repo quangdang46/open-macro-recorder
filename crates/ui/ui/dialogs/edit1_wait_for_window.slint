@@ -215,6 +215,10 @@ export component EditWaitForWindowForm inherits EditDialogBase {
         x: 213px;
         y: 288px;
         text: "(milliseconds, 0 - infinite)";
+        // Note with no owning control: accessible text,
+        // else a screen reader never hears it.
+        accessible-role: text;
+        accessible-label: "(milliseconds, 0 - infinite)";
     }
 
     // label2 wildcard NOTE @84,188 (ControlDarkDark, 2 lines)
