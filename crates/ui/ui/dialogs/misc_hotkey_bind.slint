@@ -108,6 +108,12 @@ export component HotkeyBindDialog inherits DialogWindow {
             y: 2px;
             width: 280px;
             text: "Macro file";
+            // The grid is this dialog's whole payload: carry the
+            // headers and rows as accessible text/list items
+            // (About/Trial + command-list idiom) so a screen
+            // reader hears more than the title and "Close".
+            accessible-role: text;
+            accessible-label: "Macro file";
             color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             font-weight: 700;
         }
@@ -116,6 +122,8 @@ export component HotkeyBindDialog inherits DialogWindow {
             y: 2px;
             width: 90px;
             text: "Hotkey";
+            accessible-role: text;
+            accessible-label: "Hotkey";
             color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             font-weight: 700;
         }
@@ -124,6 +132,8 @@ export component HotkeyBindDialog inherits DialogWindow {
             y: 2px;
             width: 110px;
             text: "Modifiers";
+            accessible-role: text;
+            accessible-label: "Modifiers";
             color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
             font-weight: 700;
         }
@@ -138,6 +148,9 @@ export component HotkeyBindDialog inherits DialogWindow {
         height: parent.height - 34px;
         content-width: 496px;
         content-height: max(320px, root.rows.length * 22px);
+        accessible-role: list;
+        accessible-label: "Macro hotkey bindings";
+        accessible-item-count: root.rows.length;
 
         VerticalLayout {
             spacing: 0px;
@@ -147,6 +160,17 @@ export component HotkeyBindDialog inherits DialogWindow {
                 background: Math.mod(i, 2) == 1 ? root.chrome-high-contrast ? root.chrome-client-hc-face : #f7f7f7 : root.chrome-high-contrast ? root.chrome-client-hc-window : #ffffff;
                 border-width: 1px;
                 border-color: root.chrome-high-contrast ? root.chrome-client-hc-border : #e1e1e1;
+                accessible-role: list-item;
+                // Named by the macro file; the other columns ride
+                // in the description with their header names, so
+                // column meaning survives values containing spaces
+                // or separators. Empty cells are skipped entirely
+                // (no stray "; "). Display-only grid: no
+                // selectable state, no default action.
+                accessible-label: row.file == "" ? "Macro file (not set)" : row.file;
+                accessible-description: (row.hotkey != "" ? "Hotkey: " + row.hotkey : "") + (row.hotkey != "" && row.modifiers != "" ? "; " : "") + (row.modifiers != "" ? "Modifiers: " + row.modifiers : "");
+                accessible-item-index: i;
+                accessible-item-count: root.rows.length;
 
                 Text {
                     x: 4px;

@@ -782,10 +782,29 @@ fn append_failure_log(path: &std::path::Path, line: &str) {
     }
     #[cfg(unix)]
     {
-        // A log an older build created group/world-readable is
-        // tightened before more records land in it.
         use std::os::unix::fs::PermissionsExt;
-        if opened.permissions().mode() & 0o077 != 0 {
+        let mode = opened.permissions().mode() & 0o777;
+        if existing.is_none() {
+            // This call minted the log (`create_new` above, so
+            // no planted node was followed), but the requested
+            // `0600` is masked by the process umask: under an
+            // extreme umask (`0777`, or `0277` stripping owner
+            // write) it landed `0000`/`0400`. This record still
+            // lands through the creating fd, yet every later
+            // append would fail to reopen it and be silently
+            // dropped — and the tightening below never fires,
+            // since `0000`/`0400` grant nothing to group/other.
+            // Heal only this self-created file back to exactly
+            // `0600` through its fd (group/other were never
+            // granted, so nothing is widened). Best-effort: a
+            // chmod failure must not lose this record too.
+            if mode != 0o600 {
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+        } else if mode & 0o077 != 0 {
+            // A log an older build created group/world-readable
+            // is tightened before more records land in it. Any
+            // other existing mode is left untouched.
             let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
     }
@@ -1834,6 +1853,93 @@ mod tests {
         symlink(&fifo, &log).unwrap();
         append_failure_log(&log, "must not land");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Child half of
+    /// [`fresh_failure_log_survives_extreme_umask`]: runs only
+    /// when the parent test re-execs this binary with the target
+    /// directory and umask in the environment (umask is
+    /// process-wide, so setting it in-process would race the
+    /// parallel tests). Without the environment it is a no-op.
+    #[cfg(unix)]
+    #[test]
+    fn extreme_umask_failure_log_child() {
+        let (Ok(dir), Ok(mask)) = (
+            std::env::var("OMR_UI_EXTREME_UMASK_FALLBACK_LOG_CHILD_DIR"),
+            std::env::var("OMR_UI_EXTREME_UMASK_FALLBACK_LOG_CHILD_MASK"),
+        ) else {
+            return;
+        };
+        let mask = u32::from_str_radix(&mask, 8).unwrap();
+        // SAFETY: umask has no preconditions; this process runs
+        // only this test (the parent passes `--exact`).
+        unsafe { libc::umask(mask as libc::mode_t) };
+        let log = Path::new(&dir).join("fallback-prompt.log");
+        // The second append reopens the file the first created:
+        // a `0000`/`0400` mint refuses that open for a non-root
+        // owner, silently dropping every later failure record.
+        append_failure_log(&log, "first");
+        append_failure_log(&log, "second");
+    }
+
+    /// The fresh log's requested `0600` creation mode is masked
+    /// by the process umask: under an extreme umask (`0777`, or
+    /// `0277` stripping owner write) it landed `0000`/`0400`.
+    /// The first record still landed through the creating fd —
+    /// and the group/other tightening never fired, since
+    /// `0000`/`0400` grant nothing to group/other — but every
+    /// later append failed to reopen it and was silently
+    /// dropped, so the failure log died after its first entry
+    /// until removed by hand. A log this call creates must land
+    /// exactly `0600`. (Assertions are on mode bits: as root the
+    /// reopen succeeds regardless.)
+    #[cfg(unix)]
+    #[test]
+    fn fresh_failure_log_survives_extreme_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "openrecorder-fallback-log-umask-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        for mask in [0o777u32, 0o277] {
+            let dir = root.join(format!("mask-{mask:o}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fallback_prompt::tests::extreme_umask_failure_log_child",
+                    "--nocapture",
+                ])
+                .env("OMR_UI_EXTREME_UMASK_FALLBACK_LOG_CHILD_DIR", &dir)
+                .env(
+                    "OMR_UI_EXTREME_UMASK_FALLBACK_LOG_CHILD_MASK",
+                    format!("{mask:o}"),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "failure log under umask {mask:o} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let log = dir.join("fallback-prompt.log");
+            let mode = std::fs::symlink_metadata(&log)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "failure log under umask {mask:o}");
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                "first\nsecond\n",
+                "failure log under umask {mask:o}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

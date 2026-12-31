@@ -11837,6 +11837,66 @@ mod tests {
         }
     }
 
+    /// HotkeyBind grid: its column headers ("Macro file" /
+    /// "Hotkey" / "Modifiers") and every row cell were plain
+    /// `Text` with no accessible role/label anywhere in the file,
+    /// so a screen reader user heard only the dialog title and
+    /// "Close" — never which macro is bound to which hotkey.
+    /// Headers carry their own text (About/Trial idiom); each row
+    /// is a list item named by its macro file (command-list /
+    /// launcher idiom) whose description names the hotkey and
+    /// modifiers columns explicitly, joined with "; " and
+    /// skipping empty cells so no stray separator is announced.
+    /// The grid is display-only, so rows expose no selectable
+    /// state and no default action.
+    #[test]
+    fn hotkey_bind_grid_carries_accessible_names() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let bind = std::fs::read_to_string(dir.join("ui/dialogs/misc_hotkey_bind.slint")).unwrap();
+        assert_eq!(
+            bind.matches("accessible-role: text;").count(),
+            3,
+            "all three column headers need a text role"
+        );
+        for label in [
+            "accessible-label: \"Macro file\";",
+            "accessible-label: \"Hotkey\";",
+            "accessible-label: \"Modifiers\";",
+        ] {
+            assert!(
+                bind.contains(label),
+                "hotkey-bind header accessible label missing: {label}"
+            );
+        }
+        // The rows form a named list so the item count is known
+        // before browsing them.
+        for needle in [
+            "accessible-role: list;",
+            "accessible-label: \"Macro hotkey bindings\";",
+            "accessible-item-count: root.rows.length;",
+            "accessible-role: list-item;",
+            "accessible-label: row.file == \"\" ? \"Macro file (not set)\" : row.file;",
+            "accessible-description: (row.hotkey != \"\" ? \"Hotkey: \" + row.hotkey : \"\") + (row.hotkey != \"\" && row.modifiers != \"\" ? \"; \" : \"\") + (row.modifiers != \"\" ? \"Modifiers: \" + row.modifiers : \"\");",
+            "accessible-item-index: i;",
+        ] {
+            assert!(
+                bind.contains(needle),
+                "hotkey-bind grid accessible semantics missing: {needle}"
+            );
+        }
+        assert_eq!(
+            bind.matches("accessible-item-count: root.rows.length;").count(),
+            2,
+            "list and each row must both carry the row count"
+        );
+        // Display-only: no fake selection or activation.
+        assert!(
+            !bind.contains("accessible-item-selectable")
+                && !bind.contains("accessible-action-default"),
+            "display-only bind rows must not claim selectable/action semantics"
+        );
+    }
+
     /// Main-surface accessible audit (residual of the combo batch):
     /// caption/toolbar/menu/palette/strip/launcher/command-list
     /// interactive elements had no accessible role/label/action at

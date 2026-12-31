@@ -7411,12 +7411,43 @@ fn acquire_settings_save_lock(path: &Path) -> SettingsSaveLock {
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Owner-only at creation, like the instance lock:
+            // the token is this process's release credential.
+            opts.mode(0o600);
+        }
+        match opts.open(&lock_path) {
             Ok(mut file) => {
+                // `create_new` succeeded, so this call minted
+                // the file — but the requested `0600` is masked
+                // by the process umask, so under an extreme
+                // umask (`0777`, or `0277` stripping owner
+                // write) it landed `0000`/`0400`. The token
+                // write below still lands through this fd, yet
+                // a `0000` lock can never be read back by the
+                // drop's token check, so it was left behind and
+                // every later save spun to the stale threshold.
+                // Heal only this self-created file back to
+                // exactly `0600` through its fd (group/other
+                // were never granted, so nothing is widened);
+                // an existing entry never reaches this branch
+                // and keeps its mode untouched. Best-effort: a
+                // chmod failure must not turn a held lock into
+                // an unlocked save.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if file
+                        .metadata()
+                        .is_ok_and(|md| md.permissions().mode() & 0o777 != 0o600)
+                    {
+                        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                    }
+                }
                 let _ = file.write_all(token.as_bytes());
                 return SettingsSaveLock {
                     path: lock_path,
@@ -10971,6 +11002,97 @@ mod tests {
                 .is_fifo(),
             "swapped-in FIFO must be left in place"
         );
+    }
+
+    /// Child half of
+    /// [`fresh_settings_save_lock_survives_extreme_umask`]: runs
+    /// only when the parent test re-execs this binary with the
+    /// target directory and umask in the environment (umask is
+    /// process-wide, so setting it in-process would race the
+    /// parallel tests). Without the environment it is a no-op.
+    #[cfg(unix)]
+    #[test]
+    fn extreme_umask_save_lock_child() {
+        use std::os::unix::fs::PermissionsExt;
+        let (Ok(dir), Ok(mask)) = (
+            std::env::var("OMR_EXTREME_UMASK_SAVE_LOCK_CHILD_DIR"),
+            std::env::var("OMR_EXTREME_UMASK_SAVE_LOCK_CHILD_MASK"),
+        ) else {
+            return;
+        };
+        let mask = u32::from_str_radix(&mask, 8).unwrap();
+        // SAFETY: umask has no preconditions; this process runs
+        // only this test (the parent passes `--exact`).
+        unsafe { libc::umask(mask as libc::mode_t) };
+        let path = Path::new(&dir).join("data.json");
+        // Two acquire/drop rounds: the first drop must remove
+        // the lock it created (a `0000` mint cannot be read back
+        // for the token check, so it was left behind and the
+        // next save spun until the stale threshold), and the
+        // second acquire proves the path is reusable at once.
+        for round in 0..2 {
+            let lock = acquire_settings_save_lock(&path);
+            assert!(lock.held, "save lock round {round} not held");
+            let mode = fs::symlink_metadata(&lock.path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "save lock mode round {round}");
+            let lock_path = lock.path.clone();
+            drop(lock);
+            assert!(
+                fs::symlink_metadata(&lock_path).is_err(),
+                "save lock round {round} left behind on drop"
+            );
+        }
+    }
+
+    /// The save lock's token file was created with no requested
+    /// mode, so the process umask decided it outright: under an
+    /// extreme umask (`0777`) a fresh lock landed `0000` — the
+    /// token write still landed through the creating fd and the
+    /// save reported success, but the drop's token read-back
+    /// failed, the lock file was never removed, and every later
+    /// save spun to the 5s stale threshold before it could
+    /// proceed (`0277` minted `0400`). A lock file this call
+    /// creates must land exactly `0600`, like the instance lock
+    /// beside it. (Assertions are on mode bits and removal: as
+    /// root the read-back succeeds regardless of mode.)
+    #[cfg(unix)]
+    #[test]
+    fn fresh_settings_save_lock_survives_extreme_umask() {
+        let root = std::env::temp_dir().join(format!(
+            "openrecorder-engine-test-{}-save-lock-umask",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        for mask in [0o777u32, 0o277] {
+            let dir = root.join(format!("mask-{mask:o}"));
+            fs::create_dir_all(&dir).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "settings_store::tests::extreme_umask_save_lock_child",
+                    "--nocapture",
+                ])
+                .env("OMR_EXTREME_UMASK_SAVE_LOCK_CHILD_DIR", &dir)
+                .env(
+                    "OMR_EXTREME_UMASK_SAVE_LOCK_CHILD_MASK",
+                    format!("{mask:o}"),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "save lock under umask {mask:o} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
