@@ -200,6 +200,38 @@ fn rearm_on_clipboard_read(host: &dyn PlatformHost, read: &ClipboardTextRead) {
     }
 }
 
+/// Re-arm the playback clipboard-read warnings after a read
+/// made outside the engine's own readers — the editor's paste
+/// and copy read-back (`crates/ui/src/edit_flow.rs`), which
+/// read the same OS clipboard through the same host and so
+/// prove the same recovery, but used to leave every warning
+/// latched. Semantics mirror the internal readers exactly
+/// ([`rearm_on_clipboard_read`] plus the not-integer rule): a
+/// landed read re-arms the read-failed warnings and, when the
+/// text seen fits the IF cap, the too-large warning; an
+/// oversize read re-arms read-failed only; a failed read
+/// (`Text(None)`) re-arms nothing. A landed integer re-arms
+/// the not-integer warnings only when it is the user's
+/// contents: `own_contents` marks text the caller itself just
+/// put there (the copy read-back seeing its own copy land),
+/// which — like the TYPE TEXT dance's own typed integer —
+/// must not re-arm, or a copy/INCREMENT loop would warn on
+/// every iteration. A landed non-integer re-arms no
+/// not-integer warning either way, so a loop over non-integer
+/// contents still warns once per stretch.
+pub fn rearm_clipboard_warnings_after_read(
+    host: &dyn PlatformHost,
+    read: &ClipboardTextRead,
+    own_contents: bool,
+) {
+    rearm_on_clipboard_read(host, read);
+    if !own_contents {
+        if let ClipboardTextRead::Text(Some(text)) = read {
+            rearm_clipboard_not_integer_warnings(host, text);
+        }
+    }
+}
+
 /// Opaque clipboard snapshot — implementation of the `object` returned by
 /// `ClipboardHelper.Snapshot()`. `Formats` wraps whatever
 /// `PlatformHost::clipboard_snapshot_formats` produced (the Windows backend
@@ -3789,6 +3821,81 @@ mod tests {
         *host.text.lock().unwrap() = "xyz".to_string();
         assert!(!increment_clipboard(1, &host));
         assert_eq!(keys(&host).len(), 3, "warnings {:?}", host.warnings());
+    }
+
+    #[test]
+    fn external_clipboard_read_rearms_read_warnings_like_internal_reads() {
+        // The editor's paste / copy read-back reads (UI crate)
+        // go through `rearm_clipboard_warnings_after_read`: it
+        // must mirror the internal readers exactly, including
+        // the anti-spam asymmetries — a non-integer read and
+        // the caller's own landed text re-arm no not-integer
+        // warning, an oversize read re-arms read-failed only,
+        // and a failed read re-arms nothing.
+        let keys = |host: &MockHost| host.warnings().into_iter().map(|w| w.0).collect::<Vec<_>>();
+        let all = [
+            WARN_INCREMENT_READ_FAILED,
+            WARN_REPEAT_READ_FAILED,
+            WARN_IF_READ_FAILED,
+            WARN_IF_TOO_LARGE,
+            WARN_INCREMENT_NOT_INTEGER,
+            WARN_REPEAT_NOT_INTEGER,
+        ];
+        // Queue every warning once, run the read outcome, then
+        // queue every warning again: exactly the re-armed keys
+        // appear twice.
+        let rearmed = |read: &ClipboardTextRead, own_contents: bool| {
+            let host = MockHost::new(false);
+            for key in all {
+                host.queue_backend_warning(key, "w".to_string());
+            }
+            rearm_clipboard_warnings_after_read(&host, read, own_contents);
+            for key in all {
+                host.queue_backend_warning(key, "w".to_string());
+            }
+            let mut twice: Vec<&str> = all
+                .into_iter()
+                .filter(|key| keys(&host).iter().filter(|k| k == key).count() == 2)
+                .collect();
+            twice.sort_unstable();
+            twice
+        };
+        let mut landed = vec![
+            WARN_IF_READ_FAILED,
+            WARN_INCREMENT_READ_FAILED,
+            WARN_REPEAT_READ_FAILED,
+            WARN_IF_TOO_LARGE,
+        ];
+        landed.sort_unstable();
+        let mut landed_integer = landed.clone();
+        landed_integer.extend([WARN_INCREMENT_NOT_INTEGER, WARN_REPEAT_NOT_INTEGER]);
+        landed_integer.sort_unstable();
+
+        // User's integer contents: everything re-arms.
+        assert_eq!(
+            rearmed(&ClipboardTextRead::Text(Some("41".to_string())), false),
+            landed_integer
+        );
+        // User's non-integer contents: no not-integer re-arm.
+        assert_eq!(
+            rearmed(&ClipboardTextRead::Text(Some("hello".to_string())), false),
+            landed
+        );
+        // Caller's own landed integer: no not-integer re-arm.
+        assert_eq!(
+            rearmed(&ClipboardTextRead::Text(Some("41".to_string())), true),
+            landed
+        );
+        // Oversize: read-failed only.
+        let mut oversize = vec![
+            WARN_IF_READ_FAILED,
+            WARN_INCREMENT_READ_FAILED,
+            WARN_REPEAT_READ_FAILED,
+        ];
+        oversize.sort_unstable();
+        assert_eq!(rearmed(&ClipboardTextRead::TooLarge, false), oversize);
+        // Failed read: nothing.
+        assert!(rearmed(&ClipboardTextRead::Text(None), false).is_empty());
     }
 
     #[test]

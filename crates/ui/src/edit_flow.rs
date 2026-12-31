@@ -1663,10 +1663,19 @@ fn clipboard_read_back_landed(host: &dyn PlatformHost, want: &str) -> bool {
         // trailing blank lines / NULs) is a concurrent overwrite,
         // not the copy — refuse it instead of allocating an
         // unbounded clipboard on every poll.
-        if matches!(
-            host.clipboard_get_text_capped(want.len() + 64 * 1024),
-            ClipboardTextRead::Text(Some(got)) if clipboard_copy_landed(&got, want)
-        ) {
+        let read = host.clipboard_get_text_capped(want.len() + 64 * 1024);
+        let landed = matches!(
+            &read,
+            ClipboardTextRead::Text(Some(got)) if clipboard_copy_landed(got, want)
+        );
+        // Every poll outcome is a clipboard read through the
+        // playback host: re-arm the playback read warnings it
+        // proves recovered, like the engine's internal reads.
+        // The landed copy is our own text (`own_contents`), so
+        // it cannot re-arm the not-integer warnings; a handover
+        // read still seeing the user's previous contents can.
+        clipboard::rearm_clipboard_warnings_after_read(host, &read, landed);
+        if landed {
             return true;
         }
     }
@@ -5050,7 +5059,17 @@ impl AppState {
             // an oversize clipboard is refused without being
             // materialized, and reported instead of collapsing
             // into the empty-clipboard silent no-op below.
-            Some(host) => match host.clipboard_get_text_capped(max_bytes) {
+            Some(host) => match {
+                let read = host.clipboard_get_text_capped(max_bytes);
+                // A paste read through the playback host proves
+                // the same recovery as the engine's own reads:
+                // re-arm the playback read warnings (the text
+                // seen is the user's current contents, never
+                // transient own text, so a landed integer also
+                // re-arms the not-integer warnings).
+                clipboard::rearm_clipboard_warnings_after_read(host.as_ref(), &read, false);
+                read
+            } {
                 ClipboardTextRead::TooLarge => {
                     return abort(format!(
                         "the clipboard text is too large (limit {max_bytes} bytes)"
@@ -9704,6 +9723,121 @@ mod tests {
         );
         assert_eq!(state.selection(), &[0, 2]);
         assert!(!state.undo_engine().undo_enabled());
+    }
+
+    #[test]
+    fn editor_clipboard_reads_rearm_playback_read_warnings() {
+        // The editor's OS-clipboard reads (paste, copy read-back)
+        // landed without re-arming the playback read warnings the
+        // engine's own reads re-arm: a paste that provably saw a
+        // readable (or integer) clipboard left the read-failed /
+        // too-large / not-integer warnings latched, so the next
+        // playback failure after that intervening success stayed
+        // silent. Mirror the engine semantics exactly: a landed
+        // read re-arms read-failed and (when it fits the IF cap)
+        // too-large, an oversize read re-arms read-failed only, a
+        // failed read re-arms nothing, and only a landed integer
+        // that is not our own copied text re-arms not-integer.
+        struct ScriptedHost {
+            reads: Mutex<std::collections::VecDeque<ClipboardTextRead>>,
+            forgotten: Mutex<Vec<String>>,
+        }
+        impl ScriptedHost {
+            fn new(reads: Vec<ClipboardTextRead>) -> Arc<Self> {
+                Arc::new(Self {
+                    reads: Mutex::new(reads.into()),
+                    forgotten: Mutex::new(Vec::new()),
+                })
+            }
+            fn forgotten(&self) -> Vec<String> {
+                self.forgotten.lock().unwrap().clone()
+            }
+        }
+        impl PlatformHost for ScriptedHost {
+            fn clipboard_get_text(&self) -> Option<String> {
+                None
+            }
+            fn clipboard_get_text_capped(&self, _max_bytes: usize) -> ClipboardTextRead {
+                self.reads
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(ClipboardTextRead::Text(None))
+            }
+            fn forget_backend_warning_key(&self, key: &str) {
+                self.forgotten.lock().unwrap().push(key.to_string());
+            }
+        }
+        const READ_FAILED: [&str; 3] = [
+            "increment-clipboard-read-failed",
+            "repeat-clipboard-count-read-failed",
+            "if-clipboard-read-failed",
+        ];
+        const NOT_INTEGER: [&str; 2] = [
+            "increment-clipboard-not-integer",
+            "repeat-clipboard-count-not-integer",
+        ];
+        let paste_with = |read: ClipboardTextRead| {
+            let host = ScriptedHost::new(vec![read]);
+            let mut state = state_with_commands(&["DELAY : 1"]);
+            state.set_clipboard_host(host.clone());
+            state.paste();
+            host.forgotten()
+        };
+        // Paste landing on an integer re-arms every read warning.
+        let forgotten = paste_with(ClipboardTextRead::Text(Some("41".to_string())));
+        for key in READ_FAILED.iter().chain(NOT_INTEGER.iter()) {
+            assert!(forgotten.iter().any(|k| k == key), "{key} in {forgotten:?}");
+        }
+        assert!(
+            forgotten.iter().any(|k| k == "if-clipboard-text-too-large"),
+            "{forgotten:?}"
+        );
+        // Paste landing on non-integer text re-arms read-failed /
+        // too-large but not not-integer (anti-spam preserved).
+        let forgotten = paste_with(ClipboardTextRead::Text(Some("hello".to_string())));
+        for key in READ_FAILED {
+            assert!(forgotten.iter().any(|k| k == key), "{key} in {forgotten:?}");
+        }
+        for key in NOT_INTEGER {
+            assert!(!forgotten.iter().any(|k| k == key), "{key} in {forgotten:?}");
+        }
+        // Oversize paste read: readable, so read-failed re-arms,
+        // but too-large and not-integer stay latched.
+        let forgotten = paste_with(ClipboardTextRead::TooLarge);
+        for key in READ_FAILED {
+            assert!(forgotten.iter().any(|k| k == key), "{key} in {forgotten:?}");
+        }
+        assert!(
+            !forgotten.iter().any(|k| k == "if-clipboard-text-too-large"),
+            "{forgotten:?}"
+        );
+        for key in NOT_INTEGER {
+            assert!(!forgotten.iter().any(|k| k == key), "{key} in {forgotten:?}");
+        }
+        // Failed paste read re-arms nothing.
+        assert!(paste_with(ClipboardTextRead::Text(None)).is_empty());
+
+        // Copy read-back: a handover read that still sees the
+        // user's previous integer contents re-arms not-integer
+        // like the dance's changed checks; the landed own copy
+        // re-arms read-failed / too-large.
+        let host = ScriptedHost::new(vec![
+            ClipboardTextRead::Text(Some("41".to_string())),
+            ClipboardTextRead::Text(Some("DELAY : 100\r\n".to_string())),
+        ]);
+        let mut state = state_with_commands(&["DELAY : 100", "COMMENT : hi"]);
+        state.set_clipboard_host(host.clone());
+        state.set_selection(&[0]);
+        assert!(state.copy(), "copy landed once handover settled");
+        let forgotten = host.forgotten();
+        for key in READ_FAILED.iter().chain(NOT_INTEGER.iter()) {
+            assert!(forgotten.iter().any(|k| k == key), "{key} in {forgotten:?}");
+        }
+        assert!(
+            forgotten.iter().any(|k| k == "if-clipboard-text-too-large"),
+            "{forgotten:?}"
+        );
     }
 
     #[test]
