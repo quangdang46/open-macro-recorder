@@ -463,7 +463,7 @@ export component PalettePopup inherits Rectangle {
                 }
 
                                 accessible-role: button;
-                accessible-label: child.label;
+                accessible-label: child.label + (i == root.highlight ? ", highlighted" : "");
                 accessible-description: child.tip;
                 accessible-action-default => {
                     root.insert-command(child.action);
@@ -598,7 +598,7 @@ export component PaletteOverflowPopup inherits Rectangle {
                 }
 
                                 accessible-role: button;
-                accessible-label: e.label;
+                accessible-label: e.label + (i == root.highlight ? ", highlighted" : "");
                 accessible-description: e.tip;
                 accessible-expandable: e.kind == 2;
                 accessible-action-default => {

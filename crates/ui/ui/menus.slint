@@ -76,7 +76,7 @@ export component DropDownMenu inherits Rectangle {
         background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
         // No menu-item role in Slint 1.18 — button + enabled state.
         accessible-role: button;
-        accessible-label: row.label;
+        accessible-label: row.label + (row.enabled && i == root.highlight ? ", highlighted" : "");
         accessible-description: row.shortcut;
         accessible-enabled: row.enabled;
         accessible-action-default => {

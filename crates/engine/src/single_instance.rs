@@ -374,6 +374,7 @@ impl SingleInstanceGuard {
                 )));
             }
         }
+        heal_preexisting_lock_dir_mode(&lock_dir);
         create_lock_dir(&lock_dir)?;
         for _ in 0..10 {
             let file = OpenOptions::new().read(true).open(&lock_dir)?;
@@ -496,6 +497,80 @@ impl SingleInstanceGuard {
     }
 }
 
+/// Heal a pre-existing lock directory stripped of owner read
+/// or execute — minted `0000` under an extreme umask before
+/// [`create_lock_dir`]'s fresh-creation heal existed, or
+/// chmod-ed since. Without owner read the directory cannot be
+/// opened for the flock, and without execute the `held`
+/// marker inside it cannot be reached, so every launch
+/// degraded to the file flock alone until the directory was
+/// removed by hand; nothing ever repaired the mode.
+///
+/// Only a real directory (never a symlink — its target is not
+/// ours to chmod) owned by the effective user is healed, and
+/// only when owner read/execute is actually missing: a
+/// healthy `0700` (or read-only `0500`, whose flock still
+/// works from a read-only fd) keeps its owner bits exactly,
+/// and another user's directory is left alone. The healed
+/// mode is exactly `0700`, the mode creation requests, so
+/// group/other and special bits are cleared rather than
+/// widened. Best-effort like the tightening: the chmod goes
+/// through an opened fd re-checked against the named entry,
+/// or — when the stripped mode has no owner read bit to open
+/// with — through the named entry re-checked immediately
+/// before, so a swapped-in symlink's target is never
+/// chmod-ed (a swapper would need write access to the
+/// containing config directory, where they could already
+/// replace the lock directory outright). Failure (read-only
+/// mount) is ignored; the caller degrades to the file flock
+/// as before.
+#[cfg(unix)]
+fn heal_preexisting_lock_dir_mode(lock_dir: &Path) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(named) = std::fs::symlink_metadata(lock_dir) else {
+        return;
+    };
+    if !named.file_type().is_dir() {
+        return;
+    }
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if named.uid() != euid {
+        return;
+    }
+    let broken = |mode: u32| mode & 0o500 != 0o500;
+    if !broken(named.permissions().mode() & 0o777) {
+        return;
+    }
+    match std::fs::File::open(lock_dir) {
+        Ok(opened) => {
+            let Ok(current) = opened.metadata() else {
+                return;
+            };
+            if current.dev() != named.dev() || current.ino() != named.ino() || current.uid() != euid
+            {
+                return;
+            }
+            if broken(current.permissions().mode() & 0o777) {
+                let _ = opened.set_permissions(std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        Err(_) => {
+            if let Ok(rechecked) = std::fs::symlink_metadata(lock_dir) {
+                if rechecked.file_type().is_dir()
+                    && rechecked.uid() == euid
+                    && rechecked.dev() == named.dev()
+                    && rechecked.ino() == named.ino()
+                    && broken(rechecked.permissions().mode() & 0o777)
+                {
+                    let _ =
+                        std::fs::set_permissions(lock_dir, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+    }
+}
+
 /// Create the lock directory (and any missing ancestors, as
 /// the old recursive create did) owner-only: `flock(LOCK_EX)`
 /// works on a read-only fd, so a world-readable lock directory
@@ -513,7 +588,10 @@ impl SingleInstanceGuard {
 /// shared ancestor only regaining owner `rwx`), reusing the
 /// settings store's helper with its symlink/identity guards.
 /// An existing directory — including one a concurrent creator
-/// won the race for — is left exactly as found; the caller's
+/// won the race for — is left exactly as found here (the
+/// caller separately heals a pre-existing lock directory
+/// stripped of owner read/execute; see
+/// [`heal_preexisting_lock_dir_mode`]); the caller's
 /// best-effort tightening still strips group/other from it
 /// once the flock lands.
 #[cfg(unix)]
@@ -3556,10 +3634,11 @@ mod tests {
     }
 
     /// The extreme-umask heal applies only to a lock directory
-    /// this call creates. An existing read-only lock directory
-    /// keeps its owner bits (the flock still works from a
-    /// read-only fd), and a symlink squatting the lock
-    /// directory path never has its target chmod-ed.
+    /// this call creates, and the pre-existing heal only to one
+    /// stripped of owner read/execute. An existing read-only
+    /// lock directory keeps its owner bits (the flock still
+    /// works from a read-only fd), and a symlink squatting the
+    /// lock directory path never has its target chmod-ed.
     #[cfg(unix)]
     #[test]
     fn existing_lock_dir_and_symlink_target_are_not_healed() {
@@ -3594,6 +3673,97 @@ mod tests {
         drop(guard);
         let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lock directory minted `0000` by an extreme umask
+    /// before the fresh-creation heal existed (or otherwise
+    /// stripped of owner read/execute) must not degrade every
+    /// launch to the file flock alone forever: opening it for
+    /// the directory flock fails for a non-root owner, and
+    /// nothing ever repaired the mode. A pre-existing real
+    /// directory owned by the effective user and missing owner
+    /// read or execute is healed to exactly `0700`; a healthy
+    /// `0700` directory is untouched, and another user's
+    /// directory is never chmod-ed. (Assertions are on mode
+    /// bits: as root the open/flock succeed regardless.)
+    #[cfg(unix)]
+    #[test]
+    fn preexisting_broken_lock_dir_is_healed() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        for broken in [0o000u32, 0o100, 0o600] {
+            let dir = temp_dir(&format!("lock-dir-preexisting-{broken:o}"));
+            let lock_dir = dir.join("recorder.instance.lock.d");
+            std::fs::create_dir_all(&lock_dir).unwrap();
+            std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(broken)).unwrap();
+            let guard = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+                .expect("pre-existing broken lock dir must still acquire");
+            assert_eq!(
+                mode(&lock_dir),
+                0o700,
+                "pre-existing lock dir mode {broken:o} was not healed"
+            );
+            assert!(
+                lock_dir.join("held").exists(),
+                "held marker missing after healing mode {broken:o}"
+            );
+            // The directory flock itself must be held, not
+            // silently degraded away: deleting the lock file
+            // under the live guard must not admit a second
+            // instance.
+            std::fs::remove_file(dir.join("recorder.instance.lock")).unwrap();
+            match SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir) {
+                Err(AcquireError::AlreadyRunning) => {}
+                other => panic!(
+                    "expected AlreadyRunning from the healed lock directory flock, got {:?}",
+                    other.map(|_| ())
+                ),
+            }
+            drop(guard);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Healthy existing directory: untouched.
+        let dir = temp_dir("lock-dir-preexisting-healthy");
+        let lock_dir = dir.join("recorder.instance.lock.d");
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let guard = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+            .expect("healthy lock dir must acquire");
+        assert_eq!(mode(&lock_dir), 0o700, "healthy lock dir was chmod-ed");
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Another user's broken directory is never chmod-ed
+        // (only testable as root, where chown is permitted and
+        // the flock still succeeds despite the mode).
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            let dir = temp_dir("lock-dir-preexisting-other-owner");
+            let lock_dir = dir.join("recorder.instance.lock.d");
+            std::fs::create_dir_all(&lock_dir).unwrap();
+            std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let c_path = std::ffi::CString::new(lock_dir.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: c_path is a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::chown(c_path.as_ptr(), 65534, 65534) }, 0);
+            let guard = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+                .expect("other-owned lock dir must degrade, not fail the acquire");
+            assert_eq!(
+                mode(&lock_dir),
+                0o000,
+                "another user's lock dir was chmod-ed"
+            );
+            drop(guard);
+            let _ = std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Two config dirs differing only in non-UTF-8 bytes are

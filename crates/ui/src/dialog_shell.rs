@@ -11569,6 +11569,90 @@ mod tests {
         );
     }
 
+    /// Menu/palette popup rows: the keyboard-highlighted row (the
+    /// one Enter/Space activates, moved by arrows/type-ahead and
+    /// written by hover) is marked only by the blue fill, while
+    /// every row's accessible name was its bare label — a screen
+    /// reader user browsing an open menu heard no sign which row
+    /// Enter would fire. The highlight must ride in the row name
+    /// (same idiom as the combo dropdown) on every popup surface:
+    /// menu strip (leaf/mid/drop panels, Recent files + Clear,
+    /// menu-bar titles in keyboard mode), command-list context
+    /// menu (all three levels), toolbar caret dropdown, palette
+    /// child/overflow popups and the text-field context menu.
+    /// A submenu owner lit only because its popup is open is NOT
+    /// "highlighted" — that state is already announced via
+    /// accessible-expanded — so the suffix keys off the keyboard
+    /// selection (`key-sel`/`highlight`/`sel-top`), not `lit`;
+    /// unhighlighted rows keep the bare label.
+    #[test]
+    fn menu_palette_popup_row_accessible_name_carries_highlight() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+        let item_highlighted = "accessible-label: item.label \
+            + (item.enabled && root.key-sel == i ? \", highlighted\" : \"\");";
+
+        let strip = read("ui/menu_strip.slint");
+        assert_eq!(
+            strip.matches(item_highlighted).count(),
+            3,
+            "menu strip leaf/mid/drop panels must carry the highlight"
+        );
+        for expr in [
+            "accessible-label: root.labels[i] \
+             + (root.key-sel == i ? \", highlighted\" : \"\");",
+            "accessible-label: \"Clear recent items\" \
+             + (root.key-sel == root.files.length + 1 \
+             ? \", highlighted\" : \"\");",
+            "accessible-label: t \
+             + (root.menu-kb && root.sel-top == i ? \", highlighted\" : \"\");",
+        ] {
+            assert!(
+                strip.contains(expr),
+                "menu strip Recent/Clear/title rows must carry the highlight: {expr}"
+            );
+        }
+
+        let ctx = read("ui/context_menu.slint");
+        assert_eq!(
+            ctx.matches(item_highlighted).count(),
+            3,
+            "context menu levels must carry the highlight"
+        );
+
+        let menus = read("ui/menus.slint");
+        assert!(
+            menus.contains(
+                "accessible-label: row.label \
+                 + (row.enabled && i == root.highlight ? \", highlighted\" : \"\");"
+            ),
+            "toolbar caret dropdown rows must carry the highlight"
+        );
+
+        let palette = read("ui/palette_rail.slint");
+        for expr in [
+            "accessible-label: child.label \
+             + (i == root.highlight ? \", highlighted\" : \"\");",
+            "accessible-label: e.label \
+             + (i == root.highlight ? \", highlighted\" : \"\");",
+        ] {
+            assert!(
+                palette.contains(expr),
+                "palette popup rows must carry the highlight: {expr}"
+            );
+        }
+
+        let base = read("ui/edit_dialog_base.slint");
+        assert!(
+            base.contains(
+                "accessible-label: label \
+                 + (root.highlighted == i && root.row-enabled(i) \
+                 ? \", highlighted\" : \"\");"
+            ),
+            "text-field context menu rows must carry the highlight"
+        );
+    }
+
     /// Main-surface accessible audit (residual of the combo batch):
     /// caption/toolbar/menu/palette/strip/launcher/command-list
     /// interactive elements had no accessible role/label/action at
@@ -11623,7 +11707,10 @@ mod tests {
 
         let menus = read("ui/menus.slint");
         assert!(
-            menus.contains("accessible-label: row.label;")
+            menus.contains(
+                    "accessible-label: row.label \
+                     + (row.enabled && i == root.highlight ? \", highlighted\" : \"\");"
+                )
                 && menus.contains("accessible-enabled: row.enabled;")
                 && menus.contains("accessible-action-default => {")
                 && menus.contains("if (row.enabled) {"),
@@ -11640,11 +11727,20 @@ mod tests {
             "menu submenu owners and titles need accessible expand"
         );
         assert!(
-            strip.matches("accessible-label: item.label;").count() >= 3
+            strip
+                    .matches(
+                        "accessible-label: item.label \
+                         + (item.enabled && root.key-sel == i ? \", highlighted\" : \"\");",
+                    )
+                    .count()
+                    >= 3
                 && strip.contains("accessible-enabled: item.enabled;")
                 && strip.contains("accessible-checkable: item.checkable || item.checked;")
                 && strip.contains("accessible-expanded: root.open-sub == i;")
-                && strip.contains("accessible-label: t;"),
+                && strip.contains(
+                        "accessible-label: t \
+                         + (root.menu-kb && root.sel-top == i ? \", highlighted\" : \"\");"
+                    ),
             "menu rows need label/enabled/checked/expanded state"
         );
 
@@ -11661,8 +11757,14 @@ mod tests {
             palette.matches("accessible-action-default => {").count() >= 4
                 && palette.matches("accessible-action-expand => {").count() >= 3
                 && palette.contains("accessible-label: entry.tip != \"\" ? entry.tip : entry.label;")
-                && palette.contains("accessible-label: child.label;")
-                && palette.contains("accessible-label: e.label;"),
+                && palette.contains(
+                        "accessible-label: child.label \
+                         + (i == root.highlight ? \", highlighted\" : \"\");"
+                    )
+                && palette.contains(
+                        "accessible-label: e.label \
+                         + (i == root.highlight ? \", highlighted\" : \"\");"
+                    ),
             "palette rail/popup/overflow entries need named actions"
         );
 
