@@ -3002,10 +3002,10 @@ fn separator_encoding_alternatives(s: &str, crlf_escape: bool, block_first: bool
 /// stripped too); shielded behind the suffix the NUL is interior
 /// payload and reloads exactly, under older parsers as well.
 /// Every other value is byte-identical to before. This only covers the
-/// tail shapes: an interior `" : "` in a last field whose loader
-/// does not re-join the tail (DELETE FILE, COPY FILE destination,
-/// OPEN WEBSITE, RASCONNECT) still re-splits, so those dialogs keep
-/// refusing it; the re-joined last fields carry it verbatim.
+/// tail shapes: an interior `" : "` is carried verbatim because every
+/// raw last field's loader re-joins the tail (DELETE FILE, COPY FILE
+/// destination, OPEN WEBSITE and RASCONNECT included), so the edit
+/// dialogs accept it there; only raw middle fields still refuse it.
 /// LABEL / COMMENT must NOT use this — they are prefix fields the
 /// loader never strips or splits, so their payload is already exact.
 pub fn raw_last_field(s: &str) -> String {

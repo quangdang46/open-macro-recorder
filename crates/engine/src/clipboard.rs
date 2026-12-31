@@ -113,15 +113,20 @@ pub(crate) const WARN_PASTE_CHORD_FAILED: &str = "paste-chord-failed";
 pub(crate) const WARN_PASTE_HELD_KEY_RESTORE_FAILED: &str = "paste-chord-held-key-restore-failed";
 pub(crate) const WARN_PASTE_RELEASE_FAILED: &str = "paste-chord-release-failed";
 
-/// A clipboard text write landed: re-arm every write-failed
-/// warning (TYPE TEXT / INCREMENT / SET share the one write
-/// path, so one success proves the clipboard writable again
-/// for all three).
+/// A clipboard write or clear landed: re-arm every
+/// write-failed warning (TYPE TEXT / INCREMENT / SET share
+/// the one write path, and CLEAR opens the clipboard the
+/// same way, so one success proves the clipboard writable
+/// again for all four — a landed SET re-arms the clear
+/// warning and a landed clear re-arms the write warnings,
+/// or a second failure after the intervening success stays
+/// latched silent).
 fn rearm_clipboard_write_warnings(host: &dyn PlatformHost) {
     for key in [
         WARN_TYPE_TEXT_WRITE_FAILED,
         WARN_INCREMENT_WRITE_FAILED,
         WARN_SET_WRITE_FAILED,
+        WARN_CLEAR_FAILED,
     ] {
         host.forget_backend_warning_key(key);
     }
@@ -1363,7 +1368,7 @@ pub fn type_text_via_clipboard(
         overwrite_in_flight: Cell::new(true),
     };
     if host.clipboard_try_clear() {
-        host.forget_backend_warning_key(WARN_CLEAR_FAILED);
+        rearm_clipboard_write_warnings(host);
         guard.expected = Some(String::new());
         guard.expected_counter = host.clipboard_change_counter();
     }
@@ -1577,7 +1582,7 @@ pub fn paste(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
 pub fn empty_clipboard(host: &dyn PlatformHost) -> bool {
     let cleared = host.clipboard_try_clear();
     if cleared {
-        host.forget_backend_warning_key(WARN_CLEAR_FAILED);
+        rearm_clipboard_write_warnings(host);
     }
     cleared
 }
