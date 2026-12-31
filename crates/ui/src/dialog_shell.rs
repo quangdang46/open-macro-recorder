@@ -11898,6 +11898,51 @@ mod tests {
         }
     }
 
+    /// Strip state changes must be announced, not just named: the
+    /// playback status/count labels and the record strip's pause
+    /// caption all flip while keyboard focus sits in the macro's
+    /// target/recorded app (both strips are no-activate), and
+    /// `accessible-live-region` was used nowhere in the UI, so a
+    /// screen reader heard none of Playing/Paused/Stopped, the
+    /// iteration count, or Pause/Resume recording. Polite, not
+    /// assertive (state, not an interruption); the playback pause
+    /// button and the continuously-ticking progress bar stay
+    /// non-live to avoid double-announce/AT flooding — pinned by
+    /// the exact counts.
+    #[test]
+    fn strip_state_changes_are_polite_live_regions() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+        let play = read("ui/playback_strip.slint");
+        assert_eq!(
+            play.matches("accessible-live-region: polite;").count(),
+            2,
+            "playback status and count must be polite live regions"
+        );
+        assert!(
+            play.contains(
+                "accessible-label: root.status-text;\n        // Status flips"
+            ) && play.contains("accessible-label: root.play-count;"),
+            "live regions must sit on the status/count labels"
+        );
+        let record = read("ui/record_strip.slint");
+        assert_eq!(
+            record.matches("accessible-live-region: polite;").count(),
+            1,
+            "record pause caption must be a polite live region"
+        );
+        assert!(
+            record.contains("accessible-label: root.pause-text;"),
+            "record live region must sit on the pause button"
+        );
+        for (name, slint) in [("playback", &play), ("record", &record)] {
+            assert!(
+                !slint.contains("accessible-live-region: assertive;"),
+                "{name} strip state must not interrupt AT"
+            );
+        }
+    }
+
     /// Update-failure dialog headline/footer + bulk-timeouts
     /// headline: the reason the dialog opened (free-upgrades
     /// period over, what to do) and its footer lived only in plain

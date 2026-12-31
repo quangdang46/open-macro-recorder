@@ -124,6 +124,11 @@ export component RecordStrip inherits Window {
         accessible-role: button;
         accessible-label: root.pause-text;
         accessible-description: root.pause-tip;
+        // The strip has no status label, so this button's caption
+        // flip (Pause/Resume recording, usually via hotkey while
+        // focus is in the recorded app) is the only state signal:
+        // make it a polite live region or AT never announces it.
+        accessible-live-region: polite;
         accessible-action-default => { root.toggle-pause(); }
 
         Image {
