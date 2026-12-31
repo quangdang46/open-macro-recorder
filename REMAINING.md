@@ -10864,6 +10864,26 @@ evidence from the named platform before it is marked done.
   Settings notes/launcher footer plain text, real AT and
   DOC-20; maintainer decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-31 (merged head
+  a7e14e88, targeted green `-j1` flock on merged head:
+  ui accessible 22/0 Xvfb, ui url_requires_http 1/0;
+  a11y fail-first): Find Image / IF Image Found each had
+  two visible "Capture..." buttons (template image vs
+  search region) announced identically, since DlgButton
+  derived its accessible label from visible text with no
+  override; DlgButton now takes an optional
+  accessible-name and the two buttons announce "Capture
+  image to search for..." / "Capture search region...",
+  visuals unchanged. The bracketed-host residual above
+  (`[hello]` saves) was already fixed by 12ca92d7 before
+  this batch; `[hello]`, userinfo+port and
+  `[999.999.999.999]` are now pinned by name in the
+  reject list. Residuals: Settings notes/launcher
+  footer plain text, generic sole Capture buttons (IF
+  Pixel Color; Find Pixel / IF Pixel Found region),
+  real AT and DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
