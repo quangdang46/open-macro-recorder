@@ -31381,6 +31381,83 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Child half of
+    /// [`scheduler_first_save_survives_extreme_umask`]: runs
+    /// only when the parent test re-execs this binary with the
+    /// target directory and umask in the environment (umask is
+    /// process-wide, so setting it in-process would race the
+    /// parallel tests). Without the environment it is a no-op.
+    #[cfg(unix)]
+    #[test]
+    fn extreme_umask_first_save_child() {
+        let (Ok(dir), Ok(mask)) = (
+            std::env::var("OMR_EXTREME_UMASK_CHILD_DIR"),
+            std::env::var("OMR_EXTREME_UMASK_CHILD_MASK"),
+        ) else {
+            return;
+        };
+        extern "C" {
+            fn umask(mask: u32) -> u32;
+        }
+        let mask = u32::from_str_radix(&mask, 8).unwrap();
+        // SAFETY: umask has no preconditions; this process runs
+        // only this test (the parent passes `--exact`).
+        unsafe { umask(mask) };
+        ScheduledMacros::at_path(Path::new(&dir).join("scheduled.json"))
+            .save()
+            .unwrap();
+    }
+
+    /// `mkdir`'s mode is masked by the process umask, so under
+    /// an extreme umask (`0777`, or `0277` stripping owner
+    /// write) a scheduler-first config dir was minted
+    /// `0000`/`0500` despite the requested `0700` —
+    /// untraversable or unwritable, and with a missing
+    /// ancestor chain the leaf could not even be created
+    /// inside its `0000` parent, so the first save failed on
+    /// every launch until the user chmod-ed by hand. A
+    /// directory this call creates must land with owner
+    /// access restored (the leaf exactly `0700`), while an
+    /// existing read-only leaf keeps the preserve-owner-bits
+    /// behaviour pinned above. Mirrors the engine ensure.
+    #[cfg(unix)]
+    #[test]
+    fn scheduler_first_save_survives_extreme_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir("configdir_extreme_umask");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        for mask in [0o777u32, 0o277] {
+            let parent = root.join(format!("mask-{mask:o}"));
+            let dir = parent.join("OpenMacroRecorder");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "scheduler::tests::extreme_umask_first_save_child",
+                    "--nocapture",
+                ])
+                .env("OMR_EXTREME_UMASK_CHILD_DIR", &dir)
+                .env("OMR_EXTREME_UMASK_CHILD_MASK", format!("{mask:o}"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "first save under umask {mask:o} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(mode(&dir), 0o700, "leaf under umask {mask:o}");
+            assert_eq!(
+                mode(&parent) & 0o700,
+                0o700,
+                "created ancestor under umask {mask:o} lacks owner access"
+            );
+            assert!(dir.join("scheduled.json").exists());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Scheduler writes can be the first write of a launch (a
     /// schedule registered before any settings save), so they
     /// must not mint the app config dir group/world-traversable

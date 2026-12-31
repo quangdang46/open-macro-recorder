@@ -34,7 +34,15 @@
 //! ensure already heals. A leaf with no owner read bit cannot
 //! be opened for the fd chmod, so that one case chmods the
 //! named entry under the same guards, re-checked immediately
-//! before. Off unix this is plain `create_dir_all`, as before.
+//! before. `mkdir`'s mode is masked by the process umask, so
+//! a directory this call creates is healed back to usable
+//! owner access after creation — the leaf exactly `0700`, a
+//! shared ancestor only regaining owner `rwx` over its masked
+//! group/other bits — or an extreme umask (`0777`, `0277`)
+//! would mint it `0000`/`0500` and every first save would
+//! fail; that heal applies only to directories this call
+//! created, never to an existing read-only leaf. Off unix
+//! this is plain `create_dir_all`, as before.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -91,7 +99,19 @@ fn create_config_dir(dir: &Path) -> io::Result<()> {
             builder.mode(0o700);
         }
         match builder.create(path) {
-            Ok(()) => {}
+            // `mkdir`'s mode is masked by the process umask, so
+            // the requested mode above is only a ceiling: under
+            // an extreme umask (`0777`, or `0277` stripping
+            // owner write) a directory this call just created
+            // lands `0000`/`0500` and the first save inside it
+            // fails — or, for a missing ancestor, the next
+            // level cannot even be created inside it. Heal a
+            // directory we created ourselves back to usable
+            // owner access before descending; an existing
+            // directory (the `AlreadyExists` arm, or one found
+            // by the caller) keeps the preserve-owner-bits
+            // tightening, so a read-only leaf stays read-only.
+            Ok(()) => heal_freshly_created_dir_mode(path, is_leaf),
             // Another creator got there first (or an ancestor
             // is a symlink to a directory): fine as long as a
             // directory is there now.
@@ -108,6 +128,77 @@ fn create_config_dir(dir: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Restore usable owner access on a directory
+/// [`create_config_dir`] just created, whose requested mode
+/// the process umask may have masked away (see the call
+/// site). The leaf lands exactly `0700` — group/other were
+/// never granted at creation, so nothing is widened; a
+/// created ancestor keeps its group/other (and inherited
+/// special) bits exactly as masked and only regains owner
+/// `rwx`, so a restrictive umask's tightening of a shared
+/// ancestor is never loosened. Best-effort, like the
+/// tightening, and under the same identity guards: the chmod
+/// goes through an opened fd re-checked against the named
+/// entry, or — when the masked mode has no owner read bit to
+/// open with — through the named entry re-checked
+/// immediately before, so a swapped-in symlink's target is
+/// never chmod-ed. Off unix this is a no-op.
+fn heal_freshly_created_dir_mode(dir: &Path, owner_only: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(named) = fs::symlink_metadata(dir) else {
+            return;
+        };
+        if !named.file_type().is_dir() {
+            return;
+        }
+        let target_for = |mode: u32| if owner_only { 0o700 } else { mode | 0o700 };
+        let mode = named.permissions().mode() & 0o7777;
+        if target_for(mode) == mode {
+            return;
+        }
+        match fs::File::open(dir) {
+            Ok(opened) => {
+                let Ok(current) = opened.metadata() else {
+                    return;
+                };
+                if current.dev() != named.dev()
+                    || current.ino() != named.ino()
+                    || current.uid() != named.uid()
+                {
+                    return;
+                }
+                let current_mode = current.permissions().mode() & 0o7777;
+                if target_for(current_mode) != current_mode {
+                    let _ = opened
+                        .set_permissions(fs::Permissions::from_mode(target_for(current_mode)));
+                }
+            }
+            Err(_) => {
+                if let Ok(rechecked) = fs::symlink_metadata(dir) {
+                    let rechecked_mode = rechecked.permissions().mode() & 0o7777;
+                    if rechecked.file_type().is_dir()
+                        && rechecked.dev() == named.dev()
+                        && rechecked.ino() == named.ino()
+                        && rechecked.uid() == named.uid()
+                        && target_for(rechecked_mode) != rechecked_mode
+                    {
+                        let _ = fs::set_permissions(
+                            dir,
+                            fs::Permissions::from_mode(target_for(rechecked_mode)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, owner_only);
+    }
 }
 
 /// Best-effort strip of group/other access from an existing app
