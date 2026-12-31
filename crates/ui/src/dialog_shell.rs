@@ -11476,6 +11476,29 @@ mod tests {
         );
     }
 
+    /// Launcher rows: the currently-playing macro is marked only by
+    /// a green hotkey-text tint (`row.playing ? #008000`), but the
+    /// row's accessible name was just the hotkey and its description
+    /// just the macro path — a screen reader user browsing the list
+    /// could not tell which macro is playing. Slint list-items have
+    /// no playing/status property, so the state rides in the name
+    /// (same idiom as calendar selected/today); idle rows keep the
+    /// bare hotkey and visuals are unchanged.
+    #[test]
+    fn launcher_row_accessible_name_carries_playing_state() {
+        let launcher = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("ui/launcher_window.slint"),
+        )
+        .unwrap();
+        assert!(
+            launcher.contains(
+                "accessible-label: row.hotkey + (row.playing ? \", playing\" : \"\");"
+            ),
+            "launcher row accessible name must carry playing state"
+        );
+    }
+
     /// Main-surface accessible audit (residual of the combo batch):
     /// caption/toolbar/menu/palette/strip/launcher/command-list
     /// interactive elements had no accessible role/label/action at
