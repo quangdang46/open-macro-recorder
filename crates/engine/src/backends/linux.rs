@@ -54,10 +54,10 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 use super::headless::{
-    linux_process_enumeration, linux_process_exists_checked_from,
-    linux_process_exists_checked_playback_from, linux_process_exists_from,
-    linux_process_list_enumeration_failure, HeadlessHost, LINUX_PROCESS_ENUMERATION_WARNING_KEYS,
-    LINUX_PROCESS_PARTIAL_ENUMERATION_KEY,
+    linux_process_enumeration, linux_process_enumeration_stoppable,
+    linux_process_exists_checked_from, linux_process_exists_checked_playback_from_stoppable,
+    linux_process_exists_from, linux_process_list_enumeration_failure, HeadlessHost,
+    LINUX_PROCESS_ENUMERATION_WARNING_KEYS, LINUX_PROCESS_PARTIAL_ENUMERATION_KEY,
 };
 use super::linux_wayland::{PortalInjector, PortalStream, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use super::linux_wayland_capture::{
@@ -8136,12 +8136,33 @@ impl PlatformHost for LinuxHost {
         name: &str,
         treat_as_regex: bool,
     ) -> Option<bool> {
-        linux_process_exists_checked_playback_from(
-            linux_process_enumeration(),
+        self.process_exists_checked_for_playback_stoppable(name, treat_as_regex, &|| false)
+    }
+    fn process_exists_checked_for_playback_stoppable(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Option<bool> {
+        if is_stopped() {
+            return Some(false);
+        }
+        // A stop landing during the `/proc` scan or the
+        // candidate scan abandons the check (no verdict, no
+        // warning, no scan-failure panic): the enumeration
+        // polls per pid, the matcher per candidate, and the
+        // warn-once GUI warning is suppressed for the abort.
+        linux_process_exists_checked_playback_from_stoppable(
+            linux_process_enumeration_stoppable(is_stopped),
             name,
             treat_as_regex,
-            Some(&|key, msg| self.warn_backend(key, msg)),
+            Some(&|key, msg| {
+                if !is_stopped() {
+                    self.warn_backend(key, msg);
+                }
+            }),
             Some(&|_| self.rearm_process_enumeration_warnings()),
+            is_stopped,
         )
     }
     fn process_names(&self) -> Vec<String> {

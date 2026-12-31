@@ -713,6 +713,34 @@ pub trait PlatformHost: Send + Sync {
     ) -> Option<bool> {
         self.process_exists_checked(name, treat_as_regex)
     }
+    /// Playback variant of
+    /// [`process_exists_checked_for_playback`](Self::process_exists_checked_for_playback)
+    /// with the stop flag, for IF PROCESS EXISTS: a stop
+    /// landing during the process enumeration or the candidate
+    /// scan abandons it instead of enumerating (and matching
+    /// against) the whole process list first — on a huge
+    /// process list the stop hotkey otherwise appeared dead
+    /// until the scan finished. Abandoning returns
+    /// `Some(false)` with no verdict and no warning: the
+    /// command re-checks the stop flag before reporting an
+    /// error or applying the branch jump, so neither happens.
+    /// Backends override to poll `is_stopped` through the
+    /// enumeration and matching and to gate the warn-once
+    /// warning on it; the default keeps the plain form with
+    /// the entry gate: a stop already set enumerates nothing.
+    /// The edit dialog's Test button keeps the unstoppable
+    /// checked form.
+    fn process_exists_checked_for_playback_stoppable(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Option<bool> {
+        if is_stopped() {
+            return Some(false);
+        }
+        self.process_exists_checked_for_playback(name, treat_as_regex)
+    }
     /// Playback process query with the stop flag — see
     /// [`window_exists_for_playback_stoppable`](Self::window_exists_for_playback_stoppable).
     /// WAIT FOR PROCESS polls this: enumeration can block long
@@ -1961,6 +1989,14 @@ mod tests {
         // PROCESS): a stopped entry enumerates nothing.
         assert!(!host.process_exists_stoppable("x", false, &|| true));
         assert_eq!(host.process_ops.load(Ordering::Relaxed), 0);
+        // The checked playback form (IF PROCESS EXISTS) gates
+        // the same way, reporting no verdict (`Some(false)`,
+        // never the invalid-pattern `None`) for the abort.
+        assert_eq!(
+            host.process_exists_checked_for_playback_stoppable("x", false, &|| true),
+            Some(false)
+        );
+        assert_eq!(host.process_ops.load(Ordering::Relaxed), 0);
 
         // Not stopped: each form reaches the plain launch once
         // (the checked defaults route through the unchecked
@@ -1983,5 +2019,10 @@ mod tests {
         assert_eq!(host.window_ops.load(Ordering::Relaxed), 4);
         assert!(host.process_exists_stoppable("x", false, &|| false));
         assert_eq!(host.process_ops.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            host.process_exists_checked_for_playback_stoppable("x", false, &|| false),
+            Some(true)
+        );
+        assert_eq!(host.process_ops.load(Ordering::Relaxed), 2);
     }
 }

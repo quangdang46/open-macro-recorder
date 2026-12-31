@@ -834,6 +834,39 @@ pub fn process_exists_checked_playback(
     warn: crate::dotnet_regex::RegexWarningSink<'_>,
     rearm: PartialEnumerationRearm<'_>,
 ) -> Option<bool> {
+    process_exists_checked_playback_stoppable(
+        names,
+        failure,
+        searched,
+        treat_as_regex,
+        warn,
+        rearm,
+        &|| false,
+    )
+}
+
+/// Stoppable form of [`process_exists_checked_playback`]: a
+/// stop landing during the enumeration or the candidate scan
+/// abandons the check with `Some(false)` and no verdict —
+/// the enumeration-failure panic, the partway-match warning
+/// and the clean-scan re-arm are all suppressed for the
+/// abort the user asked for (an abandoned scan proves
+/// nothing about recovery, so it must not re-arm either).
+/// The command layer re-checks the stop flag and applies no
+/// branch jump.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn process_exists_checked_playback_stoppable(
+    names: Vec<String>,
+    failure: Option<String>,
+    searched: &str,
+    treat_as_regex: bool,
+    warn: crate::dotnet_regex::RegexWarningSink<'_>,
+    rearm: PartialEnumerationRearm<'_>,
+    is_stopped: &dyn Fn() -> bool,
+) -> Option<bool> {
+    if is_stopped() {
+        return Some(false);
+    }
     if failure.is_none() {
         rearm_partial_enumeration_warning(PROCESS_PARTIAL_ENUMERATION_KEY, rearm);
     }
@@ -843,15 +876,19 @@ pub fn process_exists_checked_playback(
         }
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::backends::process_match::process_name_matches_checked_warned(
+        crate::backends::process_match::process_name_matches_checked_warned_stoppable(
             &names,
             searched,
             treat_as_regex,
             warn,
+            is_stopped,
         )
     }))
     .ok()
     .flatten();
+    if is_stopped() {
+        return Some(false);
+    }
     match (result, failure) {
         (Some(true), Some(detail)) => {
             let (key, msg) = process_match_partial_enumeration_warning(searched, &detail);
@@ -2148,6 +2185,59 @@ mod tests {
         );
         assert_eq!(
             process_exists_checked_playback(names(), None, "notepad", false, None, None),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn checked_playback_stoppable_abandons_without_panic_or_warning() {
+        // A stop landing during the enumeration/candidate scan
+        // abandons the IF PROCESS EXISTS check: no verdict, and
+        // neither the enumeration-failure panic nor the
+        // partway-match warning fires for the abort.
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let sink = |key: &str, msg: String| {
+            warnings.borrow_mut().push((key.to_string(), msg));
+        };
+        // Total enumeration failure + stopped: Some(false), no panic.
+        assert_eq!(
+            process_exists_checked_playback_stoppable(
+                Vec::new(),
+                Some("CreateToolhelp32Snapshot failed: Error(5)".to_string()),
+                "notepad",
+                false,
+                Some(&sink),
+                None,
+                &|| true,
+            ),
+            Some(false)
+        );
+        // Match collected before a partway failure + stopped:
+        // no verdict and no partway warning.
+        assert_eq!(
+            process_exists_checked_playback_stoppable(
+                vec!["notepad".to_string()],
+                Some("Process32NextW failed: Error(5)".to_string()),
+                "notepad",
+                false,
+                Some(&sink),
+                None,
+                &|| true,
+            ),
+            Some(false)
+        );
+        assert!(warnings.borrow().is_empty(), "{:?}", warnings.borrow());
+        // Unstopped, the same inputs keep their verdicts.
+        assert_eq!(
+            process_exists_checked_playback_stoppable(
+                vec!["notepad".to_string()],
+                None,
+                "notepad",
+                false,
+                Some(&sink),
+                None,
+                &|| false,
+            ),
             Some(true)
         );
     }

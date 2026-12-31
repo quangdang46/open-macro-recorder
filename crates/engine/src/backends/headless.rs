@@ -300,6 +300,19 @@ impl PlatformHost for HeadlessHost {
     ) -> Option<bool> {
         crate::backends::windows::process::process_exists_checked_headless(name, treat_as_regex)
     }
+    #[cfg(windows)]
+    fn process_exists_checked_for_playback_stoppable(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Option<bool> {
+        crate::backends::windows::process::process_exists_checked_headless_stoppable(
+            name,
+            treat_as_regex,
+            is_stopped,
+        )
+    }
     #[cfg(target_os = "macos")]
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
         crate::backends::macos::process::process_exists(name, treat_as_regex)
@@ -321,6 +334,19 @@ impl PlatformHost for HeadlessHost {
         treat_as_regex: bool,
     ) -> Option<bool> {
         crate::backends::macos::process::process_exists_checked_headless(name, treat_as_regex)
+    }
+    #[cfg(target_os = "macos")]
+    fn process_exists_checked_for_playback_stoppable(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Option<bool> {
+        crate::backends::macos::process::process_exists_checked_headless_stoppable(
+            name,
+            treat_as_regex,
+            is_stopped,
+        )
     }
     // The `#[cfg(target_os = "linux")]` impls below are Linux-only: the
     // `/proc` scan and `xdg-open` helpers don't exist on other unixes, so
@@ -628,8 +654,23 @@ impl PlatformHost for HeadlessHost {
         name: &str,
         treat_as_regex: bool,
     ) -> Option<bool> {
-        linux_process_exists_checked_playback_from(
-            linux_process_enumeration(),
+        self.process_exists_checked_for_playback_stoppable(name, treat_as_regex, &|| false)
+    }
+    #[cfg(target_os = "linux")]
+    fn process_exists_checked_for_playback_stoppable(
+        &self,
+        name: &str,
+        treat_as_regex: bool,
+        is_stopped: &dyn Fn() -> bool,
+    ) -> Option<bool> {
+        if is_stopped() {
+            return Some(false);
+        }
+        // A stop landing during the `/proc` scan or the
+        // candidate scan abandons the check (no verdict, no
+        // scan-failure panic).
+        linux_process_exists_checked_playback_from_stoppable(
+            linux_process_enumeration_stoppable(is_stopped),
             name,
             treat_as_regex,
             None,
@@ -638,6 +679,7 @@ impl PlatformHost for HeadlessHost {
                     super::linux::forget_pending_warning_key(key);
                 }
             }),
+            is_stopped,
         )
     }
 }
@@ -3114,6 +3156,21 @@ pub(super) fn linux_process_enumeration() -> LinuxProcessEnumeration {
     linux_process_enumeration_in(std::path::Path::new("/proc"))
 }
 
+/// Playback form of [`linux_process_enumeration`]: a stop
+/// landing during the scan abandons it at the next entry
+/// instead of reading `comm`/`stat`/`exe` for every remaining
+/// pid first (IF PROCESS EXISTS on a huge process list: the
+/// stop hotkey otherwise appeared dead until the scan
+/// finished). The names collected so far travel with any
+/// failure already noted; the caller checks the stop flag
+/// and reports no verdict for the abandoned scan.
+#[cfg(target_os = "linux")]
+pub(super) fn linux_process_enumeration_stoppable(
+    is_stopped: &dyn Fn() -> bool,
+) -> LinuxProcessEnumeration {
+    linux_process_enumeration_in_stoppable(std::path::Path::new("/proc"), is_stopped)
+}
+
 /// `/proc/<pid>/comm` names under `root` — the closest Linux
 /// analogue of an exe basename with no extension. Entries that
 /// vanish mid-scan are skipped silently (their `comm` read reports
@@ -3131,6 +3188,14 @@ pub(super) fn linux_process_enumeration() -> LinuxProcessEnumeration {
 /// a truncated exe name.
 #[cfg(target_os = "linux")]
 fn linux_process_enumeration_in(root: &std::path::Path) -> LinuxProcessEnumeration {
+    linux_process_enumeration_in_stoppable(root, &|| false)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_enumeration_in_stoppable(
+    root: &std::path::Path,
+    is_stopped: &dyn Fn() -> bool,
+) -> LinuxProcessEnumeration {
     let mut failure: Option<String> = None;
     let mut note_failure = |detail: String| {
         if failure.is_none() {
@@ -3148,6 +3213,12 @@ fn linux_process_enumeration_in(root: &std::path::Path) -> LinuxProcessEnumerati
     };
     let mut names = Vec::new();
     for entry in entries {
+        // Stop landed during the scan: abandon it (see
+        // `linux_process_enumeration_stoppable`) instead of
+        // reading the rest of the process list.
+        if is_stopped() {
+            return LinuxProcessEnumeration { names, failure };
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
@@ -3190,7 +3261,7 @@ fn linux_process_enumeration_in(root: &std::path::Path) -> LinuxProcessEnumerati
             names.push(name);
         }
     }
-    if failure.is_none() {
+    if failure.is_none() && !is_stopped() {
         // A `hidepid` mount can hide other users' pid directories
         // from the listing itself, leaving no read error to record
         // above; the mount options are the only evidence the scan
@@ -3464,8 +3535,10 @@ pub(super) fn linux_process_exists_checked_from(
 /// error reports the real cause instead of blaming the pattern,
 /// and never as a silent not-found. A match collected before a
 /// partway failure is `Some(true)` with a warn-once naming the
-/// process.
+/// process. Production playback goes through the stoppable
+/// form below; this plain form remains the test seam.
 #[cfg(target_os = "linux")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn linux_process_exists_checked_playback_from(
     enumeration: LinuxProcessEnumeration,
     searched: &str,
@@ -3473,6 +3546,37 @@ pub(super) fn linux_process_exists_checked_playback_from(
     warn: Option<&dyn Fn(&str, String)>,
     rearm: super::windows_pure::PartialEnumerationRearm<'_>,
 ) -> Option<bool> {
+    linux_process_exists_checked_playback_from_stoppable(
+        enumeration,
+        searched,
+        treat_as_regex,
+        warn,
+        rearm,
+        &|| false,
+    )
+}
+
+/// Stoppable form of [`linux_process_exists_checked_playback_from`]:
+/// a stop landing during the `/proc` scan or the candidate
+/// scan abandons the check with `Some(false)` and no verdict
+/// — the scan-failure panic, the partway-match warning and
+/// the clean-scan re-arm are all suppressed for the abort
+/// the user asked for (an abandoned scan proves nothing
+/// about recovery, so it must not re-arm either). The
+/// command layer re-checks the stop flag and applies no
+/// branch jump.
+#[cfg(target_os = "linux")]
+pub(super) fn linux_process_exists_checked_playback_from_stoppable(
+    enumeration: LinuxProcessEnumeration,
+    searched: &str,
+    treat_as_regex: bool,
+    warn: Option<&dyn Fn(&str, String)>,
+    rearm: super::windows_pure::PartialEnumerationRearm<'_>,
+    is_stopped: &dyn Fn() -> bool,
+) -> Option<bool> {
+    if is_stopped() {
+        return Some(false);
+    }
     let LinuxProcessEnumeration { names, failure } = enumeration;
     if failure.is_none() {
         linux_rearm_process_partial_enumeration_warning(rearm);
@@ -3485,12 +3589,17 @@ pub(super) fn linux_process_exists_checked_playback_from(
             );
         }
     }
-    match crate::backends::process_match::process_name_matches_checked_warned(
+    let result = crate::backends::process_match::process_name_matches_checked_warned_stoppable(
         &names,
         searched,
         treat_as_regex,
         warn,
-    ) {
+        is_stopped,
+    );
+    if is_stopped() {
+        return Some(false);
+    }
+    match result {
         Some(true) => {
             if let Some(detail) = &failure {
                 let (key, msg) = linux_process_match_partial_enumeration_warning(searched, detail);
@@ -4077,6 +4186,60 @@ mod tests {
     /// than a trusted not-found, and an invalid pattern stays the
     /// pattern error. A pid that merely vanished mid-scan (no
     /// `comm`) is a normal race and records no failure.
+    /// A stop landing during the `/proc` scan must abandon it
+    /// instead of reading every remaining pid first (IF
+    /// PROCESS EXISTS on a huge process list: the command's
+    /// entry check cannot help once the scan has started).
+    /// The abandoned scan reports no verdict through the
+    /// checked-playback helper — in particular no scan-failure
+    /// panic when a partway failure was already noted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_proc_scan_abandons_on_stop() {
+        let root = FakeProcRoot::new("stop-scan");
+        for pid in 100..116 {
+            root.add_process(&pid.to_string(), &format!("proc{pid}"));
+        }
+        // Unstopped, the whole list is collected.
+        assert_eq!(linux_process_enumeration_in(&root.0).names.len(), 16);
+        // Stop flips after the first poll: the scan abandons
+        // before collecting the rest, whatever order
+        // `read_dir` yields the entries in.
+        let polls = std::cell::Cell::new(0usize);
+        let stopped_mid_scan = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 1
+        };
+        let enumeration = linux_process_enumeration_in_stoppable(&root.0, &stopped_mid_scan);
+        assert!(
+            enumeration.names.len() < 16,
+            "stop during the /proc scan must abandon it: {:?}",
+            enumeration.names
+        );
+        // Already stopped: nothing is read.
+        let enumeration = linux_process_enumeration_in_stoppable(&root.0, &|| true);
+        assert!(enumeration.names.is_empty());
+        // The checked-playback helper over an abandoned scan
+        // (partway failure noted, no match collected) returns
+        // no verdict instead of panicking with the scan
+        // failure for the abort the user asked for.
+        let abandoned = LinuxProcessEnumeration {
+            names: Vec::new(),
+            failure: Some("reading /proc/222/comm failed: denied".to_string()),
+        };
+        assert_eq!(
+            linux_process_exists_checked_playback_from_stoppable(
+                abandoned,
+                "alpha",
+                false,
+                None,
+                None,
+                &|| true,
+            ),
+            Some(false)
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_partial_proc_scan_keeps_matches_and_flags_no_match() {
