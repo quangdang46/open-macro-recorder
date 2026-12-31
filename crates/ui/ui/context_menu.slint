@@ -231,7 +231,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
                 }
 
                                 accessible-role: button;
-                accessible-label: item.label;
+                accessible-label: item.label + (item.enabled && root.key-sel == i ? ", highlighted" : "");
                 accessible-description: item.shortcut;
                 accessible-enabled: item.enabled;
                 accessible-action-default => {
@@ -453,7 +453,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                 }
 
                                 accessible-role: button;
-                accessible-label: item.label;
+                accessible-label: item.label + (item.enabled && root.key-sel == i ? ", highlighted" : "");
                 accessible-description: item.shortcut;
                 accessible-enabled: item.enabled;
                 accessible-expandable: item.children.length > 0;
@@ -769,7 +769,7 @@ export component ContextMenuPanel inherits Rectangle {
                 }
 
                                 accessible-role: button;
-                accessible-label: item.label;
+                accessible-label: item.label + (item.enabled && root.key-sel == i ? ", highlighted" : "");
                 accessible-description: item.shortcut;
                 accessible-enabled: item.enabled;
                 accessible-expandable: item.children.length > 0;

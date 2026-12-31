@@ -502,7 +502,7 @@ export component TextEditContextMenu inherits Rectangle {
                 background: root.highlighted == i && root.row-enabled(i)
                     ? root.high-contrast ? root.hc-highlight : #316ac5 : transparent;
                 accessible-role: button;
-                accessible-label: label;
+                accessible-label: label + (root.highlighted == i && root.row-enabled(i) ? ", highlighted" : "");
                 accessible-enabled: root.row-enabled(i);
                 accessible-action-default => { root.activate(i); }
                 Text {

@@ -281,7 +281,7 @@ export component MenuLeafPanel inherits Rectangle {
                 }
 
                                 accessible-role: button;
-                accessible-label: item.label;
+                accessible-label: item.label + (item.enabled && root.key-sel == i ? ", highlighted" : "");
                 accessible-description: item.shortcut;
                 accessible-enabled: item.enabled;
                 accessible-checkable: item.checkable || item.checked;
@@ -507,7 +507,7 @@ export component MenuMidPanel inherits Rectangle {
                 }
 
                                 accessible-role: button;
-                accessible-label: item.label;
+                accessible-label: item.label + (item.enabled && root.key-sel == i ? ", highlighted" : "");
                 accessible-description: item.shortcut;
                 accessible-enabled: item.enabled;
                 accessible-checkable: item.checkable || item.checked;
@@ -696,7 +696,7 @@ export component MenuRecentPanel inherits Rectangle {
                     text: @markdown("\{root.labels[i]}");
                 }
                                 accessible-role: button;
-                accessible-label: root.labels[i];
+                accessible-label: root.labels[i] + (root.key-sel == i ? ", highlighted" : "");
                 accessible-action-default => {
                     root.item-activated("file.open-recent-index:" + i, 0);
                 }
@@ -758,7 +758,7 @@ export component MenuRecentPanel inherits Rectangle {
                     text: @markdown("Clear recent items");
                 }
                                 accessible-role: button;
-                accessible-label: "Clear recent items";
+                accessible-label: "Clear recent items" + (root.key-sel == root.files.length + 1 ? ", highlighted" : "");
                 accessible-action-default => { root.item-activated("file.clear-recent", 0); }
                 ta2 := TouchArea {
                     width: 100%;
@@ -995,7 +995,7 @@ export component MenuDropPanel inherits Rectangle {
                     }
 
                                         accessible-role: button;
-                    accessible-label: item.label;
+                    accessible-label: item.label + (item.enabled && root.key-sel == i ? ", highlighted" : "");
                     accessible-description: item.shortcut;
                     accessible-enabled: item.enabled;
                     accessible-checkable: item.checkable || item.checked;
@@ -1306,7 +1306,7 @@ export component MenuStrip inherits Rectangle {
             }
 
                         accessible-role: button;
-            accessible-label: t;
+            accessible-label: t + (root.menu-kb && root.sel-top == i ? ", highlighted" : "");
             accessible-expandable: true;
             accessible-expanded: root.open-index == i;
             accessible-action-default => {
