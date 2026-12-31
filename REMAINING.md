@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  485dfdd2, targeted green `-j1` flock on merged head:
+  ui url_ 15/0 Xvfb, engine clipboard re-arm 1/0;
+  both fail-first): OPEN WEBSITE now rejects
+  IDNA-disallowed host chars (bidi controls, PUA,
+  U+FFFD, tag/specials, noncharacters) and chars
+  browsers silently strip (soft hyphen, ZWSP, BOM,
+  joiners/fillers/variation selectors), incl.
+  percent-encoded spellings, plus ZWNJ/ZWJ out of
+  valid context; valid Arabic/Syriac ZWNJ and
+  virama/chillu ZWJ still save. Clipboard read
+  warnings now cross re-arm: a landed sibling read
+  (IF/INCREMENT/REPEAT) re-arms read-failed and
+  too-large warnings, an oversize outcome re-arms
+  read-failed only, and a landed TYPE TEXT restore
+  re-arms write/clear failure warnings; SET/CLEAR
+  still do not re-arm loss warnings (anti-spam
+  asymmetry, test-pinned). Residuals: full IDNA
+  (unassigned, emoji/symbols, leading combining
+  marks, bidi digit rules, compatibility-mapped
+  forms like fullwidth letters), not-integer
+  warning re-arm via IF reads, snapshot/baseline
+  read re-arm, real Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   df7cf7eb, targeted green `-j1` flock on merged head:
   ui url_/raw_fields 17/0 Xvfb, engine clipboard
   re-arm 1/0; both fail-first): the interior " : "
