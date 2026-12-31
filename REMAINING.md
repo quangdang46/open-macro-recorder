@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  c12cab01, targeted green `-j1` flock on merged head:
+  ui url_ 15/0 Xvfb, engine rearm 34/0; both
+  fail-first): OPEN WEBSITE saved compatibility-mapped
+  host chars verbatim (circled, superscript, roman
+  numerals, ligatures, Kelvin, long s, halfwidth
+  katakana, incl. percent-encoded) although IDNA
+  rewrites them, so the saved spelling differed from
+  the opened host; any non-ASCII host char NFKC
+  rewrites now rejects, valid IDN/separators/IPv6/
+  userinfo unchanged. Clipboard internal reads
+  (clipboard_text, TYPE TEXT snapshot/degraded,
+  pre-clear and changed-under-dance re-checks) did
+  not re-arm read-failed/too-large/not-integer
+  warnings; landed reads now re-arm consistently,
+  anti-spam preserved (non-integer reads and the
+  dance's own typed integer re-arm nothing).
+  Residuals: casefold-only IDNA mappings NFKC leaves
+  stable (Greek ypogegrammeni, Cyrillic small
+  letters, U+0345), leading combining marks,
+  unassigned codepoints, bidi digit rules, UI-crate
+  clipboard reads in edit_flow.rs not re-arming,
+  real Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   4944794f, targeted green `-j1` flock on merged head:
   ui url 5/0 Xvfb, engine rearm 32/0; both fail-first):
   OPEN WEBSITE saved fullwidth host chars verbatim
