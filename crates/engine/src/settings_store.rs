@@ -5216,6 +5216,26 @@ fn existing_write_decision(len: u64, readable: Option<bool>) -> ExistingWriteDec
     }
 }
 
+/// One-byte readability probe for [`write_json_atomic`]'s
+/// refuse-to-overwrite-unloaded-bytes guard: permission denial
+/// surfaces at open, and a read error on the first byte is the
+/// same "nobody loaded this" signal. The caller judged the
+/// destination regular from metadata moments earlier, but the
+/// path can be swapped between that check and this open — a
+/// sync tool or stray cleanup replacing it with a FIFO (or a
+/// symlink to one) must read as "not readable" promptly, not
+/// park the save (and the UI thread driving it) in a blocking
+/// open. [`open_regular_file`] opens non-blocking on unix and
+/// judges the opened fd regular before any byte is read, like
+/// every other store read; `O_NONBLOCK` is inert on the regular
+/// file judged above.
+fn probe_existing_store_readable(path: &Path) -> bool {
+    open_regular_file(path, false).is_ok_and(|mut f| {
+        let mut byte = [0u8; 1];
+        f.read(&mut byte).is_ok()
+    })
+}
+
 /// Refuse a save that would overwrite a store original a
 /// preserve step needed to back up but could not (see
 /// [`UnpreservedStore`]). The preserve is retried first — the
@@ -5970,12 +5990,8 @@ fn write_json_atomic_within_hooked(
         // denial surfaces at open, and a read error on the first
         // byte is the same "nobody loaded this" signal. Only
         // probed when the size alone does not already refuse.
-        let readable = (md.len() > 0 && md.len() <= MAX_STORE_BYTES).then(|| {
-            fs::File::open(&effective).is_ok_and(|mut f| {
-                let mut byte = [0u8; 1];
-                f.read(&mut byte).is_ok()
-            })
-        });
+        let readable = (md.len() > 0 && md.len() <= MAX_STORE_BYTES)
+            .then(|| probe_existing_store_readable(&effective));
         match existing_write_decision(md.len(), readable) {
             ExistingWriteDecision::Allow => {}
             ExistingWriteDecision::RefuseUnreadable => {
@@ -17538,6 +17554,47 @@ mod tests {
             .expect("in-place backup blocked on a swapped-in FIFO");
         assert!(read_none, "FIFO must not produce a memory snapshot");
         assert!(take_none, "FIFO must not produce any snapshot");
+        assert!(
+            fs::symlink_metadata(&path).unwrap().file_type().is_fifo(),
+            "swapped-in FIFO must be left in place"
+        );
+    }
+
+    /// Regression: `write_json_atomic`'s readability probe opened
+    /// the destination with a plain blocking `File::open`,
+    /// trusting the metadata judged moments earlier. A store
+    /// swapped for a FIFO (or a symlink to one) between that
+    /// check and the probe — a sync tool or stray cleanup racing
+    /// a settings save — parked the save in `open` forever. The
+    /// probe must refuse promptly (the save then refuses to
+    /// overwrite, leaving the FIFO in place), while a readable
+    /// regular file still probes readable and a missing path
+    /// still probes unreadable.
+    #[cfg(unix)]
+    #[test]
+    fn readability_probe_does_not_block_on_swapped_fifo() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        let path = temp_file("readability-probe-fifo");
+        fs::write(&path, b"{\"a\":1}").unwrap();
+        assert!(probe_existing_store_readable(&path), "regular file");
+        assert!(
+            !probe_existing_store_readable(&path.with_file_name("missing.json")),
+            "missing path"
+        );
+
+        fs::remove_file(&path).unwrap();
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let fifo = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(probe_existing_store_readable(&fifo));
+        });
+        let readable = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("readability probe blocked on a swapped-in FIFO");
+        assert!(!readable, "FIFO must probe unreadable");
         assert!(
             fs::symlink_metadata(&path).unwrap().file_type().is_fifo(),
             "swapped-in FIFO must be left in place"
