@@ -31339,6 +31339,48 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A config dir that lost its owner execute bit (stray
+    /// recursive chmod, backup restore) cannot be traversed, so
+    /// a scheduler-first save inside it failed with EACCES on
+    /// every launch even though the owner could still chmod
+    /// the leaf itself. The engine's ensure heals exactly that
+    /// bit (owner read/write preserved, group/other stripped);
+    /// the scheduler's mirror must do the same instead of only
+    /// stripping group/other. A leaf with no owner read bit
+    /// cannot be opened for the fd chmod, so that case chmods
+    /// the named entry under the same identity guards.
+    #[cfg(unix)]
+    #[test]
+    fn scheduler_save_heals_config_dir_without_owner_execute() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir("configdir_no_owner_execute");
+        let _ = fs::remove_dir_all(&root);
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        for (before, after) in [
+            (0o600, 0o700),
+            (0o644, 0o700),
+            (0o200, 0o300),
+            (0o300, 0o300),
+        ] {
+            let dir = root.join(format!("case-{before:o}")).join("OpenMacroRecorder");
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(before)).unwrap();
+            let saved = ScheduledMacros::at_path(dir.join("scheduled.json")).save();
+            let healed = mode(&dir);
+            // Restore full owner access so cleanup can recurse
+            // even when the case intentionally has no read bit.
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            saved.unwrap_or_else(|e| panic!("save in {before:o} config dir failed: {e}"));
+            assert_eq!(
+                healed, after,
+                "config dir {before:o} must heal to {after:o}"
+            );
+            assert!(dir.join("scheduled.json").exists());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// Scheduler writes can be the first write of a launch (a
     /// schedule registered before any settings save), so they
     /// must not mint the app config dir group/world-traversable
