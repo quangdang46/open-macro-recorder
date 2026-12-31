@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  4f2c9c7b, targeted green `-j1` flock Xvfb on merged
+  head: ui url_/accessible/launcher_row 26/0; both
+  fail-first): OPEN WEBSITE saved host labels with
+  unassigned (Cn) codepoints and bidi-invalid labels
+  (EN+AN mixing, AN/RTL not label-initial, RTL label
+  ending in neutral) although WHATWG URL parsing
+  rejects them at playback; the shared host gate now
+  rejects them judged on the decoded host via
+  icu_properties, valid IDN/emoji/IPv6/userinfo and
+  valid RTL+digit labels unchanged. Launcher rows
+  marked the playing macro by green tint alone with
+  a bare-hotkey accessible name; the name now appends
+  ", playing", idle rows and visuals unchanged
+  (palette overflow already exposed accessible-
+  expanded). Residuals: launcher sort-header
+  announcement (needs Rust-to-Slint sort-state
+  property), Unicode-version skew vs newer browsers,
+  real AT and Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   7c6ca1f9, targeted green `-j1` flock Xvfb on merged
   head: ui url_/accessible 25/0; both fail-first): OPEN
   WEBSITE saved host labels starting with a combining
