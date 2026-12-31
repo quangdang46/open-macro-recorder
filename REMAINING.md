@@ -6,6 +6,23 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2027-01-01 (merged head
+  b5d7f839, targeted green `-j1` flock on merged head:
+  engine file_exists 16/0, ui edit_dialog_instruction_line
+  1/0 Xvfb; ui fail-first, engine new-API fail-first):
+  IF FILE EXISTS wildcard scan enumerated/stat'ed a whole
+  directory without polling the playback stop flag, so
+  stop appeared dead on huge/slow dirs; the scan now
+  abandons on stop with no verdict/error/branch jump,
+  dialog Test unchanged. Every edit dialog's instruction
+  line (title-text, 38 dialogs) was plain Text a screen
+  reader never heard; the shared base now carries
+  accessible text role + label. Residuals: TYPE TEXT
+  editor unnamed, Mouse "?" help buttons both "Help",
+  plain informational notes in individual dialogs,
+  single stat/read_dir on hung FS, real AT and
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
 - Two more audit slices merged 2026-12-31 (merged head
   a7f8d127, targeted green `-j1` flock on merged head:
   ui wait_user 6/0 Xvfb, app prompt_label 2/0; ui slice
