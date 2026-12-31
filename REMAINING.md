@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  7c6ca1f9, targeted green `-j1` flock Xvfb on merged
+  head: ui url_/accessible 25/0; both fail-first): OPEN
+  WEBSITE saved host labels starting with a combining
+  mark (Mn/Mc/Me, incl. percent-encoded and after IDNA
+  label separators) although WHATWG URL parsing rejects
+  them at playback; the shared host gate now rejects
+  label-initial combining marks judged on the decoded
+  host, marks after a base char and valid IDN/emoji/
+  IPv6/userinfo unchanged. The Schedule dialog's
+  calendar day cells marked selected/today by colour
+  alone with bare ISO-date accessible names; day-cell
+  names now append ", selected" / ", today", visual
+  rendering unchanged. Residuals: unassigned codepoints
+  and bidi digit rules in host validation, palette
+  overflow expanded state, launcher sort-header and
+  playing-state announcement, real AT and Windows/
+  macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   2807dfe9, targeted green `-j1` flock on merged head:
   ui url_ 15/0 Xvfb, engine rearm 34/0, ui
   editor_clipboard 1/0; both fail-first): OPEN WEBSITE
