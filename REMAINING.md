@@ -11082,6 +11082,25 @@ evidence from the named platform before it is marked done.
   it, real AT and DOC-20; maintainer decisions,
   glyph/halftone oracle.
 
+- Two more audit slices merged 2027-01-01 (merged head
+  53e00024, targeted green `-j1` flock on merged head:
+  engine restore_token 3/0, ui strip live-region 1/0
+  Xvfb): Wayland restore-token load judged the path by
+  metadata then opened blocking, so a FIFO swapped in
+  between parked first injection/recording capture
+  forever with no stop poll; open is now O_NONBLOCK
+  and the fd is judged regular/within cap before any
+  byte is read (fail-first: red run hung in FIFO open).
+  Playback status/count and record pause caption flipped
+  silently for AT while focus sat in the target app;
+  they are now polite live regions (pause button and
+  progress deliberately non-live: double-announce /
+  continuous tick). Residuals: settings save readability
+  probe has a similar metadata-then-open shape
+  (settings_store.rs), launcher ", playing" and main
+  caption stay non-live, real AT and DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
