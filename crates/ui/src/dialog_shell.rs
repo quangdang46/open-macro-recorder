@@ -11933,6 +11933,56 @@ mod tests {
         }
     }
 
+    /// Image-template dialogs (Find Image / IF Image Found) each carry
+    /// two buttons whose visible text is identically "Capture...":
+    /// btnCapture captures the template image to search for, while
+    /// btnCaptureRect captures the specific search region. DlgButton
+    /// derived its accessible label from the visible text alone, so a
+    /// screen reader announced two indistinguishable "Capture..."
+    /// buttons and the user could not tell which target a press
+    /// would overwrite. DlgButton must accept an accessible-name
+    /// override (defaulting to the visible text, so every other
+    /// dialog is unchanged) and both image dialogs must name each
+    /// Capture button by its target.
+    #[test]
+    fn image_capture_buttons_carry_distinct_accessible_names() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap();
+
+        let base = read("ui/edit_dialog_base.slint");
+        for needle in [
+            "in property <string> accessible-name: \"\";",
+            "accessible-label: root.accessible-name != \"\" ? root.accessible-name : root.text;",
+        ] {
+            assert!(
+                base.contains(needle),
+                "DlgButton accessible-name override missing: {needle}"
+            );
+        }
+
+        for rel in [
+            "ui/dialogs/edit3_find_image.slint",
+            "ui/dialogs/edit3_if_image.slint",
+        ] {
+            let src = read(rel);
+            assert_eq!(
+                src.matches("text: \"Capture...\";").count(),
+                2,
+                "{rel}: both visible Capture buttons remain"
+            );
+            for needle in [
+                "accessible-name: \"Capture image to search for...\";",
+                "accessible-name: \"Capture search region...\";",
+            ] {
+                assert_eq!(
+                    src.matches(needle).count(),
+                    1,
+                    "{rel}: exactly one Capture button named by target: {needle}"
+                );
+            }
+        }
+    }
+
     /// Main-surface accessible audit (residual of the combo batch):
     /// caption/toolbar/menu/palette/strip/launcher/command-list
     /// interactive elements had no accessible role/label/action at
