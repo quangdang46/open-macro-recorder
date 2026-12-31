@@ -4141,6 +4141,7 @@ dependencies = [
  "chrono",
  "directories",
  "icu_normalizer",
+ "icu_properties",
  "image",
  "ksni",
  "libc",

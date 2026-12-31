@@ -32,6 +32,10 @@ ab_glyph = "0.2.32"
 # the OPEN WEBSITE host check (dialogs_edit4). Already in the workspace
 # lockfile via Slint, so no new crates enter the tree.
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+# General-category tables for the same host check (a label starting
+# with a combining mark). Already in the lockfile via icu_normalizer
+# and Slint, so no new crates enter the tree.
+icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
 
 [target.'cfg(unix)'.dependencies]
 # `O_NONBLOCK` for the file_watch snapshot/verify opens, so a

@@ -11448,6 +11448,34 @@ mod tests {
         );
     }
 
+    /// Calendar day cells: the selected day (light-blue fill) and
+    /// today (amber fill) are marked by colour alone, but every
+    /// cell's accessible name was just its ISO date — a screen
+    /// reader user browsing the 42 day buttons heard 42 identical-
+    /// shaped dates with no sign which one is the current value or
+    /// which is today, unlike the combo dropdown rows whose
+    /// selected state is announced. Slint buttons have no
+    /// selected-item property, so the state rides in the name
+    /// (same idiom as command-list nesting level); plain days keep
+    /// the bare date.
+    #[test]
+    fn calendar_day_accessible_name_carries_selected_and_today() {
+        let picker = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("ui/dialogs/win_datetime_picker.slint"),
+        )
+        .unwrap();
+        assert!(
+            picker.contains(
+                "accessible-label: day-cell.cy.to-string-unlocalized() \
+                 + \"-\" + root.pad2(day-cell.cm) + \"-\" + root.pad2(day-cell.cd) \
+                 + (day-cell.sel ? \", selected\" : \"\") \
+                 + (day-cell.today-mark ? \", today\" : \"\");"
+            ),
+            "calendar day accessible name must carry selected/today state"
+        );
+    }
+
     /// Main-surface accessible audit (residual of the combo batch):
     /// caption/toolbar/menu/palette/strip/launcher/command-list
     /// interactive elements had no accessible role/label/action at

@@ -2729,8 +2729,11 @@ impl UrlDraft {
         // private use, U+FFFD, tag chars; soft hyphen, ZWSP,
         // BOM and the other ignored format chars), and for
         // ZWNJ/ZWJ outside their IDNA contexts — the Persian
-        // and Indic spellings stay valid. Spaces later in the
-        // address (path/query) stay accepted, as do real
+        // and Indic spellings stay valid, as does a combining
+        // mark with a base in its label; a label starting with
+        // a combining mark has no base and IDNA refuses it, so
+        // that rejects too. Spaces later in the address
+        // (path/query) stay accepted, as do real
         // userinfo, empty userinfo
         // (browsers normalise the bare `@` away and keep a
         // `:pass@` password, so nothing is hidden or lost), an
@@ -3006,6 +3009,30 @@ impl UrlDraft {
                     }
                 })
             }
+            // A label starting with a combining mark (general
+            // category Mn/Mc/Me) has no base character for the
+            // mark to combine with: IDNA refuses such a label
+            // outright, so a browser rejects the whole address
+            // (`https://\u{301}.example/` and the same mark
+            // starting a later label, after any IDNA separator,
+            // literal or percent-encoded). A mark after a base
+            // in its label — a letter, digit, hyphen or
+            // underscore, a Devanagari consonant before its
+            // spacing vowel sign — is real IDN spelling and
+            // stays accepted, so only the label-initial
+            // position is judged. Judged on the decoded host,
+            // like the checks above.
+            fn label_starts_with_combining_mark(host: &str) -> bool {
+                use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
+                let categories =
+                    icu_properties::CodePointMapData::<GeneralCategory>::new();
+                host.split(['.', '\u{3002}', '\u{FF0E}', '\u{FF61}'])
+                    .filter_map(|label| label.chars().next())
+                    .any(|c| {
+                        !c.is_ascii()
+                            && GeneralCategoryGroup::Mark.contains(categories.get(c))
+                    })
+            }
             let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
             if authority.is_empty() {
                 return false;
@@ -3084,6 +3111,7 @@ impl UrlDraft {
                 && !blank_label
                 && !has_forbidden_host_punctuation(&host)
                 && !has_idna_mapped_or_disallowed_host_char(&host)
+                && !label_starts_with_combining_mark(&host)
                 && !host.chars().any(|c| c.is_whitespace() || c.is_control())
                 && port_ok(port)
         }
@@ -7910,6 +7938,26 @@ mod tests {
                 "https://e\u{301}xample.com/",
                 "https://e\u{301}xample.com/",
             ),
+            // A combining mark with a base in its label is real
+            // spelling, whatever the base: a digit, hyphen or
+            // underscore before it, a Devanagari consonant before
+            // its spacing vowel sign, a Hebrew letter before its
+            // point. Only a label *starting* with a mark rejects
+            // (below). A mark in the user name or path is data a
+            // browser percent-encodes, not a host label.
+            ("https://1\u{301}.example/", "https://1\u{301}.example/"),
+            ("https://-\u{301}.example/", "https://-\u{301}.example/"),
+            ("https://_\u{301}.example/", "https://_\u{301}.example/"),
+            (
+                "https://\u{915}\u{93E}.example/",
+                "https://\u{915}\u{93E}.example/",
+            ),
+            (
+                "https://\u{5D0}\u{5B0}.example/",
+                "https://\u{5D0}\u{5B0}.example/",
+            ),
+            ("https://\u{301}@example.com/", "https://\u{301}@example.com/"),
+            ("https://example.com/\u{301}", "https://example.com/\u{301}"),
             ("https://\u{1F600}.example/", "https://\u{1F600}.example/"),
             (
                 "https://xn--mnchen-3ya.de/",
@@ -8298,6 +8346,25 @@ mod tests {
             "https://\u{1C88}.example/",
             "https://%E1%BE%B3.example/",
             "https://%E1%B2%80.example/",
+            // A label starting with a combining mark (general
+            // category Mn/Mc/Me) has no base character: IDNA
+            // refuses it outright, so a browser rejects the
+            // whole address at playback. It used to save here —
+            // in the first label or a later one, after any IDNA
+            // label separator, and in its percent-encoded
+            // spelling, which decodes to the same mark. The
+            // same marks after a base (accepted list above) are
+            // real IDN spelling and stay.
+            "https://\u{301}.example/",
+            "https://example.\u{301}com/",
+            "https://\u{93E}.example/",
+            "https://\u{20DD}.example/",
+            "https://\u{5B0}.example/",
+            "https://\u{E31}.example/",
+            "https://example\u{3002}\u{301}com/",
+            "https://example\u{FF61}\u{301}com/",
+            "https://%CC%81.example/",
+            "https://example%2E%CC%81com/",
             // Quote spellings the paste cleanup does not unwrap
             // (single quotes, a wrapping pair around a URL that
             // itself contains quotes) are not the address itself:
