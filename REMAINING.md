@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  b6085df7, targeted green `-j1` flock on merged head:
+  ui accessible 12/0 Xvfb, app config_dir 2/0; both
+  fail-first): the color picker's sampled colour was
+  conveyed by swatch background alone and its accessible
+  value carried only cursor X/Y, so a screen-reader user
+  confirming with F2 could not hear which RGB would land
+  in the macro; the accessible value now prepends
+  "RGB <hex>" in the exact spelling the RGB field
+  receives, visuals unchanged. The scheduler's config-dir
+  ensure only stripped group/other access, so a config
+  dir that lost its owner execute bit stayed
+  untraversable and every scheduler-first write failed
+  although the engine surface healed the same bit; the
+  app mirror now restores owner execute (read/write
+  preserved, group/other stripped, symlink targets
+  untouched). Residuals: real AT announcement, read-only
+  config dir still refuses saves by design, fresh-dir
+  extreme-umask creation, POSIX ACLs, real
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   537dc15b, targeted green `-j1` flock on merged head:
   ui launcher_sort/main_surfaces 2/0 Xvfb, engine
   dotnet_regex/balancing_regex 46/0; both fail-first):
