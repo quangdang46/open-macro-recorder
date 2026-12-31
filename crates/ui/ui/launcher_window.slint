@@ -853,7 +853,11 @@ export component LauncherWindow inherits DialogWindow {
                         ? (root.chrome-high-contrast ? root.chrome-client-hc-highlight : #3e89f3)
                         : transparent;
                     accessible-role: list-item;
-                    accessible-label: row.hotkey;
+                    // Playing is a colour-only mark (green hotkey
+                    // tint below); carry it in the name so a screen
+                    // reader user browsing rows can tell which macro
+                    // is playing. Idle rows keep the bare hotkey.
+                    accessible-label: row.hotkey + (row.playing ? ", playing" : "");
                     accessible-description: row.macro-path;
                     accessible-item-index: i;
                     accessible-item-count: root.rows.length;
