@@ -6482,7 +6482,8 @@ fn sync_parent_dir(path: &Path) {
 ///   success for a path that no longer names the landed bytes
 ///   (saving again overwrites the current destination);
 /// - an existing file's permissions carry over to the replacement
-///   (a new file gets the usual `0666 & umask`);
+///   (a new file gets the usual `0666 & umask`, with owner
+///   read/write restored when an extreme umask stripped it);
 /// - a read-only existing file errors `PermissionDenied` instead of
 ///   being silently replaced through a writable directory — the
 ///   failure `StreamWriter` would have raised;
@@ -6789,7 +6790,8 @@ fn ensure_destination_unchanged(
 /// `write_in_place` is the truncating fallback for the hard-link
 /// and read-only-directory cases. `new_file_mode` /
 /// `fresh_permissions` apply only when no file exists yet at the
-/// destination (a first save gets `0666 & umask`; a fresh copy
+/// destination (a first save gets `0666 & umask` with owner
+/// read/write restored under an extreme umask; a fresh copy
 /// gets the source's permissions). `stop` (COPY FILE during
 /// playback) is re-checked at every commit point — before the
 /// in-place fallback touches the destination and before the
@@ -6948,6 +6950,28 @@ fn write_file_atomic_core(
         // tmp was created with that same mode, so this never widens
         // past what the source already exposed.
         let _ = fs::set_permissions(&tmp, permissions.clone());
+    } else {
+        // Fresh destination (a first save): the tmp was created
+        // `0666 & umask`, so an extreme umask (`0777`, or `0277`
+        // stripping owner write) minted it `0000`/`0400` and the
+        // landed file was one its owner could not reopen or
+        // re-save. Restore owner read/write through the open
+        // handle before content lands, leaving the group/other
+        // bits the umask allowed exactly as they are — this
+        // never widens past `0666 & umask` for anyone but the
+        // owner, and a typical umask's mode already has both
+        // bits, so no chmod happens there. Best-effort like the
+        // restores above.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(md) = file.metadata() {
+                let mode = md.permissions().mode() & 0o7777;
+                if mode & 0o600 != 0o600 {
+                    let _ = file.set_permissions(fs::Permissions::from_mode(mode | 0o600));
+                }
+            }
+        }
     }
     let write_result = write_content(&mut file).and_then(|()| file.sync_all());
     drop(file);
@@ -17261,6 +17285,72 @@ mod tests {
                     "{name}: final mode preserved"
                 );
             }
+        }
+    }
+
+    /// Child half of
+    /// [`write_file_atomic_fresh_file_survives_extreme_umask`]:
+    /// runs only when the parent test re-execs this binary with
+    /// the target path and umask in the environment (umask is
+    /// process-wide, so setting it in-process would race the
+    /// parallel tests). Without the environment it is a no-op.
+    #[cfg(unix)]
+    #[test]
+    fn extreme_umask_fresh_file_child() {
+        let (Ok(path), Ok(mask)) = (
+            std::env::var("OMR_FRESH_FILE_UMASK_CHILD_PATH"),
+            std::env::var("OMR_FRESH_FILE_UMASK_CHILD_MASK"),
+        ) else {
+            return;
+        };
+        let mask = u32::from_str_radix(&mask, 8).unwrap();
+        // SAFETY: umask has no preconditions; this process runs
+        // only this test (the parent passes `--exact`).
+        unsafe { libc::umask(mask as libc::mode_t) };
+        write_file_atomic(Path::new(&path), b"DELAY : 1\n").unwrap();
+    }
+
+    /// A first save (no existing file) stages its tmp at
+    /// `0666 & umask`, so under an extreme umask (`0777`, or
+    /// `0277` stripping owner write) the landed macro was
+    /// minted `0000`/`0400` — the save reported success, but
+    /// the owner could not reopen (or re-save) their own file
+    /// without chmod-ing by hand. Owner read/write must be
+    /// restored on the freshly created file, while the
+    /// group/other bits the umask allowed stay exactly as
+    /// they are (a typical `0022` first save still lands
+    /// `0644`, never widened or narrowed).
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_fresh_file_survives_extreme_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("atomic-fresh-umask")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        for (mask, want) in [(0o777u32, 0o600u32), (0o277, 0o600), (0o022, 0o644)] {
+            let path = dir.join(format!("fresh-{mask:o}.mcr"));
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "settings_store::tests::extreme_umask_fresh_file_child",
+                    "--nocapture",
+                ])
+                .env("OMR_FRESH_FILE_UMASK_CHILD_PATH", &path)
+                .env("OMR_FRESH_FILE_UMASK_CHILD_MASK", format!("{mask:o}"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "first save under umask {mask:o} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"DELAY : 1\n");
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                want,
+                "fresh file mode under umask {mask:o}"
+            );
         }
     }
 

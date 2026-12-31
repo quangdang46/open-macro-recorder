@@ -11680,6 +11680,36 @@ mod tests {
         );
     }
 
+    /// Trial dialog headline: the trial state (days remaining in
+    /// `trial-note`, trial expired, serial invalid for this version)
+    /// lived only in plain headline `Text` elements with no
+    /// accessible role/label, unlike the prompt/fallback body text
+    /// which declares `accessible-role: text`. A screen reader
+    /// user tabbing the dialog heard a disabled "Evaluate" with no
+    /// reason and never heard how many trial days remain. Each
+    /// headline variant must carry its own text as its accessible
+    /// name; only the visible variant is in the tree.
+    #[test]
+    fn trial_headline_accessible_name_carries_trial_state() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let trial = std::fs::read_to_string(dir.join("ui/dialogs/misc_trial.slint")).unwrap();
+        assert_eq!(
+            trial.matches("accessible-role: text;").count(),
+            3,
+            "all three trial headline variants need a text role"
+        );
+        for label in [
+            "accessible-label: \"Hi! Thanks for trying our product! We LOVE new users.\\nPress \\\"evaluate\\\" to continue.\" + root.trial-note;",
+            "accessible-label: \"Gosh, sorry, your serial number is not valid for this version.\\nPlease use an older version, or upgrade.\";",
+            "accessible-label: \"TRIAL EXPIRED.\\nWe hope we saved you some time with our tool.\\nPlease consider buying it.\";",
+        ] {
+            assert!(
+                trial.contains(label),
+                "trial headline accessible label missing: {label}"
+            );
+        }
+    }
+
     /// Main-surface accessible audit (residual of the combo batch):
     /// caption/toolbar/menu/palette/strip/launcher/command-list
     /// interactive elements had no accessible role/label/action at
