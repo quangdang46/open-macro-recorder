@@ -7,6 +7,21 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  a7abe586, targeted green `-j1` flock on merged head:
+  engine csharp_runner 73/0, ui playback_strip/main_surfaces
+  2/0; both fail-first): RUN CSHARP project files were
+  written 0000 under extreme umask and the dotnet child
+  inherited the mask, so its obj/bin outputs were unusable
+  and the build failed; project files now create_new at
+  exactly 0600 healed via the open handle, and the child
+  clears only owner bits of its umask (group/other
+  restrictions kept). The playback strip play button
+  announced bare "Play" for both paused (resume) and
+  finished (restart); it now announces "Play, paused" /
+  "Play, finished". Residuals: real dotnet/AT and Windows/
+  macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   9db74c41, targeted green `-j1` flock on merged head:
   engine lock_dir 5/0, ui
   menu_palette_popup_row_accessible_name_carries_highlight
