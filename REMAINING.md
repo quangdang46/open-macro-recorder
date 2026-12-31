@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  df7cf7eb, targeted green `-j1` flock on merged head:
+  ui url_/raw_fields 17/0 Xvfb, engine clipboard
+  re-arm 1/0; both fail-first): the interior " : "
+  dialog residual was already stale (fixed in
+  382f34c7); adjacent OPEN WEBSITE bug fixed instead
+  -- literal whitespace in userinfo (incl. password
+  "p : ss") was rejected although browsers
+  percent-encode it and the encoded spelling was
+  accepted; whitespace refusal is now scoped to
+  host/port, blank-username and control-char gates
+  unchanged. Clipboard failure warnings did not
+  re-arm across write/clear: a landed SET now
+  re-arms the clear-failed warning and a landed
+  CLEAR (incl. TYPE TEXT dance) re-arms write
+  warnings, so a later failure is not silent.
+  Residuals: clipboard read-warning cross re-arm,
+  TYPE TEXT restore re-arm, IDNA-mapped host forms
+  (bidi/ZWJ/PUA/FFFD in host), real
+  Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   ae601516, targeted green `-j1` flock on merged head:
   ui ras 1/0 Xvfb, engine vpn 1/0,
   mcr_roundtrip_losses 15/0; both fail-first): the
