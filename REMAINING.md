@@ -7,6 +7,29 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  5c6ca4b5, targeted green `-j1` flock on merged head:
+  app extreme_umask/ensure_shared_dir/file_assoc/launchd
+  57/0, ui about_dialog_text/accessible 17/0 Xvfb; both
+  fail-first): shared dirs the app crate creates for file
+  association (`mime/packages`, icon theme chain,
+  `applications`, config dir for mimeapps.list) and the
+  launchd `~/Library/LaunchAgents` dir used plain
+  create_dir_all, so under extreme umask (0777/0277) they
+  minted 0000/0500 and every later launch kept failing on
+  the existing unwritable dirs; a new ensure_shared_dir
+  heals only self-created dirs (owner rwx restored,
+  group/other as the umask left them, existing/symlink/
+  race-won dirs untouched). The About dialog carried
+  version and registration state in five plain Text
+  labels with no accessible role/label, so a
+  screen-reader user heard only the title and OK; labels
+  now carry accessible-role text with their own text.
+  Residuals: ui-crate autostart plain create_dir_all
+  (launcher_dialogs LaunchAgents/icon/autostart),
+  playback-strip status/count and update-fail headline
+  plain Text, real AT and Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   8bd50fb2, targeted green `-j1` flock on merged head:
   engine write_file_atomic 14/0, ui accessible 16/0,
   ui guarded_write 7/0; both fail-first): a first macro
