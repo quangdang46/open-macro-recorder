@@ -411,6 +411,59 @@ fn windows_reserved_device_component(component: &[u8]) -> bool {
             || (stem.len() == 5 && stem[3] == 0xC2 && matches!(stem[4], 0xB9 | 0xB2 | 0xB3)))
 }
 
+/// Whether some separator-terminated prefix of a write target is
+/// an existing directory whose final `/`-component contains a
+/// backslash — the literal backslash-named parent folder that
+/// keeps the spelled form (see the `for_write` arm of
+/// [`resolve`]).
+///
+/// One pass, tracking only whether the current component has
+/// seen a backslash: the scan this replaces re-derived the final
+/// component with `rsplit('/')` and stat'ed the prefix at every
+/// separator, so a destination carrying many backslashes (one
+/// macro line can be megabytes) cost quadratic rescanning plus a
+/// stat copying an ever-longer prefix per separator — a 64 KiB
+/// destination already took ~0.3 s and a 1 MiB one over a
+/// minute, all inside COPY FILE after its entry stop check, so
+/// the stop hotkey appeared dead. Prefixes only grow along the
+/// scan, and a prefix longer than any Unix `PATH_MAX` (4096 on
+/// Linux, less on macOS) can never stat as a directory — the
+/// syscall itself refuses it with ENAMETOOLONG — so the scan
+/// stops there instead of stat'ing prefixes that could only
+/// fail. That bounds both the pass and the number of stats
+/// regardless of the destination's length, with the same
+/// verdict the unbounded scan reached.
+#[cfg_attr(windows, allow(dead_code))]
+fn literal_backslash_parent_dir(base: &str, is_dir: &dyn Fn(&str) -> bool) -> bool {
+    const MAX_STATABLE_PREFIX: usize = 4096;
+    // Byte-wise is exact: both separators are ASCII and never
+    // occur inside a multi-byte UTF-8 sequence.
+    let mut component_has_backslash = false;
+    for (at, &byte) in base.as_bytes().iter().enumerate() {
+        if at > MAX_STATABLE_PREFIX {
+            break;
+        }
+        match byte {
+            b'\\' => {
+                // The prefix excludes this separator, so only a
+                // backslash earlier in the component counts.
+                if component_has_backslash && is_dir(&base[..at]) {
+                    return true;
+                }
+                component_has_backslash = true;
+            }
+            b'/' => {
+                if component_has_backslash && is_dir(&base[..at]) {
+                    return true;
+                }
+                component_has_backslash = false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn resolve(path: &str, for_write: bool) -> Cow<'_, str> {
     if literal_entry_exists(path) {
         return Cow::Borrowed(path);
@@ -468,14 +521,9 @@ fn resolve(path: &str, for_write: bool) -> Cow<'_, str> {
             // separator instead — a prefix that really is a directory
             // and whose final `/`-component contains a backslash is
             // the literal folder (`lit\dir`, `a\b\c`, `/x/lit\dir`).
-            let literal_parent_is_backslash_dir = base.char_indices().any(|(at, ch)| {
-                if ch != '\\' && ch != '/' {
-                    return false;
-                }
-                let prefix = &base[..at];
-                let final_component = prefix.rsplit('/').next().unwrap_or(prefix);
-                final_component.contains('\\') && Path::new(prefix).is_dir()
-            });
+            // Bounded single pass: see `literal_backslash_parent_dir`.
+            let literal_parent_is_backslash_dir =
+                literal_backslash_parent_dir(base, &|prefix| Path::new(prefix).is_dir());
             return if literal_parent_is_backslash_dir {
                 candidate
             } else {
@@ -1371,6 +1419,54 @@ mod tests {
             format!("{}/plain/file/new.txt", dir.display())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn literal_backslash_parent_scan_is_bounded() {
+        // A COPY FILE destination is one macro line and can carry
+        // a huge run of backslashes. The prefix scan used to
+        // re-derive the final component and stat an ever-longer
+        // prefix at every separator — quadratic work inside the
+        // command, after its entry stop check, so the stop
+        // hotkey appeared dead (64 KiB destination ~0.3 s, 1 MiB
+        // over a minute). The bounded pass must never stat a
+        // prefix longer than a stat-able path, however long the
+        // destination runs, and must still find a literal
+        // backslash parent near the front.
+        let huge = format!("{}dst.txt", "a\\".repeat(500_000));
+        let calls = std::cell::Cell::new(0usize);
+        let longest = std::cell::Cell::new(0usize);
+        let found = literal_backslash_parent_dir(&huge, &|prefix| {
+            calls.set(calls.get() + 1);
+            longest.set(longest.get().max(prefix.len()));
+            false
+        });
+        assert!(!found);
+        assert!(
+            longest.get() <= 4096,
+            "stat'ed a {}-byte prefix",
+            longest.get()
+        );
+        assert!(
+            calls.get() <= 4096,
+            "stat'ed {} prefixes for one destination",
+            calls.get()
+        );
+        // A literal parent within stat-able range still wins,
+        // even with a huge tail after it, and a would-be parent
+        // past that range is never consulted (a real stat of it
+        // could only fail ENAMETOOLONG).
+        let early = format!("lit\\dir\\{}", "a\\".repeat(500_000));
+        assert!(literal_backslash_parent_dir(&early, &|prefix| {
+            prefix == "lit\\dir"
+        }));
+        let late = format!("{}lit\\dir\\new.txt", "a\\".repeat(500_000));
+        assert!(!literal_backslash_parent_dir(&late, &|prefix| {
+            prefix.ends_with("lit\\dir")
+        }));
+        // End to end: the huge destination still translates
+        // (no literal parent), promptly by construction above.
+        assert_eq!(resolve_for_write(&huge), huge.replace('\\', "/"));
     }
 }
 
