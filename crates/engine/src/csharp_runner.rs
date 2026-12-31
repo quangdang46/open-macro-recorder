@@ -2297,6 +2297,42 @@ fn assign_to_kill_on_close_job(child: &Child) {
 #[cfg(not(windows))]
 fn assign_to_kill_on_close_job(_child: &Child) {}
 
+/// Clear the owner bits from the `dotnet` child's umask.
+///
+/// The child inherits this process's mask, so under an extreme
+/// umask (`0777`, or `0277` stripping owner write) everything
+/// `dotnet` creates — the build's `obj`/`bin` trees and NuGet
+/// caches inside the throwaway project, the DLL the run phase
+/// then reads back, any first-run state under the profile —
+/// is minted `0000`/`0500` and the build fails inside MSBuild
+/// even though the temp dir and project files were healed.
+/// Healing afterwards cannot work: the build needs those
+/// directories writable while it runs. Clamp instead, in the
+/// forked child (reading the current mask in this
+/// multithreaded parent would race other threads creating
+/// files): only the owner bits are cleared, so a normal mask
+/// (`0022`, `0027`, `0077`) passes through unchanged and
+/// group/other restrictions the user chose are preserved —
+/// including for files the script itself creates in the run
+/// phase, which keep every restriction except the owner
+/// lockout that made `RUN CSHARP` unusable. Registered before
+/// the Linux supervisor hook, so the supervisor and the phase
+/// child it forks both inherit the clamped mask; std runs
+/// every registered `pre_exec` hook in order.
+#[cfg(unix)]
+fn arm_child_umask(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: pre_exec runs in the forked child before exec;
+    // umask is async-signal-safe and has no preconditions.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mask = libc::umask(0);
+            libc::umask(mask & 0o077);
+            Ok(())
+        });
+    }
+}
+
 /// Spawn a `dotnet` phase child: install the interrupt
 /// handler, arm the Linux supervisor (elsewhere the
 /// die-with-parent backstop is the job object / nothing),
@@ -2320,6 +2356,8 @@ fn spawn_dotnet(
     own_process_group: bool,
 ) -> std::io::Result<(Child, DescendantTracker)> {
     crate::interrupt::install();
+    #[cfg(unix)]
+    arm_child_umask(cmd);
     #[cfg(target_os = "linux")]
     let (control_fd, control_child_fd) = match arm_linux_supervisor(cmd) {
         Some((recorder_fd, child_fd)) => (Some(recorder_fd), Some(child_fd)),
@@ -2486,6 +2524,39 @@ fn csproj(tfm: &str, use_windows_forms: bool) -> String {
     )
 }
 
+/// Write one throwaway-project file owner-only (`0600`).
+///
+/// Plain `fs::write` mints `0666 & ~umask`: under an extreme
+/// umask (`0777`, or `0277` stripping owner write) the project
+/// files landed `0000`/`0400` inside the healed `0700` temp
+/// dir, so `dotnet` could not read the script/project/config
+/// it was asked to build and every `RUN CSHARP` failed. Create
+/// with `0600` requested and heal through the open handle
+/// (`fchmod`, no path race) before any content lands, so the
+/// mask cannot strip owner access and group/other are never
+/// granted — the script source stays private even if the temp
+/// dir's mode is later loosened. `create_new`: the directory
+/// was just created empty by [`fresh_temp_dir`], so an
+/// existing entry (or a swapped-in symlink) is an error, never
+/// followed. Off Unix the per-user temp dir ACL already
+/// scopes access, so this is a plain write.
+fn write_project_file(path: PathBuf, contents: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(contents.as_bytes())
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, contents)
+}
+
 /// Write the throwaway project into `dir`: the script, its project
 /// file, and the stop-search files that keep folder-based build
 /// customisation in parent folders out of the build (see the module
@@ -2527,18 +2598,18 @@ fn write_throwaway_project(
     use_windows_forms: bool,
     sdk_version: Option<&str>,
 ) -> std::io::Result<()> {
-    std::fs::write(dir.join("Program.cs"), code)?;
-    std::fs::write(dir.join("run.csproj"), csproj(tfm, use_windows_forms))?;
+    write_project_file(dir.join("Program.cs"), code)?;
+    write_project_file(dir.join("run.csproj"), &csproj(tfm, use_windows_forms))?;
     const EMPTY_PROJECT: &str = "<Project>\n</Project>\n";
     for name in [
         "Directory.Build.props",
         "Directory.Build.targets",
         "Directory.Packages.props",
     ] {
-        std::fs::write(dir.join(name), EMPTY_PROJECT)?;
+        write_project_file(dir.join(name), EMPTY_PROJECT)?;
     }
-    std::fs::write(dir.join(".editorconfig"), "root = true\n")?;
-    std::fs::write(
+    write_project_file(dir.join(".editorconfig"), "root = true\n")?;
+    write_project_file(
         dir.join("nuget.config"),
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
          <configuration>\n  \
@@ -2564,9 +2635,9 @@ fn write_throwaway_project(
          </configuration>\n",
     )?;
     if let Some(version) = sdk_version {
-        std::fs::write(
+        write_project_file(
             dir.join("global.json"),
-            format!("{{\n  \"sdk\": {{\n    \"version\": \"{version}\"\n  }}\n}}\n"),
+            &format!("{{\n  \"sdk\": {{\n    \"version\": \"{version}\"\n  }}\n}}\n"),
         )?;
     }
     Ok(())
@@ -4006,7 +4077,7 @@ mod tests {
         // only this test (the parent passes `--exact`).
         unsafe { libc::umask(mask as libc::mode_t) };
         let dir = fresh_temp_dir().expect("temp dir");
-        write_throwaway_project(&dir, "class Program {}", "net8.0", false, None)
+        write_throwaway_project(&dir, "class Program {}", "net8.0", false, Some("8.0.404"))
             .expect("write throwaway project");
         println!("OMR_CSHARP_TEMP_DIR={}", dir.display());
     }
@@ -4044,6 +4115,34 @@ mod tests {
             let project_written = dir
                 .as_ref()
                 .is_some_and(|dir| dir.join("Program.cs").exists());
+            // The files inside are healed too: plain `fs::write`
+            // mints them `0666 & ~umask` — `0000` under `0777`,
+            // so `dotnet` could not even read the project it was
+            // asked to build, and `0400` under `0277`. They must
+            // land owner-readable/writable and never group/other
+            // (the script source is private), i.e. exactly `0600`.
+            let file_modes: Vec<(&str, Option<u32>)> = [
+                "Program.cs",
+                "run.csproj",
+                "Directory.Build.props",
+                "Directory.Build.targets",
+                "Directory.Packages.props",
+                ".editorconfig",
+                "nuget.config",
+                "global.json",
+            ]
+            .iter()
+            .map(|name| {
+                (
+                    *name,
+                    dir.as_ref().and_then(|dir| {
+                        std::fs::symlink_metadata(dir.join(name))
+                            .ok()
+                            .map(|meta| meta.permissions().mode() & 0o777)
+                    }),
+                )
+            })
+            .collect();
             if let Some(dir) = &dir {
                 let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
                 let _ = std::fs::remove_dir_all(dir);
@@ -4055,6 +4154,13 @@ mod tests {
             );
             assert_eq!(mode, Some(0o700), "temp dir under umask {mask:o}");
             assert!(project_written, "project missing under umask {mask:o}");
+            for (name, file_mode) in file_modes {
+                assert_eq!(
+                    file_mode,
+                    Some(0o600),
+                    "{name} under umask {mask:o} is not owner-only readable/writable"
+                );
+            }
         }
     }
 
@@ -4698,6 +4804,7 @@ case "$1" in
   build)
     tfm=$(sed -n 's/.*<TargetFramework>\([^<]*\)<.*/\1/p' run.csproj)
     echo "build tfm=$tfm args=$* MSBUILDDISABLENODEREUSE=${MSBUILDDISABLENODEREUSE:-} cwd=$(pwd -P)" >> "$STUB_MARKER.build"
+    echo "build-umask=$(umask)" >> "$STUB_MARKER.build"
     echo "globaljson=$(tr -d ' \n' < global.json 2>/dev/null) dirprops=$(test -f Directory.Build.props && echo yes) editorconfig=$(tr -d ' \n' < .editorconfig 2>/dev/null)" >> "$STUB_MARKER.build"
     echo "nugetconfig=$(tr -d ' \n' < nuget.config 2>/dev/null) nugetpackages=${NUGET_PACKAGES:-} nugethttpcache=${NUGET_HTTP_CACHE_PATH:-}" >> "$STUB_MARKER.build"
     case "$STUB_MODE" in
@@ -4800,7 +4907,7 @@ case "$1" in
         ;;
       signal) kill -TERM $$ ;;
     esac
-    echo "ran $1 rollforward=${DOTNET_ROLL_FORWARD:-} cwd=$(pwd -P)" >> "$STUB_MARKER"
+    echo "ran $1 rollforward=${DOTNET_ROLL_FORWARD:-} cwd=$(pwd -P) umask=$(umask)" >> "$STUB_MARKER"
     ;;
   *) exit 2 ;;
 esac
@@ -4878,6 +4985,93 @@ esac
             let out = run_csharp("class Program { static void Main() {} }", &|| false);
             assert_eq!(out, RunCSharpOutcome::Executed);
             assert!(stub.marker_contents().contains("run.dll"));
+        }
+
+        /// Child half of
+        /// [`stub_dotnet_run_survives_extreme_umask`]: runs only
+        /// when the parent test re-execs this binary with the
+        /// umask in the environment (umask is process-wide, so
+        /// setting it in-process would race the parallel tests).
+        /// Without the environment it is a no-op.
+        #[test]
+        fn extreme_umask_run_csharp_child() {
+            let Ok(mask) = std::env::var("OMR_CSHARP_EXTREME_UMASK_RUN_MASK") else {
+                return;
+            };
+            let mask = u32::from_str_radix(&mask, 8).unwrap();
+            // SAFETY: umask has no preconditions; this process
+            // runs only this test (the parent passes `--exact`).
+            unsafe { libc::umask(mask as libc::mode_t) };
+            let stub = StubDotnet::new("ok");
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            assert_eq!(
+                out,
+                RunCSharpOutcome::Executed,
+                "run under umask {mask:o}; build marker: {:?}",
+                stub.build_contents()
+            );
+            // The stub build read the project back (tfm from
+            // `run.csproj`, SDK pin from `global.json`) and
+            // created `bin/Release/<tfm>/run.dll` for the run
+            // phase — all of which an inherited extreme umask
+            // breaks (unreadable project files, `obj`/`bin`
+            // minted without owner write).
+            assert!(
+                stub.build_contents().contains("tfm=net8.0"),
+                "build under umask {mask:o} could not read the project: {:?}",
+                stub.build_contents()
+            );
+            assert!(
+                stub.build_contents().contains("8.0.404"),
+                "build under umask {mask:o} could not read global.json: {:?}",
+                stub.build_contents()
+            );
+            // Pin the child's mask itself, not just the outcome:
+            // the owner bits are cleared, group/other restrictions
+            // kept (`0777`/`0277` both become `0077`). A root test
+            // runner bypasses permission checks, so the functional
+            // assertions above alone cannot catch a regression.
+            assert!(
+                stub.build_contents().contains("build-umask=0077"),
+                "build child inherited extreme umask {mask:o}: {:?}",
+                stub.build_contents()
+            );
+            assert!(
+                stub.marker_contents().contains("umask=0077"),
+                "run child inherited extreme umask {mask:o}: {:?}",
+                stub.marker_contents()
+            );
+            assert!(stub.marker_contents().contains("run.dll"));
+        }
+
+        /// Healing the temp dir and the project files is not
+        /// enough under an extreme umask (`0777`, or `0277`
+        /// stripping owner write): the `dotnet` child inherits
+        /// the mask, so the `obj`/`bin`/NuGet-cache directories
+        /// and files *it* creates are minted `0000`/`0500` and
+        /// the build fails inside MSBuild (and the run phase
+        /// could not read the DLL). The child must get a mask
+        /// with the owner bits cleared, group/other restrictions
+        /// preserved.
+        #[test]
+        fn stub_dotnet_run_survives_extreme_umask() {
+            for mask in [0o777u32, 0o277] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "csharp_runner::tests::stub_tests::extreme_umask_run_csharp_child",
+                        "--nocapture",
+                    ])
+                    .env("OMR_CSHARP_EXTREME_UMASK_RUN_MASK", format!("{mask:o}"))
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "stub run under umask {mask:o} failed:\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
         }
 
         #[test]
