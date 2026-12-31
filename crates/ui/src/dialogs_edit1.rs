@@ -56,9 +56,9 @@ use openrecorder_engine::commands_wait::{
     wait_process_name_is_blank, wait_window_caption_is_blank, RepeatCommand,
 };
 use openrecorder_engine::primitives::{
-    canonical_hotkey_vk, culture_contains, hotkey_chords_collide, is_unbound_key_name,
-    key_name_by_vk, keycode_escape_tail, vk_by_key_name, ClipboardCompareType, CoordinatesMode,
-    HotkeyModifiers, KeyboardEventType, MouseEventCodes,
+    canonical_hotkey_vk, culture_contains, hotkey_chords_collide, is_armable_hotkey_vk,
+    is_unbound_key_name, key_name_by_vk, keycode_escape_tail, vk_by_key_name,
+    ClipboardCompareType, CoordinatesMode, HotkeyModifiers, KeyboardEventType, MouseEventCodes,
 };
 use openrecorder_engine::PlatformHost;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -2675,13 +2675,16 @@ impl WaitForUserDraft {
 
     /// `SaveCommand`: timeout and `WaitForAnything` always write;
     /// `Key`/`Modifiers` only in hotkey mode (the engine accessor repeats
-    /// the guard). Hotkey mode with an empty chord (Backspace/Delete in
-    /// the capture control clears it to vk 0) rejects: playback cannot
-    /// register vk 0 and silently skips the wait entirely, so saving it
-    /// would store a command that does nothing while looking armed.
-    /// A stored command that already carries the empty chord in
-    /// hotkey mode stays saveable, though: an unrelated edit (the
-    /// timeout) must not wedge on a value the user never touched.
+    /// the guard). Hotkey mode with an unarmable chord rejects: the
+    /// empty chord (Backspace/Delete in the capture control clears it
+    /// to vk 0) and a stored Win-key/past-byte-range VK alike — the
+    /// capture control shows those as "None", playback arms only
+    /// `is_armable_hotkey_vk` chords and silently skips the wait
+    /// entirely for the rest, so saving one would store a command
+    /// that does nothing while looking armed. A stored command that
+    /// already carries such a chord in hotkey mode stays saveable,
+    /// though: an unrelated edit (the timeout) must not wedge on a
+    /// value the user never touched.
     /// A resume chord equal to the abort-playback chord also rejects
     /// when the user changed it onto that chord or switched a stored
     /// abort chord into hotkey mode: playback registers resume first,
@@ -2700,7 +2703,7 @@ impl WaitForUserDraft {
             _ => return Err(DialogReject::WrongCommand),
         };
         if self.wait_index != 0
-            && self.hotkey_vk <= 0
+            && !is_armable_hotkey_vk(self.hotkey_vk)
             && (prev.wait_for_anything || prev.key != self.hotkey_vk)
         {
             return Err(DialogReject::Message("Enter a hotkey please"));
@@ -5399,6 +5402,46 @@ mod tests {
         draft.apply(&mut cmd).unwrap();
         assert!(cmd.wait_for_anything);
         assert_eq!(cmd.key, 65);
+    }
+
+    #[test]
+    fn wait_user_hotkey_mode_rejects_unarmable_chord_when_enabled() {
+        // Playback arms the resume chord only for an armable VK
+        // (1..=255 except the Win keys 91/92 — see
+        // `is_armable_hotkey_vk`); anything else skips the wait
+        // entirely, exactly like the empty chord above. A stored
+        // any-activity command can carry such a key (hand-edited
+        // or shared macro file, where the capture control shows
+        // it as "None"), so switching it into hotkey mode and
+        // clicking OK must reject instead of storing a wait that
+        // silently does nothing.
+        for stored_vk in [91, 92, 256, 999] {
+            let mut cmd = WaitForUserCommand::new();
+            cmd.wait_for_anything = true;
+            cmd.key = stored_vk;
+            let mut draft = WaitForUserDraft::load(&cmd).unwrap();
+            draft.wait_index = 1;
+            assert!(
+                draft.apply(&mut cmd).is_err(),
+                "vk {stored_vk} must reject when hotkey mode is enabled"
+            );
+            assert!(cmd.wait_for_anything, "vk {stored_vk} left untouched");
+            assert_eq!(cmd.key, stored_vk);
+        }
+
+        // A stored hotkey-mode command already carrying the
+        // unarmable chord stays saveable for an unrelated edit,
+        // like the stored empty chord: only enabling/changing
+        // into it rejects.
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        cmd.key = 999;
+        cmd.pause_in_milliseconds = 5000;
+        let mut draft = WaitForUserDraft::load(&cmd).unwrap();
+        draft.timeout_text = "250".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.key, 999);
+        assert_eq!(cmd.pause_in_milliseconds, 250);
     }
 
     #[test]
