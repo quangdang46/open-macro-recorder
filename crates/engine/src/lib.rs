@@ -37,8 +37,9 @@ pub use backends::{
     MacInputRecorder, MacosHost, RecordedInputEvent, RecordedMouseButton,
 };
 pub use clipboard::{
-    clipboard_matches, clipboard_text, empty_clipboard, increment_clipboard, paste, restore,
-    set_clipboard_value, snapshot_all, type_text_via_clipboard, ClipboardSnapshot,
+    clipboard_matches, clipboard_text, empty_clipboard, increment_clipboard, paste,
+    rearm_clipboard_warnings_after_read, restore, set_clipboard_value, snapshot_all,
+    type_text_via_clipboard, ClipboardSnapshot,
     MAX_CLIPBOARD_SNAPSHOT_BYTES,
 };
 pub use collection::{
