@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  4944794f, targeted green `-j1` flock on merged head:
+  ui url 5/0 Xvfb, engine rearm 32/0; both fail-first):
+  OPEN WEBSITE saved fullwidth host chars verbatim
+  although UTS46 maps them to ASCII, so the saved
+  spelling differed from the opened host; fullwidth
+  forms (incl. percent-encoded) now reject, the
+  fullwidth dot separator and valid IDN unchanged.
+  Clipboard not-integer warnings re-armed only on
+  their own parse; a landed IF CLIPBOARD read or
+  TYPE TEXT snapshot baseline that saw an integer
+  now re-arms them, non-integer reads re-arm nothing
+  (anti-spam preserved). Residuals: other
+  compatibility-mapped host forms (circled,
+  superscript, roman numerals, ligatures, Kelvin,
+  long s, halfwidth katakana), leading combining
+  marks, unassigned codepoints, bidi digit rules,
+  clipboard_text()/dance-internal re-check re-arm,
+  real Windows/macOS/desktop DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   485dfdd2, targeted green `-j1` flock on merged head:
   ui url_ 15/0 Xvfb, engine clipboard re-arm 1/0;
   both fail-first): OPEN WEBSITE now rejects
