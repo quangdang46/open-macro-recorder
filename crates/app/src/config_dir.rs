@@ -47,7 +47,11 @@
 //! The same extreme-umask minting applied to the SHARED
 //! directories this crate creates — the XDG data/config dirs
 //! file association writes into and the macOS `LaunchAgents`
-//! dir the scheduler writes into — which used plain
+//! dir the scheduler writes into — and to the ones the UI
+//! crate's autostart registration creates (the XDG `autostart`
+//! dir, its icon theme chain, and its own `LaunchAgents`
+//! write, which shares this helper through the crate root),
+//! which used plain
 //! `create_dir_all` at every site: minted `0000`/`0500`, the
 //! writes inside failed (or, for the best-effort icon, were
 //! silently skipped), and every later launch kept failing
@@ -99,7 +103,7 @@ pub(crate) fn ensure_app_config_dir(dir: &Path) -> io::Result<()> {
 /// `create_dir_all` semantics and are never chmod-ed, so a
 /// read-only or another user's shared dir is left exactly as
 /// found and the caller's write surfaces the real error.
-pub(crate) fn ensure_shared_dir(dir: &Path) -> io::Result<()> {
+pub fn ensure_shared_dir(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() {
         return fs::create_dir_all(dir);
     }

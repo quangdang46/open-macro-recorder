@@ -11680,6 +11680,36 @@ mod tests {
         );
     }
 
+    /// Playback strip status/count: the strip's buttons and
+    /// progress bar carry accessible names, but the status label
+    /// ("Playing...", "Waiting for user...", "Stopped.", ...) and
+    /// the play count ("-" / "N of M") were plain `Text` with no
+    /// accessible role/label, unlike the prompt/trial/about body
+    /// text. A screen reader user could operate the strip yet
+    /// never hear what playback is doing or which iteration it is
+    /// on. Each label must carry its own text as its accessible
+    /// name; the progress value stays on the progress indicator,
+    /// so nothing is double-announced.
+    #[test]
+    fn playback_strip_status_and_count_carry_accessible_names() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let play = std::fs::read_to_string(dir.join("ui/playback_strip.slint")).unwrap();
+        assert_eq!(
+            play.matches("accessible-role: text;").count(),
+            2,
+            "status and count labels need a text role"
+        );
+        for label in [
+            "accessible-label: root.status-text;",
+            "accessible-label: root.play-count;",
+        ] {
+            assert!(
+                play.contains(label),
+                "playback strip accessible label missing: {label}"
+            );
+        }
+    }
+
     /// Trial dialog headline: the trial state (days remaining in
     /// `trial-note`, trial expired, serial invalid for this version)
     /// lived only in plain headline `Text` elements with no

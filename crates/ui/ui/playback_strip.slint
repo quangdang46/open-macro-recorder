@@ -348,6 +348,11 @@ export component PlaybackStrip inherits Window {
         // like the specified AutoSize ToolStripLabel (the Rust-side px estimate
         // only sizes the window itself).
         text: root.status-text;
+        // Status is state, not decoration: carry it as accessible
+        // text (prompt/trial/about idiom) so a screen reader hears
+        // what playback is doing, not just the buttons.
+        accessible-role: text;
+        accessible-label: root.status-text;
         color: root.high-contrast ? root.hc-face-text : #000000;
         horizontal-alignment: left;
     }
@@ -379,6 +384,8 @@ export component PlaybackStrip inherits Window {
         x: 267px + status-label.width;
         y: (parent.height - 12px) / 2;
         text: root.play-count;
+        accessible-role: text;
+        accessible-label: root.play-count;
         color: root.high-contrast ? root.hc-face-text : #000000;
     }
 }

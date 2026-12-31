@@ -27,6 +27,12 @@ use openrecorder_engine as eng;
 
 pub mod cli;
 pub(crate) mod config_dir;
+/// Shared-directory creation with extreme-umask owner-access
+/// heal, shared with the UI crate's autostart registration
+/// (XDG autostart/icon dirs, macOS `LaunchAgents`) so the
+/// semantics cannot drift between surfaces; see
+/// `config_dir::ensure_shared_dir`.
+pub use config_dir::ensure_shared_dir;
 pub mod file_assoc;
 mod playback_strip;
 pub(crate) mod runner_prompt;
