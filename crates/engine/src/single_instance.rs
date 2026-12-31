@@ -637,26 +637,141 @@ fn create_lock_dir(lock_dir: &Path) -> io::Result<()> {
 /// missing file in an unwritable dir still surfaces the original
 /// error. Windows keeps the read/write open only: its file lock is
 /// a legacy-build detector behind the named mutex.
+///
+/// The requested `0600` creation mode is masked by the process
+/// umask, so under an extreme umask (`0777`, or `0277` stripping
+/// owner write) a fresh lock file landed `0000`/`0400` despite
+/// the request — the creating fd still flocked, but a `0000`
+/// file could never be opened again (both opens above fail for
+/// a non-root owner), so every later launch reported `Io` and
+/// ran unguarded until the file was removed by hand, exactly
+/// the lock directory's healed failure one entry over. Creation
+/// is therefore exclusive first: only a file this call created
+/// is healed back to exactly `0600` (group/other were never
+/// granted, so nothing is widened), through its own fd. An
+/// existing file — read-only, wide-open, another user's, a
+/// symlink's target — takes the plain opens below untouched,
+/// as before (the caller's tightening still strips group/other
+/// from a wide-open real entry once the flock lands). A
+/// dangling symlink's target is created exclusively at its
+/// resolved path so it heals the same way; a longer dangling
+/// chain keeps the old create-through-the-link behaviour.
 fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
-    // Owner-only at creation, like the lock directory: a
-    // world-readable lock file can be flocked from a read-only fd
-    // by any other local user, blocking every launch.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    match opts.open(path) {
-        Ok(file) => Ok(file),
-        Err(e) => {
-            #[cfg(unix)]
-            if let Ok(file) = OpenOptions::new().read(true).open(path) {
-                return Ok(file);
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Heal a file this call just created (see above).
+        // Best-effort: the flock works through this fd either
+        // way, and a chmod failure must not turn an acquired
+        // lock into an error.
+        let heal_fresh = |file: &std::fs::File| {
+            if let Ok(md) = file.metadata() {
+                if md.permissions().mode() & 0o777 != 0o600 {
+                    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
             }
-            Err(e)
+        };
+        let create_fresh = |target: &Path| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(target)
+        };
+        // Bounded retries for the entry vanishing between the
+        // exclusive create and the existing-file open (a config
+        // cleaner racing the launch): each pass either creates
+        // the file, opens the existing one, or errors.
+        let mut last_err = None;
+        for _ in 0..4 {
+            match create_fresh(path) {
+                Ok(file) => {
+                    heal_fresh(&file);
+                    return Ok(file);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    // Not creatable and not plainly existing
+                    // (missing parent, unwritable dir, symlink
+                    // loop): keep the old read-only fallback
+                    // for whatever is there, else surface the
+                    // creation error as the old open did.
+                    if let Ok(file) = OpenOptions::new().read(true).open(path) {
+                        return Ok(file);
+                    }
+                    return Err(e);
+                }
+            }
+            // Something is already at the path. A dangling
+            // symlink's target is created exclusively (and
+            // healed) at its resolved path; anything else —
+            // a real file, a symlink to one, a directory, a
+            // FIFO — takes the plain opens, mode untouched.
+            // The plain open creates only for a dangling chain
+            // the exclusive target create could not land: an
+            // entry that merely vanished since the check above
+            // must go round the loop and be created exclusively
+            // (and healed), not minted unhealed here.
+            let mut create_through = false;
+            if let Ok(md) = std::fs::symlink_metadata(path) {
+                if md.file_type().is_symlink() && std::fs::metadata(path).is_err() {
+                    if let Ok(link) = std::fs::read_link(path) {
+                        let target = if link.is_absolute() {
+                            link
+                        } else {
+                            path.parent()
+                                .map(|parent| parent.join(&link))
+                                .unwrap_or(link)
+                        };
+                        match create_fresh(&target) {
+                            Ok(file) => {
+                                heal_fresh(&file);
+                                return Ok(file);
+                            }
+                            // The target appeared meanwhile, or
+                            // is itself a dangling link: fall
+                            // through to the plain opens, which
+                            // follow the chain as before.
+                            Err(_) => create_through = true,
+                        }
+                    }
+                }
+            }
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(create_through)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+            {
+                Ok(file) => return Ok(file),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // Vanished between the checks above (or a
+                    // dangling chain whose final target's
+                    // parent is missing): retry the exclusive
+                    // create, which surfaces the real error if
+                    // it still cannot land.
+                    last_err = Some(e);
+                }
+                Err(e) => {
+                    if let Ok(file) = OpenOptions::new().read(true).open(path) {
+                        return Ok(file);
+                    }
+                    return Err(e);
+                }
+            }
         }
+        return Err(last_err.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "lock file kept vanishing")
+        }));
+    }
+    #[cfg(not(unix))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        opts.open(path)
     }
 }
 
@@ -3628,6 +3743,86 @@ mod tests {
                 0o700,
                 "direct lock dir under umask {mask:o}"
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Child half of [`fresh_lock_file_survives_extreme_umask`]:
+    /// runs alone in its own process (the parent passes
+    /// `--exact`) so it can set a process-wide umask.
+    #[cfg(unix)]
+    #[test]
+    fn extreme_umask_lock_file_child() {
+        let (Ok(dir), Ok(mask)) = (
+            std::env::var("OMR_EXTREME_UMASK_LOCK_FILE_CHILD_DIR"),
+            std::env::var("OMR_EXTREME_UMASK_LOCK_FILE_CHILD_MASK"),
+        ) else {
+            return;
+        };
+        let mask = u32::from_str_radix(&mask, 8).unwrap();
+        // SAFETY: umask has no preconditions; this process runs
+        // only this test (the parent passes `--exact`).
+        unsafe { libc::umask(mask as libc::mode_t) };
+        let dir = PathBuf::from(dir);
+        // First acquire creates the lock file; dropping and
+        // re-acquiring proves the file it left behind can be
+        // opened again (a `0000` mint cannot, for a non-root
+        // owner, even once the umask is sane again).
+        let guard = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+            .expect("first lock acquire under extreme umask");
+        drop(guard);
+        let _guard = SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &dir)
+            .expect("second lock acquire under extreme umask");
+    }
+
+    /// The lock file's requested `0600` creation mode is masked
+    /// by the process umask like the lock directory's `0700`:
+    /// under an extreme umask (`0777`, or `0277` stripping
+    /// owner write) a fresh lock file was minted `0000`/`0400`.
+    /// The first acquire still succeeded through the creating
+    /// fd, but a `0000` file could never be opened again — the
+    /// read/write open and the read-only fallback both fail —
+    /// so every later launch reported `Io` and went down the
+    /// caller's forward-first/unguarded path (duplicate GUI
+    /// instances, overlapping headless playbacks) until the
+    /// file was removed by hand. A lock file this call creates
+    /// must land exactly `0600`. (Assertions are on mode bits:
+    /// as root the re-open succeeds regardless.)
+    #[cfg(unix)]
+    #[test]
+    fn fresh_lock_file_survives_extreme_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("lock-file-umask");
+
+        for mask in [0o777u32, 0o277] {
+            let dir = root
+                .join(format!("mask-{mask:o}"))
+                .join("OpenMacroRecorder");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "single_instance::tests::extreme_umask_lock_file_child",
+                    "--nocapture",
+                ])
+                .env("OMR_EXTREME_UMASK_LOCK_FILE_CHILD_DIR", &dir)
+                .env(
+                    "OMR_EXTREME_UMASK_LOCK_FILE_CHILD_MASK",
+                    format!("{mask:o}"),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "lock acquire under umask {mask:o} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mode = std::fs::symlink_metadata(dir.join("recorder.instance.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "lock file under umask {mask:o}");
         }
 
         let _ = std::fs::remove_dir_all(&root);

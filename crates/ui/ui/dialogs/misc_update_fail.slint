@@ -91,6 +91,11 @@ export component UpdateFailForm inherits DialogWindow {
         y: 20px;
         width: 340px;
         text: "A new, even more awesome version of Macro Recorder was detected.\nBut unfortunately your 1-year \"free-upgrades\" period is over.\n\nWhat would you like to do?";
+        // Headline is the reason the dialog opened, not decoration:
+        // carry it as accessible text (prompt/trial/about idiom).
+        // The ":(" label above stays decorative/unannounced.
+        accessible-role: text;
+        accessible-label: "A new, even more awesome version of Macro Recorder was detected.\nBut unfortunately your 1-year \"free-upgrades\" period is over.\n\nWhat would you like to do?";
         color: root.chrome-high-contrast ? root.chrome-client-hc-face-text : #000000;
         wrap: word-wrap;
     }
@@ -260,6 +265,8 @@ export component UpdateFailForm inherits DialogWindow {
         y: 357px;
         width: 344px;
         text: "PS. And remember, you can always open an issue on GitHub...\nTalk to us, we're friendly people!";
+        accessible-role: text;
+        accessible-label: "PS. And remember, you can always open an issue on GitHub...\nTalk to us, we're friendly people!";
         color: root.chrome-high-contrast ? root.chrome-client-hc-gray-text : #6D6D6D;
         wrap: word-wrap;
     }
