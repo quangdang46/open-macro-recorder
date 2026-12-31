@@ -11710,6 +11710,37 @@ mod tests {
         }
     }
 
+    /// About dialog: its whole payload (product name, version,
+    /// copyright, and the registration line — "UNREGISTERED" or
+    /// "Registered to: <user>") lived only in plain `Text`
+    /// elements with no accessible role/label, unlike the
+    /// prompt/fallback/trial body text. A screen reader user
+    /// opening About heard only the window title and "OK", never
+    /// the version or whether the copy is registered. Each label
+    /// must carry its own text as its accessible name.
+    #[test]
+    fn about_dialog_text_carries_accessible_names() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let about = std::fs::read_to_string(dir.join("ui/dialogs/misc_about.slint")).unwrap();
+        assert_eq!(
+            about.matches("accessible-role: text;").count(),
+            5,
+            "all five About labels need a text role"
+        );
+        for label in [
+            "accessible-label: \"Macro Recorder\";",
+            "accessible-label: \"Version\";",
+            "accessible-label: root.version-text;",
+            "accessible-label: \"Copyright OpenMacroRecorder contributors\";",
+            "accessible-label: root.description-text;",
+        ] {
+            assert!(
+                about.contains(label),
+                "About accessible label missing: {label}"
+            );
+        }
+    }
+
     /// Main-surface accessible audit (residual of the combo batch):
     /// caption/toolbar/menu/palette/strip/launcher/command-list
     /// interactive elements had no accessible role/label/action at
