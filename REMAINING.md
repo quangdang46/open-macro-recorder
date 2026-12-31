@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  9db74c41, targeted green `-j1` flock on merged head:
+  engine lock_dir 5/0, ui
+  menu_palette_popup_row_accessible_name_carries_highlight
+  1/0; both fail-first): every menu/palette popup row
+  (menu strip, context menus, toolbar caret menu, palette
+  and overflow popups, text-field context menu) conveyed
+  keyboard highlight by fill colour only, so a
+  screen-reader user could not tell which row Enter would
+  activate; highlighted rows now append ", highlighted"
+  to their accessible name (submenu owners lit only by an
+  open popup keep relying on accessible-expanded).
+  A pre-existing single-instance lock dir left mode
+  0000/0100/0600 by an extreme umask before the
+  fresh-creation heal was never repaired, degrading dir
+  flock to file-flock-only on every launch; an owned,
+  non-symlink lock dir missing owner read/execute now
+  heals to exactly 0700 (healthy and read-only 0500 dirs
+  and other users' dirs untouched). Residuals:
+  dotnet-created files in the RUN CSHARP temp dir still
+  umask-masked, broken ancestor/other-owner lock dirs
+  still degrade by design, real AT and Windows/macOS/
+  desktop DOC-20; maintainer decisions, glyph/halftone
+  oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   2b27240b, targeted green `-j1` flock on merged head:
   engine lock_dir 4/0, ui calendar_day_accessible_name
   1/0 Xvfb; both fail-first): the single-instance lock
