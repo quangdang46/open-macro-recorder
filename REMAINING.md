@@ -7,6 +7,32 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  d7508e38, targeted green `-j1` flock on merged head:
+  ui config_dir 7/0 Xvfb, engine extreme_umask 4/0;
+  both fail-first): the ui crate config-dir mirror
+  lacked both heals the engine/app surfaces got — fresh
+  creation under extreme umask (0777/0277) stayed masked
+  to 0000/0500 and an existing leaf that lost owner
+  execute stayed untraversable; it now heals freshly
+  created dirs (leaf exactly 0700, created shared
+  ancestor regains only owner rwx, symlink targets
+  untouched, existing/read-only dirs unchanged) and
+  restores owner execute on tightening while preserving
+  owner read/write and stripping group/other. The RUN
+  CSHARP throwaway temp dir had the same mkdir-mode
+  pattern, so under extreme umask every RUN CSHARP
+  failed writing its project before dotnet started; it
+  now heals the freshly created dir to exactly 0700 via
+  the shared settings-store helper. Residuals:
+  single-instance lock dir mkdir-mode (graceful
+  degradation to file flock), dotnet-created files
+  inside the temp dir still umask-masked, ui/app created
+  ancestors keep group/other write under loose umask
+  (pre-existing mirror divergence), menu/palette/
+  calendar focus highlight color-only, real AT and
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   42c32489, targeted green `-j1` flock on merged head:
   ui combo_dropdown 4/0 Xvfb, engine config-dir 2/0,
   app scheduler config-dir 2/0; both fail-first): combo
