@@ -118,7 +118,10 @@ export component PlaybackStrip inherits Window {
         background: pause-touch.has-hover ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
         opacity: root.pause-enabled ? 1.0 : 0.4;
         accessible-role: button;
-        accessible-label: root.paused || root.finished ? "Play" : "Pause";
+        // Paused and finished share the play glyph, but activating
+        // resumes mid-run vs restarts from the beginning — carry
+        // that state in the name, not just the icon/status text.
+        accessible-label: root.finished ? "Play, finished" : root.paused ? "Play, paused" : "Pause";
         accessible-description: root.pause-tip;
         accessible-enabled: root.pause-enabled;
         accessible-action-default => { if (root.pause-enabled) { root.pause-resume(); } }

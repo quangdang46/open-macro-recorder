@@ -11653,6 +11653,33 @@ mod tests {
         );
     }
 
+    /// Playback strip pause/play button: paused and finished both
+    /// swap the icon to the play glyph and both announced the bare
+    /// name "Play", yet activating it does different things —
+    /// resume the paused macro mid-run vs restart a finished one
+    /// from the beginning. The state distinguishing those outcomes
+    /// was only in the icon/status text, not in the button's own
+    /// accessible name at the point of action. Append the state
+    /// (same ", <state>" idiom as the launcher playing row);
+    /// the running state keeps the bare "Pause", whose action
+    /// already implies playback is under way.
+    #[test]
+    fn playback_strip_play_button_accessible_name_carries_state() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let play = std::fs::read_to_string(dir.join("ui/playback_strip.slint")).unwrap();
+        assert!(
+            play.contains(
+                "accessible-label: root.finished ? \"Play, finished\" \
+                 : root.paused ? \"Play, paused\" : \"Pause\";"
+            ),
+            "playback strip play button must announce paused vs finished"
+        );
+        assert!(
+            !play.contains("root.paused || root.finished ? \"Play\""),
+            "paused and finished must not share the bare \"Play\" name"
+        );
+    }
+
     /// Main-surface accessible audit (residual of the combo batch):
     /// caption/toolbar/menu/palette/strip/launcher/command-list
     /// interactive elements had no accessible role/label/action at
