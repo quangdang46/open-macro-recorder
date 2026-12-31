@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  470996c3, targeted green `-j1` flock on merged head:
+  engine save_lock 3/0, ui failure_log/accessible 25/0
+  Xvfb; both fail-first): the settings save-lock token
+  was created with no requested mode, so extreme umask
+  (0777/0277) minted it 0000/0400, the drop's token
+  read-back failed, the lock was never removed and
+  every later save spun to the 5s stale threshold; the
+  fallback-prompt log requested 0600 but umask masked
+  it the same way, so the first record landed and
+  every later append silently failed. Fresh creation
+  of both now heals to exactly 0600 through the open
+  fd (existing/symlink/hardlink/non-regular entries
+  untouched, log group/other tightening preserved).
+  The HotkeyBind grid headers and row cells were plain
+  Text with no accessible properties, so a screen
+  reader heard only the title and Close; headers now
+  carry accessible text and rows announce as list
+  items named by macro file with "Hotkey: ...;
+  Modifiers: ..." descriptions (empty cells skipped,
+  visuals unchanged). Residuals: pre-existing
+  0000/0400 lock/log files not healed (stale-break /
+  manual removal), real AT and Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   04125346, targeted green `-j1` flock on merged head:
   engine single_instance 51/0, ui accessible 19/0 Xvfb;
   both fail-first): the single-instance/playback lock
