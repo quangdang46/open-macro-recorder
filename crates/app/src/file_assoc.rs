@@ -1378,7 +1378,7 @@ pub fn register_linux_association(
     let existing = read_mimeapps(&mimeapps)?;
 
     let mime_dir = data_home.join("mime").join("packages");
-    std::fs::create_dir_all(&mime_dir)?;
+    crate::config_dir::ensure_shared_dir(&mime_dir)?;
     // Atomic replaces (like mimeapps.list below): a torn package or
     // desktop entry breaks the association until the next register.
     write_if_changed(
@@ -1389,7 +1389,7 @@ pub fn register_linux_association(
     let icon_path = data_home.join(MCR_ICON_REL_PATH);
     let icon_installed = icon_path
         .parent()
-        .map(std::fs::create_dir_all)
+        .map(crate::config_dir::ensure_shared_dir)
         .transpose()
         .and_then(|_| write_if_changed(&icon_path, EMBEDDED_APP_ICON_PNG))
         .is_ok();
@@ -1407,7 +1407,7 @@ pub fn register_linux_association(
     };
 
     let apps_dir = data_home.join("applications");
-    std::fs::create_dir_all(&apps_dir)?;
+    crate::config_dir::ensure_shared_dir(&apps_dir)?;
     // `exe` was checked UTF-8 above, before anything was written.
     // Merge over the existing entry instead of replacing it
     // wholesale: registration runs on every launch, and the
@@ -1445,7 +1445,7 @@ pub fn register_linux_association(
     }
 
     if let Some(parent) = mimeapps.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::config_dir::ensure_shared_dir(parent)?;
     }
     // mimeapps.list is a SHARED user file (every app's defaults) —
     // merge against a fresh re-read so a concurrent edit made
@@ -1678,6 +1678,102 @@ mod tests {
         impl Drop for TempDirGuard {
             fn drop(&mut self) {
                 std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+
+        /// Child half of
+        /// [`linux_registration_survives_extreme_umask`]: runs
+        /// only when the parent test re-execs this binary with
+        /// the root directory and umask in the environment
+        /// (umask is process-wide, so setting it in-process
+        /// would race the parallel tests).
+        #[test]
+        fn extreme_umask_registration_child() {
+            let (Ok(root), Ok(mask)) = (
+                std::env::var("OMR_ASSOC_UMASK_CHILD_DIR"),
+                std::env::var("OMR_ASSOC_UMASK_CHILD_MASK"),
+            ) else {
+                return;
+            };
+            extern "C" {
+                fn umask(mask: u32) -> u32;
+            }
+            let mask = u32::from_str_radix(&mask, 8).unwrap();
+            // SAFETY: umask has no preconditions; this process
+            // runs only this test (the parent passes `--exact`).
+            unsafe { umask(mask) };
+            let root = Path::new(&root);
+            register_linux_association(
+                Path::new("/usr/bin/openrecorder"),
+                &root.join("data"),
+                &root.join("config"),
+            )
+            .unwrap();
+        }
+
+        /// The shared XDG dirs registration creates
+        /// (`mime/packages`, `applications`, the icon theme
+        /// chain, the config home) used plain `create_dir_all`:
+        /// under an extreme umask (`0777`, or `0277` stripping
+        /// owner write) they were minted `0000`/`0500`, the
+        /// writes inside failed, and every later launch kept
+        /// failing the same way — `create_dir_all` no-ops on
+        /// the existing unwritable dirs even once the umask is
+        /// sane again, so the association stayed broken until
+        /// the user chmod-ed by hand. A directory registration
+        /// creates must land with owner `rwx` restored, its
+        /// group/other bits exactly as the umask left them
+        /// (mask `0200` keeps `0777`).
+        #[test]
+        fn linux_registration_survives_extreme_umask() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let (root, _guard) = tmp_dir("extreme-umask");
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            for mask in [0o777u32, 0o277, 0o200] {
+                let case = root.join(format!("mask-{mask:o}"));
+                std::fs::create_dir_all(&case).unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "file_assoc::tests::linux_tests::extreme_umask_registration_child",
+                        "--nocapture",
+                    ])
+                    .env("OMR_ASSOC_UMASK_CHILD_DIR", &case)
+                    .env("OMR_ASSOC_UMASK_CHILD_MASK", format!("{mask:o}"))
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "registration under umask {mask:o} failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let data = case.join("data");
+                let created = [
+                    data.clone(),
+                    data.join("mime"),
+                    data.join("mime/packages"),
+                    data.join("applications"),
+                    data.join("icons"),
+                    data.join("icons/hicolor"),
+                    data.join("icons/hicolor/256x256"),
+                    data.join("icons/hicolor/256x256/apps"),
+                    case.join("config"),
+                ];
+                for dir in &created {
+                    assert_eq!(
+                        mode(dir),
+                        (0o777 & !mask) | 0o700,
+                        "created dir {} under umask {mask:o}",
+                        dir.display()
+                    );
+                }
+                assert!(data
+                    .join("mime/packages")
+                    .join(MCR_MIME_PACKAGE_FILE)
+                    .exists());
+                assert!(data.join("applications").join(MCR_DESKTOP_FILE).exists());
+                assert!(data.join(MCR_ICON_REL_PATH).exists(), "icon under {mask:o}");
+                assert!(case.join("config/mimeapps.list").exists());
             }
         }
 

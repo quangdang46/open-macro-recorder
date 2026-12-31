@@ -7744,7 +7744,7 @@ impl ScheduledMacros {
             ));
         };
         let p = sh_single_quote(path_str);
-        fs::create_dir_all(dir)?;
+        crate::config_dir::ensure_shared_dir(dir)?;
         // A `launchctl disable gui/<uid>/<label>` override lives in
         // launchd's override database, outside the plist: the plist
         // can be byte-identical and loadable-looking while launchd

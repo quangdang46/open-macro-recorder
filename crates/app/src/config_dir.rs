@@ -43,6 +43,23 @@
 //! fail; that heal applies only to directories this call
 //! created, never to an existing read-only leaf. Off unix
 //! this is plain `create_dir_all`, as before.
+//!
+//! The same extreme-umask minting applied to the SHARED
+//! directories this crate creates — the XDG data/config dirs
+//! file association writes into and the macOS `LaunchAgents`
+//! dir the scheduler writes into — which used plain
+//! `create_dir_all` at every site: minted `0000`/`0500`, the
+//! writes inside failed (or, for the best-effort icon, were
+//! silently skipped), and every later launch kept failing
+//! because `create_dir_all` no-ops on the existing unwritable
+//! dirs even once the umask is sane again.
+//! [`ensure_shared_dir`] is the shared-dir counterpart: only
+//! directories it creates are healed, regaining owner `rwx`
+//! over their masked group/other bits; an existing directory
+//! (read-only, another user's, a symlink's target) is never
+//! chmod-ed, and group/other are never tightened — these
+//! dirs are shared with the desktop environment, not private
+//! to the app.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -68,17 +85,41 @@ pub(crate) fn ensure_app_config_dir(dir: &Path) -> io::Result<()> {
         // regular file, FIFO, …: keep the old behaviour and
         // its errors exactly.
         Ok(_) => fs::create_dir_all(dir),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => create_config_dir(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => create_dirs(dir, true),
+        Err(e) => Err(e),
+    }
+}
+
+/// Create `dir` (and any missing ancestors) for a directory
+/// shared with other software — XDG data/config dirs,
+/// `LaunchAgents` — healing owner access on the directories
+/// this call creates; see the module docs. An existing
+/// directory, a symlink (followed, as `create_dir_all`
+/// always did) and every other existing entry keep plain
+/// `create_dir_all` semantics and are never chmod-ed, so a
+/// read-only or another user's shared dir is left exactly as
+/// found and the caller's write surfaces the real error.
+pub(crate) fn ensure_shared_dir(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return fs::create_dir_all(dir);
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(md) if md.file_type().is_dir() => Ok(()),
+        Ok(_) => fs::create_dir_all(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => create_dirs(dir, false),
         Err(e) => Err(e),
     }
 }
 
 /// Create `dir` and any missing ancestors: ancestors at the
-/// default mode, the leaf owner-only on unix. A concurrent
-/// creator winning the race for the leaf leaves an existing
+/// default mode, the leaf owner-only on unix when
+/// `leaf_owner_only` (the app config dir), otherwise at the
+/// default mode like a shared dir. A concurrent creator
+/// winning the race for an owner-only leaf leaves an existing
 /// directory behind, which then goes through the same
-/// best-effort tightening as a legacy one.
-fn create_config_dir(dir: &Path) -> io::Result<()> {
+/// best-effort tightening as a legacy one; a shared leaf won
+/// by another creator is left untouched.
+fn create_dirs(dir: &Path, leaf_owner_only: bool) -> io::Result<()> {
     let mut missing: Vec<&Path> = Vec::new();
     let mut cursor = Some(dir);
     while let Some(path) = cursor {
@@ -94,7 +135,7 @@ fn create_config_dir(dir: &Path) -> io::Result<()> {
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        if is_leaf {
+        if is_leaf && leaf_owner_only {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
@@ -111,12 +152,12 @@ fn create_config_dir(dir: &Path) -> io::Result<()> {
             // directory (the `AlreadyExists` arm, or one found
             // by the caller) keeps the preserve-owner-bits
             // tightening, so a read-only leaf stays read-only.
-            Ok(()) => heal_freshly_created_dir_mode(path, is_leaf),
+            Ok(()) => heal_freshly_created_dir_mode(path, is_leaf && leaf_owner_only),
             // Another creator got there first (or an ancestor
             // is a symlink to a directory): fine as long as a
             // directory is there now.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {
-                if is_leaf {
+                if is_leaf && leaf_owner_only {
                     if let Ok(md) = fs::symlink_metadata(path) {
                         if md.file_type().is_dir() {
                             tighten_config_dir_mode(path, &md);
@@ -131,7 +172,7 @@ fn create_config_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// Restore usable owner access on a directory
-/// [`create_config_dir`] just created, whose requested mode
+/// [`create_dirs`] just created, whose requested mode
 /// the process umask may have masked away (see the call
 /// site). The leaf lands exactly `0700` — group/other were
 /// never granted at creation, so nothing is widened; a
@@ -270,5 +311,79 @@ fn tighten_config_dir_mode(dir: &Path, named: &fs::Metadata) {
     #[cfg(not(unix))]
     {
         let _ = (dir, named);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::PathBuf;
+
+    fn tmp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "openrecorder-config-dir-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    /// The shared-dir heal applies only to directories the
+    /// call itself creates: an existing directory keeps its
+    /// mode exactly — read-only stays read-only (the caller's
+    /// write then fails loudly instead of the app silently
+    /// re-permissioning a shared dir) and group/other are
+    /// never tightened the way the private config dir is. A
+    /// symlinked shared dir's target is likewise untouched,
+    /// and a regular file at the leaf keeps the plain
+    /// `create_dir_all` error.
+    #[test]
+    fn ensure_shared_dir_leaves_existing_entries_untouched() {
+        let root = tmp_root("shared-existing");
+
+        let readonly = root.join("applications");
+        fs::create_dir_all(&readonly).unwrap();
+        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o500)).unwrap();
+        ensure_shared_dir(&readonly).unwrap();
+        assert_eq!(mode(&readonly), 0o500, "existing read-only dir chmod-ed");
+
+        let wide = root.join("mime");
+        fs::create_dir_all(&wide).unwrap();
+        fs::set_permissions(&wide, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_shared_dir(&wide).unwrap();
+        assert_eq!(
+            mode(&wide),
+            0o755,
+            "shared dir tightened like a private one"
+        );
+
+        let target = root.join("real-LaunchAgents");
+        fs::create_dir_all(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap();
+        let link = root.join("LaunchAgents");
+        symlink(&target, &link).unwrap();
+        ensure_shared_dir(&link).unwrap();
+        assert_eq!(mode(&target), 0o750, "symlink target chmod-ed");
+
+        let file = root.join("autostart");
+        fs::write(&file, b"not a dir").unwrap();
+        assert!(ensure_shared_dir(&file).is_err(), "file leaf accepted");
+        assert_eq!(fs::read(&file).unwrap(), b"not a dir");
+
+        // A missing leaf under an existing ancestor is
+        // created with owner access, ancestor untouched.
+        let leaf = wide.join("packages");
+        ensure_shared_dir(&leaf).unwrap();
+        assert_eq!(mode(&leaf) & 0o700, 0o700, "fresh leaf lacks owner access");
+        assert_eq!(mode(&wide), 0o755, "existing ancestor chmod-ed");
+
+        fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 }
