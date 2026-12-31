@@ -668,17 +668,46 @@ const MAX_RESTORE_TOKEN_BYTES: u64 = 64 * 1024;
 /// the portal simply re-prompts for consent and the fresh token
 /// overwrites the bad file on save. The size is checked from
 /// metadata before reading and again on the bytes actually read,
-/// so a file that grows between the two is still refused.
+/// so a file that grows between the two is still refused. The
+/// path-metadata check alone does not cover a swap between it
+/// and the open (a sync tool or cleanup racing the first
+/// injection): the open is non-blocking and the OPENED fd is
+/// judged regular and within the cap before any byte is read,
+/// so a swapped-in FIFO fails fast instead of parking the open
+/// and a swapped-in device is refused rather than streamed.
 pub(crate) fn load_restore_token(path: &std::path::Path) -> Option<String> {
+    load_restore_token_with(path, &mut || {})
+}
+
+/// [`load_restore_token`] with a seam invoked between the
+/// metadata check and the open, so tests can swap the file at
+/// exactly that point.
+fn load_restore_token_with(
+    path: &std::path::Path,
+    before_open: &mut dyn FnMut(),
+) -> Option<String> {
     use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     let md = std::fs::metadata(path).ok()?;
     if !md.is_file() || md.len() > MAX_RESTORE_TOKEN_BYTES {
         return None;
     }
+    before_open();
+    // `O_NONBLOCK` is inert on the regular file judged above,
+    // but a FIFO swapped in since opens at once instead of
+    // parking until a writer appears; the fd judgement below
+    // then refuses it (and any device) before a byte is read.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let md = file.metadata().ok()?;
+    if !md.is_file() || md.len() > MAX_RESTORE_TOKEN_BYTES {
+        return None;
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(MAX_RESTORE_TOKEN_BYTES + 1)
+    file.take(MAX_RESTORE_TOKEN_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
     if bytes.len() as u64 > MAX_RESTORE_TOKEN_BYTES {
@@ -769,6 +798,35 @@ mod tests {
         let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         assert_eq!(load_restore_token(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_token_load_rejects_fifo_swapped_in_after_metadata_check() {
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-token-swap-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("restore-token");
+        std::fs::write(&path, "real-token").unwrap();
+        // The metadata check sees a small regular file; a sync
+        // tool or cleanup then swaps a FIFO in before the open.
+        // The load must still fail fast as "no token" instead of
+        // parking in a blocking FIFO open on the first
+        // playback/recording injection, where nothing polls a
+        // stop flag.
+        let swapped = path.clone();
+        let loaded = load_restore_token_with(&path, &mut || {
+            std::fs::remove_file(&swapped).unwrap();
+            let c_path = std::ffi::CString::new(swapped.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        });
+        assert_eq!(loaded, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
