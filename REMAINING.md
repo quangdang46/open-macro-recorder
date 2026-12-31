@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2026-12-31 (merged head
+  2807dfe9, targeted green `-j1` flock on merged head:
+  ui url_ 15/0 Xvfb, engine rearm 34/0, ui
+  editor_clipboard 1/0; both fail-first): OPEN WEBSITE
+  saved casefold-mapped host chars NFKC leaves stable
+  (Greek ypogegrammeni, U+0345, Cyrillic small letters)
+  verbatim although UTS46/IDNA rewrites them to other
+  letters, so the saved spelling differed from the
+  opened host; hosts are now judged by their UTS46
+  mapping and such chars reject, valid IDN/Cherokee/
+  uppercase/IPv6/userinfo unchanged. The UI editor's
+  two OS-clipboard reads (paste and copy read-back)
+  never re-armed the playback read-failed/too-large/
+  not-integer warnings, so a proven-readable clipboard
+  left the next playback failure silent; landed editor
+  reads now re-arm via the shared engine API with
+  anti-spam preserved (own copy and non-integer reads
+  re-arm no not-integer warning). Residuals: leading
+  combining marks, unassigned codepoints, bidi digit
+  rules in host validation, real Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2026-12-31 (merged head
   c12cab01, targeted green `-j1` flock on merged head:
   ui url_ 15/0 Xvfb, engine rearm 34/0; both
   fail-first): OPEN WEBSITE saved compatibility-mapped
