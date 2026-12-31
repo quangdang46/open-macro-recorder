@@ -10842,6 +10842,28 @@ evidence from the named platform before it is marked done.
   boundary, real AT/desktop DOC-20; maintainer
   decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2026-12-31 (merged head
+  0c29d770, targeted green `-j1` flock on merged head:
+  engine save_lock 4/0, ui failure_log 6/0 and
+  accessible 21/0 Xvfb; both fail-first): a pre-existing
+  unwritable fallback-prompt.log (0000/0400 from an older
+  build under extreme umask, or 0444 from a restore)
+  dropped every failure record forever because the append
+  open failed before any tightening ran; an owned,
+  single-link regular log missing owner write now heals
+  to exactly 0600 before append (0200 preserved,
+  symlink/hard-link/non-regular/other-owned untouched),
+  and a stale unreadable save lock is pinned as broken by
+  directory write access, needing no heal. Find Image /
+  IF Image Found preview state (template captured or not)
+  was visual-only; the preview now announces
+  captured/none-captured as an accessible image.
+  Residuals: other-owned unwritable log unhealed by
+  design, future-mtime save lock waits to deadline, two
+  identically-named Capture buttons in image dialogs,
+  Settings notes/launcher footer plain text, real AT and
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
