@@ -2716,8 +2716,12 @@ impl UrlDraft {
         // the encoded authority delimiters (`%23`, `%2F`,
         // `%3A`, `%40`, …) decode to chars no host may carry,
         // as do the fullwidth/small forms IDNA maps onto that
-        // punctuation. The same goes for chars IDNA rejects or
-        // silently strips anywhere in a label (bidi controls,
+        // punctuation. The same goes for the fullwidth ASCII
+        // variants UTS46 maps onto a different host (a
+        // fullwidth "example" opens `example.com`; only the
+        // fullwidth dot stays, as a label separator) and for
+        // chars IDNA rejects or silently strips anywhere in a
+        // label (bidi controls,
         // private use, U+FFFD, tag chars; soft hyphen, ZWSP,
         // BOM and the other ignored format chars), and for
         // ZWNJ/ZWJ outside their IDNA contexts — the Persian
@@ -2786,7 +2790,9 @@ impl UrlDraft {
             // Chars IDNA processing rejects outright or silently
             // strips from a host, anywhere in a label (the
             // blank-label check below only caught a label made
-            // of nothing else): the bidi controls/marks, private
+            // of nothing else), plus the fullwidth ASCII
+            // variants UTS46 maps onto a different (ASCII)
+            // host: the bidi controls/marks, private
             // use, U+FFFD and the other specials, tag chars and
             // noncharacters name no host a browser can open,
             // while the ignored format chars (soft hyphen,
@@ -2918,7 +2924,17 @@ impl UrlDraft {
                         | '\u{1D173}'..='\u{1D17A}'
                         | '\u{E0000}'..='\u{E0FFF}'
                         | '\u{F0000}'..='\u{FFFFD}'
-                        | '\u{100000}'..='\u{10FFFD}' => true,
+                        | '\u{100000}'..='\u{10FFFD}'
+                        // Fullwidth ASCII variants (letters,
+                        // digits, hyphen, underscore and the
+                        // punctuation a browser otherwise
+                        // allows): UTS46 maps each onto its
+                        // ASCII counterpart, so the saved
+                        // spelling is not the host that opens.
+                        // U+FF0E is exempt: it is a label
+                        // separator, like U+3002/U+FF61.
+                        | '\u{FF01}'..='\u{FF0D}'
+                        | '\u{FF0F}'..='\u{FF5E}' => true,
                         // Noncharacters at every plane end.
                         c if (c as u32) & 0xFFFE == 0xFFFE => true,
                         _ => false,
@@ -7765,6 +7781,26 @@ mod tests {
                 "https://\u{712}\u{200C}\u{712}.example/",
             ),
             ("https://example.com./", "https://example.com./"),
+            // The fullwidth dot is an IDNA label separator, like
+            // the ideographic full stop: it separates labels
+            // rather than mapping onto a different host char, so
+            // it stays accepted (unlike the fullwidth letters
+            // below). A combining mark after a base letter, an
+            // emoji label and a punycode label are likewise real
+            // host spellings a browser opens as shown.
+            (
+                "https://example\u{FF0E}com/",
+                "https://example\u{FF0E}com/",
+            ),
+            (
+                "https://e\u{301}xample.com/",
+                "https://e\u{301}xample.com/",
+            ),
+            ("https://\u{1F600}.example/", "https://\u{1F600}.example/"),
+            (
+                "https://xn--mnchen-3ya.de/",
+                "https://xn--mnchen-3ya.de/",
+            ),
             // Userinfo, a port (empty included), a bracketed IPv6
             // host and a backslash path separator are all real
             // addresses a browser opens.
@@ -8062,6 +8098,25 @@ mod tests {
             "https://\u{4E2D}\u{200C}\u{6587}.example/",
             "https://\u{645}\u{200C}.example/",
             "https://\u{200C}\u{645}.example/",
+            // Fullwidth ASCII variants: UTS46 compatibility
+            // mapping rewrites every fullwidth letter, digit,
+            // hyphen, underscore and punctuation mark onto its
+            // ASCII counterpart before IDNA, so the saved
+            // spelling is not the host that opens (a fullwidth
+            // "example" opens example.com, a fullwidth
+            // digit/hyphen/underscore likewise, and even a
+            // fullwidth "!" opens as "!"). The percent-encoded
+            // spelling decodes to the same chars. Only the
+            // fullwidth dot stays accepted, as a label
+            // separator (see the accepted list).
+            "https://\u{FF45}\u{FF58}\u{FF41}\u{FF4D}\u{FF50}\u{FF4C}\u{FF45}.com/",
+            "https://ex\u{FF41}mple.com/",
+            "https://example\u{FF11}.com/",
+            "https://exam\u{FF0D}ple.com/",
+            "https://ex\u{FF3F}ample.com/",
+            "https://ex\u{FF01}ample.com/",
+            "https://\u{FF25}XAMPLE.com/",
+            "https://%EF%BD%85xample.com/",
             // Quote spellings the paste cleanup does not unwrap
             // (single quotes, a wrapping pair around a URL that
             // itself contains quotes) are not the address itself:
