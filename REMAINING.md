@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  3a49e685, targeted green `-j1` flock on merged head:
+  engine padded_flag_fields 1/0, ui parse_wait_tail 1/0
+  Xvfb; both fail-first): every `.mcr` 0/1 flag field was
+  compared exactly to `"1"`, so hand-authored padding
+  (`:  1`, trailing space) silently loaded the flag false
+  and re-saved `0` (regex, not-equals, prompt, admin,
+  foreground-only, IF CLIPBOARD compare-type `:  2` ->
+  Equals); flags now trim padding via shared helpers,
+  `01`/`true` stay false. UI parse_wait_tail mirror now
+  matches engine WAIT mode case/padding tolerance, so
+  caption representability agrees with the loader.
+  Residuals: pre-existing engine lib failures
+  (stdio_panic_guard, csharp timeout-kill) and stale
+  fixture expectations (fuzz_fixtures, wait_for_window
+  modes, mcr_field_assertions) verified pre-existing at
+  base, real AT/Wayland/Windows/macOS DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   91b24975, targeted green `-j1` flock on merged head:
   engine command_parsers 21/0, ui launcher_row_ 2/0 Xvfb;
   both fail-first): WAIT FOR / WAIT FOR PROCESS mode word
