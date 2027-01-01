@@ -588,10 +588,13 @@ fn coerce_scheduled_i32(value: &serde_json::Value) -> Option<serde_json::Value> 
         return (f.is_finite() && f.fract() == 0.0)
             .then(|| serde_json::json!(f.clamp(i32::MIN as f64, i32::MAX as f64) as i64));
     }
-    let n: i64 = value.as_str()?.trim().parse().ok()?;
-    Some(serde_json::json!(
-        n.clamp(i64::from(i32::MIN), i64::from(i32::MAX))
-    ))
+    // The settings/launcher decimal-string grammar, shared:
+    // `"15.0"` / `"+2.00"` denote their integer and a digit
+    // string past `i64` clamps to the `i32` bound, instead of
+    // failing the whole entry so the schedule never runs. A
+    // fractional decimal string (`"15.5"`) stays ambiguous.
+    let n = eng::settings_store::decimal_string_i32(value.as_str()?)?;
+    Some(serde_json::json!(n))
 }
 
 /// Wrapper keys a hand edit may put around the entry array
@@ -18517,6 +18520,43 @@ mod tests {
         assert!(disk.contains(r#""DayOfWeek":3"#), "{disk}");
         assert!(disk.contains(r#""Frequency":"Weekly""#), "{disk}");
         assert!(disk.contains(r#""DayOfWeek":3.5"#), "{disk}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decimal_string_numeric_spellings_load() {
+        // The settings/launcher decimal-string coercion accepts
+        // an integral decimal spelling (`"7.0"` is 7); the
+        // scheduler's string arm only parsed a plain integer, so
+        // `"DayOfMonth":"15.0"` (or a digit string past `i64`)
+        // failed the whole-entry parse and the schedule never
+        // ran, despite the entry plainly stating its day. A
+        // fractional decimal string stays ambiguous/unparsed.
+        let dir = tmpdir("decspell");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        fs::write(
+            &path,
+            r#"[{"File":"/tmp/a.mcr","Frequency":"Monthly","DayOfMonth":"15.0","IntervalHours":"+2.00","IntervalMinutes":" 30.0 "},
+                {"File":"/tmp/b.mcr","Frequency":"Monthly","DayOfMonth":"99999999999999999999999"},
+                {"File":"/tmp/c.mcr","Frequency":"Monthly","DayOfMonth":"15.5"}]"#,
+        )
+        .unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 2, "decimal strings load");
+        assert_eq!(store.all[0].day_of_month, 15);
+        assert_eq!(store.all[0].interval_hours, 2);
+        assert_eq!(store.all[0].interval_minutes, 30);
+        // Past-`i64` digit string clamps to the i32 bound like
+        // settings, so the backend range rule applies.
+        assert_eq!(store.all[1].day_of_month, i32::MAX);
+        assert_eq!(store.unparsed.len(), 1, "fraction kept verbatim");
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""DayOfMonth":15"#), "{disk}");
+        assert!(disk.contains(r#""DayOfMonth":"15.5""#), "{disk}");
         let _ = fs::remove_dir_all(&dir);
     }
 
