@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  74a87f05, targeted green `-j1` flock on merged head:
+  engine wait_describe_copy_with_separator_in_name_loads
+  1/0, ui shutdown_combo_nav_key_resets_type_ahead 1/0
+  Xvfb; both fail-first): WAIT FOR PROCESS/WINDOW
+  describe-copy with `" : "` in the name/caption silently
+  flipped to wait-disappear or truncated on load; the
+  name is now re-joined with a default tail only when the
+  positional tail is non-canonical, so no loadable
+  canonical line is reinterpreted. Read-only combo
+  type-ahead survived arrows/wheel/Home/End, so typing
+  after navigating jumped back to the stale buffer match;
+  navigation now resets it. Residuals: strip pressed
+  visual, HotkeyBind grid type-ahead reset, sibling
+  describe-copy truncation (IF PROCESS/WINDOW, CLOSE/
+  SWITCH WINDOW), stale integration pins; real
+  AT/Wayland/Windows/macOS DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   032e11c5, targeted green `-j1` flock on merged head:
   app decimal_string_numeric_spellings_load 1/0, ui
   newline 4/0 Xvfb; both fail-first): scheduled.json
