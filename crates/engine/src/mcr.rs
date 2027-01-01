@@ -27,8 +27,8 @@
 //! # Line-level quirks preserved verbatim
 //!
 //! * Lines are **not trimmed** before parsing; only blank/whitespace-only
-//!   lines are skipped. Leading whitespace makes a line unparseable (its
-//!   `fields[0]` keeps the space and matches nothing).
+//!   lines are skipped. Payload fields keep their padding verbatim;
+//!   only the command keyword itself tolerates padding (below).
 //! * Delay prefix: the FIRST `" : "` splits an integer prefix. `int.TryParse`
 //!   semantics (surrounding whitespace and sign allowed, overflow rejected —
 //!   `99999999999999999999 : DELAY` stays a whole unknown line). The prefix is
@@ -43,8 +43,12 @@
 //!   required and a too-short line is a parse **error**, not null.
 //! * Trailing `" :"` (space-colon) is stripped **once**, then the line is
 //!   split on the literal `" : "` keeping empty fields.
-//! * Command names are **case-sensitive** (`Mouse`, `Keyboard`, `WAIT FOR`,
-//!   `OPEN WEBSITE`, `RASCONNECT`, `ENDIF`, `ENDREPEAT`, ...).
+//! * Command names match up to ASCII case and padding (`mouse`,
+//!   `MOUSE`, ` goto : top`, `ENDIF ` with a trailing space,
+//!   `exit  loop`): a hand-authored variant used to match nothing
+//!   and the whole command was silently dropped on load. The
+//!   factory always sees the canonical spelling; unknown names
+//!   still parse to null.
 //!
 //! # What factories must do themselves
 //!
@@ -186,16 +190,18 @@ struct LineCtx<'a> {
 /// What `mcr` matched on a line, handed to the owning [`CommandParser`].
 #[derive(Debug)]
 pub enum MatchedLine<'a> {
-    /// The whole line equals `keyword` verbatim (C# bare `switch (vData)`
-    /// cases like `ENDIF`, `PAUSE PLAYBACK`, `WAIT FOR CURSOR`).
+    /// The whole line spells `keyword` (C# bare `switch (vData)`
+    /// cases like `ENDIF`, `PAUSE PLAYBACK`, `WAIT FOR CURSOR`), up
+    /// to ASCII case and padding; `keyword` is the canonical form.
     Bare { keyword: &'a str },
     /// The line starts with `keyword` and `payload` is the result of the specified
     /// `Substring(offset)` char-count slice (`LABEL` -> 8, `COMMENT` -> 10).
     /// Not separator-split and not unescaped.
     Prefixed { keyword: &'a str, payload: String },
     /// The line was split on `" : "` after the trailing `" :"` strip;
-    /// `fields[0]` is `keyword` and `fields` keeps every field verbatim,
-    /// including empty ones (`StringSplitOptions.None`).
+    /// `fields[0]` is the canonical `keyword` (the authored spelling
+    /// may differ in case/padding) and the payload fields are
+    /// verbatim, including empty ones (`StringSplitOptions.None`).
     Fields {
         keyword: &'a str,
         fields: Vec<&'a str>,
@@ -220,10 +226,11 @@ pub struct ParsedCommand {
 /// command from a [`MatchedLine`]. One instance per command type or family is
 /// typical; instances are shared behind the registry, so keep them stateless.
 pub trait CommandParser: Send + Sync {
-    /// Whole-line keywords matched **verbatim** before the trailing `" :"`
+    /// Whole-line keywords matched before the trailing `" :"`
     /// strip and field split (`switch (vData)`: `BREAKPOINT`, `ENDIF`,
     /// `ELSE`, `ENDREPEAT`, `EXIT LOOP`, `CLEAR CLIPBOARD`, `PAUSE PLAYBACK`,
-    /// `PASTE`, `WAIT FOR CURSOR`). Case-sensitive, exact match only.
+    /// `PASTE`, `WAIT FOR CURSOR`), up to ASCII case and padding
+    /// (see `keyword_matches`); `build` sees the canonical spelling.
     fn bare_keywords(&self) -> &'static [&'static str] {
         &[]
     }
@@ -239,7 +246,9 @@ pub trait CommandParser: Send + Sync {
     }
 
     /// Keywords matched against `fields[0]` after the trailing `" :"` strip
-    /// and `" : "` split — the big `switch (array[0])`. Case-sensitive.
+    /// and `" : "` split — the big `switch (array[0])`, up to ASCII
+    /// case and padding (see `keyword_matches`); `build` sees the
+    /// canonical spelling in `keyword` and `fields[0]`.
     fn field_keywords(&self) -> &'static [&'static str] {
         &[]
     }
@@ -377,6 +386,40 @@ fn build_matched(
         .map_err(|m| ParseError::new(ctx, m))
 }
 
+/// Whether `candidate` spells the canonical command `keyword` up to
+/// the hand-authored-line tolerance the mode fields already apply
+/// (mouse/keyboard event names, WAIT appear/disappear): ASCII case
+/// is ignored, padding around the keyword is trimmed, and a run of
+/// whitespace between keyword words counts as the single space
+/// (`goto`, `GOTO ` from `GOTO  : top`, ` exit  loop`). Without
+/// it the whole command matched nothing and was silently dropped
+/// on load — a trailing space after `ENDIF` broke the IF structure
+/// and a lowercase `goto` never jumped, then a save baked the loss
+/// in. Streamed without allocating: a mismatch stops at the first
+/// differing char, so mega-line payloads cost nothing here.
+fn keyword_matches(candidate: &str, keyword: &str) -> bool {
+    let mut chars = candidate.chars().peekable();
+    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+        chars.next();
+    }
+    for expected in keyword.chars() {
+        if expected == ' ' {
+            if !chars.peek().is_some_and(|c| c.is_whitespace()) {
+                return false;
+            }
+            while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                chars.next();
+            }
+        } else {
+            match chars.next() {
+                Some(c) if c.eq_ignore_ascii_case(&expected) => {}
+                _ => return false,
+            }
+        }
+    }
+    chars.all(|c| c.is_whitespace())
+}
+
 /// Port of `CreateFromCommandString`: bare keywords -> `LABEL`/`COMMENT`
 /// prefixes -> trailing-`" :"` strip -> `" : "` split -> `fields[0]` dispatch.
 /// Returns `Ok(None)` for unknown commands (the specified `default: return null`).
@@ -390,20 +433,36 @@ fn command_from_string(
     factories: &[Box<dyn CommandParser>],
     ctx: &LineCtx<'_>,
 ) -> Result<Option<ParsedCommand>, ParseError> {
-    // `switch (vData)` — exact, case-sensitive, before any stripping.
+    // `switch (vData)` before any stripping, with
+    // [`keyword_matches`]' case/padding tolerance; the factory
+    // sees the canonical keyword. `ENDIF :` still matches nothing
+    // (the colon is not padding), as before.
+    let bare_candidate = text.trim();
     for f in factories {
-        if f.bare_keywords().contains(&text) {
-            return build_matched(&**f, MatchedLine::Bare { keyword: text }, ctx).map(Some);
+        if let Some(&keyword) = f
+            .bare_keywords()
+            .iter()
+            .find(|&&keyword| keyword_matches(bare_candidate, keyword))
+        {
+            return build_matched(&**f, MatchedLine::Bare { keyword }, ctx).map(Some);
         }
     }
     // `StartsWith("LABEL")` / `StartsWith("COMMENT")` + `Substring` —
     // culture-sensitive (CurrentCulture): collation-ignorable chars are
     // skipped, so `LA\u{AD}BEL` matches `LABEL`. The payload offset is
     // still the absolute UTF-16 `Substring(8)`/`Substring(10)`.
+    // Leading padding and ASCII case get the same tolerance as the
+    // other keywords (` label : top`): the offset then counts from
+    // the first non-padding char, so the payload is unchanged.
+    let lead_trimmed = text.trim_start();
     for f in factories {
         for &(prefix, offset) in f.line_prefixes() {
-            if culture_starts_with(text, prefix) {
-                let payload = substring_utf16(text, offset).ok_or_else(|| {
+            if culture_starts_with(lead_trimmed, prefix)
+                || lead_trimmed
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            {
+                let payload = substring_utf16(lead_trimmed, offset).ok_or_else(|| {
                     ParseError::new(
                         ctx,
                         format!(
@@ -434,10 +493,19 @@ fn command_from_string(
     } else {
         text
     };
-    let fields: Vec<&str> = stripped.split(" : ").collect();
-    let keyword = fields[0];
+    let mut fields: Vec<&str> = stripped.split(" : ").collect();
+    // `switch (array[0])` with [`keyword_matches`]' tolerance; the
+    // factory (and the PLAY MACRO marker check, which compares
+    // `fields[0]` verbatim) sees the canonical keyword in both
+    // places, payload fields verbatim.
+    let keyword_candidate = fields[0].trim();
     for f in factories {
-        if f.field_keywords().contains(&keyword) {
+        if let Some(&keyword) = f
+            .field_keywords()
+            .iter()
+            .find(|&&keyword| keyword_matches(keyword_candidate, keyword))
+        {
+            fields[0] = keyword;
             // PLAY MACRO marker must be read before `fields` moves into the match.
             let play_macro_file = f.play_macro_filename(&fields);
             let matched = MatchedLine::Fields { keyword, fields };
@@ -476,9 +544,12 @@ fn parse_raw_line(
             });
         }
         rest = &text[end..];
-        // `if (text == "DELAY") continue;` — exact match, case-sensitive,
-        // checked before the trailing-`" :"` strip inside command_from_string.
-        if rest == "DELAY" {
+        // `if (text == "DELAY") continue;` — checked before the
+        // trailing-`" :"` strip inside command_from_string, with
+        // the same case/padding tolerance as the keyword dispatch
+        // (`100 : delay` is consumed like `100 : DELAY`, not an
+        // abort on the field-less DELAY parser).
+        if keyword_matches(rest.trim(), "DELAY") {
             return Ok(out);
         }
     }
@@ -1349,9 +1420,9 @@ pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
 /// `RemoveEmptyEntries`, skip `IsNullOrWhiteSpace` segments, then
 /// [`parse_command_string`] — **no `<int> : ` delay prefix** and **no
 /// `\r` trim**: the reference behaviour passes the raw segment
-/// (trailing `\r` included) to `CreateFromCommandString`, so bare
-/// keywords keep their `\r` and miss the switch while `int.Parse`
-/// fields still accept it as trailing whitespace.
+/// (trailing `\r` included) to `CreateFromCommandString`, so payload
+/// fields keep their `\r` while the keyword match treats it as the
+/// padding it is (a CRLF-pasted `ENDIF\r` still closes the IF).
 /// Uses the global [`register_command_parser`] registry.
 pub fn parse_multiline(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
     crate::command_parsers::register_all();
@@ -1671,21 +1742,44 @@ mod tests {
     }
 
     #[test]
-    fn command_names_are_case_sensitive() {
+    fn command_keyword_case_and_padding_variants_parse() {
+        // Hand-authored lines: a lowercase or padded command
+        // keyword used to match nothing and the whole command was
+        // silently dropped on load (a trailing space after ENDIF
+        // broke the IF structure; `goto : top` never jumped) —
+        // the same silent-default trap the mouse/WAIT mode fields
+        // already tolerate. The factory must see the canonical
+        // keyword (and canonical fields[0]), payloads verbatim.
         let log = new_log();
         let f = std_factories(&log);
-        let cmds =
-            parse_commands_with("mouse : 1 : 2 : Click\nMOUSE : 1 : 2 : Click\n", &f).unwrap();
-        assert!(cmds.is_empty());
-        assert!(dump(&log).is_empty());
-    }
-
-    #[test]
-    fn leading_whitespace_makes_line_unparseable() {
+        let cmds = parse_commands_with(
+            "goto : top\nGOTO  : top\n goto : top\nmouse : 1 : 2 : Click\nMOUSE : 1 : 2 : Click\ntype  text : hi\nendif\nENDIF \n exit  loop\nlabel : top\ncomment : hi\n100 : delay\n",
+            &f,
+        )
+        .unwrap();
+        assert_eq!(cmds.len(), 12);
+        assert_eq!(
+            dump(&log),
+            vec![
+                "fields:GOTO:GOTO|top",
+                "fields:GOTO:GOTO|top",
+                "fields:GOTO:GOTO|top",
+                "fields:Mouse:Mouse|1|2|Click",
+                "fields:Mouse:Mouse|1|2|Click",
+                "fields:TYPE TEXT:TYPE TEXT|hi",
+                "bare:ENDIF",
+                "bare:ENDIF",
+                "bare:EXIT LOOP",
+                "prefix:LABEL:top",
+                "prefix:COMMENT:hi",
+                "fields:DELAY:DELAY|100",
+            ]
+        );
+        // Unknown commands still skip, and the bare-before-strip
+        // quirk is unchanged: `ENDIF :` is not an ENDIF.
         let log = new_log();
         let f = std_factories(&log);
-        let cmds =
-            parse_commands_with(" Mouse : 1 : 2 : Click\n\tKeyboard : A : KeyPress\n", &f).unwrap();
+        let cmds = parse_commands_with("ENDIF :\nNOT A COMMAND : x\n", &f).unwrap();
         assert!(cmds.is_empty());
         assert!(dump(&log).is_empty());
     }
@@ -1977,16 +2071,16 @@ mod tests {
     }
 
     #[test]
-    fn multiline_keeps_cr_so_bare_keywords_miss() {
+    fn multiline_cr_is_keyword_padding_not_payload() {
         let log = new_log();
         let f = std_factories(&log);
-        // `ENDIF\r` is NOT the bare keyword `ENDIF` (the reference
-        // specified passes the raw `\n`-split segment) — it falls through
-        // to the field split as unknown `ENDIF\r` and is skipped; the
-        // LF-terminated `ENDIF` still matches.
+        // Segments keep their raw `\r` (payload fields above), but
+        // for the keyword match it is padding: a CRLF-pasted
+        // `ENDIF\r` closes the IF instead of being silently
+        // dropped, exactly like a trailing space in a file.
         let cmds = parse_multiline_with("\n   \nENDIF\r\nENDIF\n", &f).unwrap();
-        assert_eq!(cmds.len(), 1);
-        assert_eq!(dump(&log), vec!["bare:ENDIF"]);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(dump(&log), vec!["bare:ENDIF", "bare:ENDIF"]);
     }
 
     // -- fixture corpus smoke tests -------------------------------------------
@@ -2005,8 +2099,11 @@ mod tests {
             match n {
                 // blank/whitespace-only -> nothing
                 1..=3 => assert!(parse_line(line, &f).unwrap().is_empty(), "line {n}"),
-                // BOGUS/UNKNOWNKEYWORD/mouse/MOUSE/leading-space -> null
-                4..=9 => assert!(parse_line(line, &f).unwrap().is_empty(), "line {n}"),
+                // BOGUS/UNKNOWNKEYWORD -> null (unknown names still skip)
+                4..=5 => assert!(parse_line(line, &f).unwrap().is_empty(), "line {n}"),
+                // mouse/MOUSE/leading-space Keyboard -> keyword
+                // case/padding variants reach their factories
+                6..=9 => assert_eq!(parse_line(line, &f).unwrap().len(), 1, "line {n}"),
                 // ENDIF : / ELSE : -> null (bare check before strip)
                 10..=11 => assert!(parse_line(line, &f).unwrap().is_empty(), "line {n}"),
                 // bare DELAY / GOTO -> routed to factories (real ones throw

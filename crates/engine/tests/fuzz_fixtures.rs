@@ -316,12 +316,13 @@ fn fuzz72_image_payloads_per_line() {
 /// does NOT trim — it passes each raw `Split('\n')` segment (trailing
 /// `\r` included) to `CreateFromCommandString`. An earlier `TrimEnd('\r')`
 /// approximation has been reverted to match the reference behaviour. Consequences, all pinned here:
-/// the nine bare keywords keep their `\r`, miss the ordinal switch and
-/// are SKIPPED (14 of 23 lines produce commands); field commands keep
-/// `\r` inside payloads (`GOTO : lbl\r` -> label `lbl\r`,
-/// `SET CLIPBOARD`/`TYPE TEXT`/`RUN CSHARP` texts retain `\r`);
-/// `int.Parse` fields still parse (`5\r` trims as whitespace);
-/// `WAIT FOR : t : appear\r` mismatches `== "appear"` -> `disappear`.
+/// field commands keep `\r` inside payloads (`GOTO : lbl\r` -> label
+/// `lbl\r`, `SET CLIPBOARD`/`TYPE TEXT`/`RUN CSHARP` texts retain
+/// `\r`); `int.Parse` fields still parse (`5\r` trims as whitespace).
+/// The nine bare keywords keep their `\r` too, but the keyword match
+/// treats it as padding, so they parse instead of being silently
+/// dropped from a CRLF paste (23 of 23 lines produce commands);
+/// `WAIT FOR : t : appear\r` likewise reads the mode as `appear`.
 #[test]
 fn fuzz73_multiline_crlf_file_and_multiline_diverge() {
     openrecorder_engine::register_command_parsers();
@@ -329,12 +330,13 @@ fn fuzz73_multiline_crlf_file_and_multiline_diverge() {
     let file_cmds = mcr::parse_commands(&text).unwrap();
     let multi_cmds = mcr::parse_multiline(&text).unwrap();
     assert_eq!(file_cmds.len(), 23);
-    // 9 bare-keyword lines (`...\r`) are unknown on the multiline entry;
-    // the 14 field-command lines still parse (with `\r` in payloads).
-    assert_eq!(multi_cmds.len(), 14);
+    // All 23 lines parse on the multiline entry too: the 9
+    // bare-keyword lines' `\r` is keyword padding, and the 14
+    // field-command lines parse with `\r` in payloads.
+    assert_eq!(multi_cmds.len(), 23);
     let file_lines = to_lines(&file_cmds);
     let multi_lines = to_lines(&multi_cmds);
-    // No bare-keyword command survives on the multiline entry.
+    // Every bare-keyword command survives on the multiline entry.
     for bare in [
         "BREAKPOINT",
         "ENDIF",
@@ -347,8 +349,8 @@ fn fuzz73_multiline_crlf_file_and_multiline_diverge() {
         "WAIT FOR CURSOR",
     ] {
         assert!(
-            !multi_lines.iter().any(|l| l == bare),
-            "multiline kept bare {bare}: {multi_lines:?}"
+            multi_lines.iter().any(|l| l == bare),
+            "multiline dropped bare {bare}: {multi_lines:?}"
         );
     }
     // `DELAY : -3\r` still parses (int.Parse trims `\r`).
@@ -356,10 +358,10 @@ fn fuzz73_multiline_crlf_file_and_multiline_diverge() {
         multi_lines.contains(&"DELAY : -3".to_string()),
         "{multi_lines:?}"
     );
-    // `appear\r` != `appear` -> Exists=false -> disappear; the missing
-    // `array[3]` tail leaves the specified try{} defaults (ms=0, regex=0).
+    // `appear\r` reads as the appear mode (padding-trimmed); the
+    // missing `array[3]` tail leaves the try{} defaults (ms=0, regex=0).
     assert!(
-        multi_lines.contains(&"WAIT FOR : t : disappear : 0 : 0".to_string()),
+        multi_lines.contains(&"WAIT FOR : t : appear : 0 : 0".to_string()),
         "{multi_lines:?}"
     );
     // Payloads retain the trailing `\r` verbatim.
@@ -758,8 +760,9 @@ fn fuzz77_coord_prefixes_per_line_aggregates() {
 // 78 — separator battery (proposal 78) + paste entry.
 // ---------------------------------------------------------------------------
 
-/// Exact `" : "` splitting: double/missing/tab/NBSP/fullwidth
-/// separators all yield unknown lines; `"GOTO :"` strips the trailing
+/// Exact `" : "` splitting: missing/tab/NBSP/fullwidth separators
+/// yield unknown lines (extra padding around the keyword itself
+/// parses); `"GOTO :"` strips the trailing
 /// `" :"` -> bare GOTO -> array[1] abort while `"GOTO : "` keeps an
 /// empty label field -> PARSE. Exotic-whitespace-only lines are skipped
 /// by `trim().is_empty()`; embedded NUL/VT/FF survive into fields.
@@ -770,30 +773,31 @@ fn fuzz78_separators_per_line() {
     assert_line_outcomes(
         "78-fuzz-separators.mcr",
         &[
-            Outcome::Skip,              // "DELAY  :  5" double space
-            Outcome::Skip,              // "DELAY\t:\t5" tabs
-            Outcome::Skip,              // "DELAY :5"
-            Outcome::Skip,              // "DELAY: 5"
-            Outcome::Skip,              // "DELAY :: 5"
-            Outcome::Skip,              // "DELAY\u{a0}:\u{a0}5" NBSP
-            Outcome::Skip,              // "DELAY：：5" fullwidth colon
-            Outcome::Err,               // "GOTO :" -> strip -> bare GOTO
-            Outcome::Ok(&["GOTO : "]),  // "GOTO : " -> empty label ""
-            Outcome::Ok(&["GOTO :  "]), // "GOTO :  " -> label " "
-            Outcome::Skip,              // "X : Y : :" unknown keyword
-            Outcome::Skip,              // "ENDIF :"
-            Outcome::Skip,              // "ENDIF ::"
-            Outcome::Skip,              // "PASTE :"
-            Outcome::Skip,              // "PASTE : "
-            Outcome::Skip,              // "ENDIF : "
-            Outcome::Skip,              // " : x" empty fields[0]
-            Outcome::Skip,              // " :"
-            Outcome::Skip,              // " : "
-            Outcome::Skip,              // " :  " (trims to ":" — still a line)
-            Outcome::Skip,              // " : : "
-            Outcome::Skip,              // " : : :"
-            Outcome::Skip,              // " Mouse : ..." leading space -> no match
-            Outcome::Skip,              // "\tDELAY : 5" leading tab -> no match
+            Outcome::Ok(&["DELAY : 5"]), // "DELAY  :  5" keyword padding
+            Outcome::Skip,               // "DELAY\t:\t5" tabs
+            Outcome::Skip,               // "DELAY :5"
+            Outcome::Skip,               // "DELAY: 5"
+            Outcome::Skip,               // "DELAY :: 5"
+            Outcome::Skip,               // "DELAY\u{a0}:\u{a0}5" NBSP
+            Outcome::Skip,               // "DELAY：：5" fullwidth colon
+            Outcome::Err,                // "GOTO :" -> strip -> bare GOTO
+            Outcome::Ok(&["GOTO : "]),   // "GOTO : " -> empty label ""
+            Outcome::Ok(&["GOTO :  "]),  // "GOTO :  " -> label " "
+            Outcome::Skip,               // "X : Y : :" unknown keyword
+            Outcome::Skip,               // "ENDIF :"
+            Outcome::Skip,               // "ENDIF ::"
+            Outcome::Skip,               // "PASTE :"
+            Outcome::Skip,               // "PASTE : "
+            Outcome::Skip,               // "ENDIF : "
+            Outcome::Skip,               // " : x" empty fields[0]
+            Outcome::Skip,               // " :"
+            Outcome::Skip,               // " : "
+            Outcome::Skip,               // " :  " (trims to ":" — still a line)
+            Outcome::Skip,               // " : : "
+            Outcome::Skip,               // " : : :"
+            // " Mouse : ..." / "\tDELAY : 5": keyword padding parses.
+            Outcome::Ok(&["Mouse : 1 : 2 : Click : 0 : 0 : 0"]),
+            Outcome::Ok(&["DELAY : 5"]),
             // "  5 : Mouse : ..." -> delay prefix TryParse trims ->
             // DELAY : 5 + Mouse.
             Outcome::Ok(&["DELAY : 5", "Mouse : 1 : 2 : Click : 0 : 0 : 0"]),
@@ -804,24 +808,24 @@ fn fuzz78_separators_per_line() {
             Outcome::Blank,                        // "\u{85}"
             Outcome::Blank,                        // "\u{2028}"
             Outcome::Blank,                        // "\u{2029}"
-            Outcome::Ok(&["DELAY : 5"]),           // "DELAY : 5\0" trailing NUL tolerated (TrailingZeros)
-            Outcome::Skip,                         // "DELAY\0 : 5" NUL inside keyword
+            Outcome::Ok(&["DELAY : 5"]), // "DELAY : 5\0" trailing NUL tolerated (TrailingZeros)
+            Outcome::Skip,               // "DELAY\0 : 5" NUL inside keyword
             Outcome::Ok(&["TYPE TEXT : a\u{b}b"]), // VT survives in payload
             Outcome::Ok(&["TYPE TEXT : a\u{c}b"]), // FF survives in payload
-            Outcome::Blank,                        // "\u{b}"
-            Outcome::Blank,                        // "\u{c}"
-            Outcome::Skip,                         // "WAIT FOR CURSOR : x" fields[0] mismatch
-            Outcome::Skip,                         // "WAIT FOR CURSOR :"
-            Outcome::Ok(&["DELAY : 5"]),           // "DELAY : 5 :" trailing " :" strip
+            Outcome::Blank,              // "\u{b}"
+            Outcome::Blank,              // "\u{c}"
+            Outcome::Skip,               // "WAIT FOR CURSOR : x" fields[0] mismatch
+            Outcome::Skip,               // "WAIT FOR CURSOR :"
+            Outcome::Ok(&["DELAY : 5"]), // "DELAY : 5 :" trailing " :" strip
             Outcome::Err,                // "DELAY : 5 : :" -> int.Parse("5 :")
             Outcome::Err,                // "DELAY : 5 :  :  " -> int.Parse(" ")
         ],
     );
 }
 
-/// PASTE entry (`parse_command_string_auto` on `line.trim()`): leading
-/// whitespace IS trimmed so `" Mouse : ..."`/`"\tDELAY : 5"` parse,
-/// while the file entry skips them. `"GOTO : "` trims to `"GOTO :"` ->
+/// PASTE entry (`parse_command_string_auto` on `line.trim()`):
+/// `" Mouse : ..."`/`"\tDELAY : 5"` parse, as they now do on the
+/// file entry too. `"GOTO : "` trims to `"GOTO :"` ->
 /// trailing-`" :"` strip -> bare GOTO -> abort (the file entry's
 /// untrimmed `"GOTO : "` keeps an empty label and PARSES — asymmetry).
 /// No `<int> : ` delay prefix on this path: `"  5 : Mouse : ..."` trims
@@ -929,18 +933,17 @@ fn fuzz80_keywords_bare_and_offsets() {
             Err(_) => abort += 1,
         }
     }
-    // 26 lines produce >=1 command, 22 skip (unknown/bare-suffix),
+    // 33 lines produce >=1 command, 15 skip (unknown/bare-colon-suffix),
     // 17 abort (LABEL/COMMENT Substring OOR + bare field keywords).
-    assert_eq!((parse, skip, abort), (26, 22, 17));
+    assert_eq!((parse, skip, abort), (33, 15, 17));
 
     // Index map (0-based `ls`): lines 1-25 are the bare/suffix matrix,
     // 26-36 LABEL offsets, 37-46 COMMENT offsets, 47-53 delay-prefix
     // forms, 54-65 bare field keywords (all abort).
-    // Bare keywords with ANY suffix/colon parse to nothing — the bare
-    // match precedes the `" :"` strip.
-    for i in [
-        1usize, 2, 3, 4, 5, 6, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-    ] {
+    // Bare keywords with a colon/word suffix parse to nothing — the
+    // bare match precedes the `" :"` strip. (Padding/case variants
+    // at 1, 2, 5, 8, 13, 16, 24 parse; see the counts above.)
+    for i in [3usize, 4, 6, 9, 10, 11, 14, 15, 17, 18, 19, 20, 21, 22, 23] {
         assert!(
             mcr::parse_commands(&ls[i]).unwrap().is_empty(),
             "80:{} {:?} should skip",
