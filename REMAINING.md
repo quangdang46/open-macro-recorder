@@ -7,6 +7,21 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  91b24975, targeted green `-j1` flock on merged head:
+  engine command_parsers 21/0, ui launcher_row_ 2/0 Xvfb;
+  both fail-first): WAIT FOR / WAIT FOR PROCESS mode word
+  matched exactly, so hand-authored `Appear`/`APPEAR`/padded
+  ` appear ` silently became a disappear wait and re-saved
+  that way; mode now matches ASCII-case-insensitively with
+  padding trimmed (incl. colon-merged spelling), unknown
+  modes keep the disappear fallback. Launcher row
+  enable-checkbox announced only "Enable <hotkey>", so
+  unbound/duplicate-chord rows were indistinguishable
+  ("Enable None" xN); label now carries the macro path.
+  Residuals: ui dialogs_edit1 parse_wait_tail mirror still
+  exact-match, real AT and Windows/macOS/desktop DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   1eff57f9, targeted green `-j1` flock on merged head:
   engine degenerate/find_pixel/cursor_park 30/0, ui
   fresh_if_clipboard/if_clip/fresh-insert 8/0 Xvfb; both
