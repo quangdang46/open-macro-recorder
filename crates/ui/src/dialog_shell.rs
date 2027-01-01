@@ -13743,6 +13743,57 @@ mod tests {
         );
     }
 
+    /// The multiline TextBox scrollbar (RUN CSHARP code editor, the
+    /// only `show-scrollbar` user) must behave like the other
+    /// hand-rolled bars (command list / launcher / combo dropdown):
+    /// pressing the thumb starts a drag WITHOUT moving the scroll
+    /// position, dragging clamps to [0, max-scroll], and pressing
+    /// the track above/below the thumb pages toward the press
+    /// (hold-to-repeat, stopping when the thumb reaches the press
+    /// point). The old handler recomputed `scroll-pos` from the
+    /// grab offset on mouse-down — `(mouse-y - grab) / travel *
+    /// max-scroll` with `grab = mouse-y - thumb.y` is `thumb.y /
+    /// travel * max-scroll`, i.e. the current scroll plus
+    /// `max-scroll / travel` — so merely pressing the thumb jumped
+    /// the code by that much (tens of px on a long file), a track
+    /// press did the same jump instead of paging, and dragging
+    /// past either end left `scroll-pos` unclamped (negative values
+    /// pushed the text down out of the field).
+    #[test]
+    fn multiline_textbox_scrollbar_pages_and_clamps_drag() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let src = std::fs::read_to_string(ui.join("edit_dialog_base.slint")).unwrap();
+        // Scope to DlgEdit so ComboScrollBar's page zones (later in
+        // the file) cannot satisfy these pins.
+        let dlg = src
+            .split("export component DlgEdit")
+            .nth(1)
+            .unwrap()
+            .split("export component DlgCheckBox")
+            .next()
+            .unwrap();
+        for needle in [
+            // Track press pages toward the press, hold-to-repeat.
+            "sb-page-step",
+            "sb-page-action",
+            // Drag is clamped at both ends.
+            "Math.max(0px, Math.min(parent.max-scroll,",
+        ] {
+            assert!(
+                dlg.contains(needle),
+                "DlgEdit scrollbar missing {needle:?}: track press \
+                 must page and thumb drag must clamp"
+            );
+        }
+        // The unclamped recompute-on-press formula must be gone:
+        // pressing the thumb must not move the scroll position.
+        assert!(
+            !dlg.contains("root.scroll-pos = (self.mouse-y - root.sb-grab)"),
+            "DlgEdit scrollbar still recomputes scroll-pos from the \
+             grab offset on press, jumping the text on thumb press"
+        );
+    }
+
     /// Text-field editing affordances of the native edit control that
     /// the underlying text input does not provide on its own: the
     /// right-click / Shift+F10 / Menu-key context menu (Undo, Cut,

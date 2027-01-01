@@ -867,9 +867,61 @@ export component DlgEdit inherits Rectangle {
             0px, probe.height - view);
         property <length> scroll-y: Math.max(0px,
             Math.min(root.scroll-pos, max-scroll));
-        property <length> thumb-h: Math.min(
-            view, view * view / Math.max(probe.height, view));
-        property <length> travel: view - 4px - thumb-h;
+        // Proportional thumb with a usable minimum, capped so the
+        // travel never goes negative when the content only just
+        // overflows (a negative travel inverted the drag).
+        property <length> thumb-h: Math.max(4px, Math.min(
+            view - 4px,
+            Math.max(16px, view * view / Math.max(probe.height, view))));
+        property <length> travel: Math.max(0px, view - 4px - thumb-h);
+        property <length> thumb-y: 1px + scroll-y
+            / Math.max(max-scroll, 1px) * travel;
+
+        // Track page zones, like the command-list/launcher/combo
+        // bars: pressing above/below the thumb pages toward the
+        // press (a viewport minus one line), hold-to-repeat after
+        // 200ms then every 50ms while held inside the bar, and the
+        // repeat stops once the thumb reaches the press point.
+        // -1 page-up, 1 page-down, 0 = not held.
+        property <int> sb-page-action: 0;
+        property <bool> sb-page-inside: false;
+        property <bool> sb-page-live: false;
+        property <length> sb-page-press-y: 0px;
+        function sb-page-step() {
+            if (!root.enabled || self.max-scroll <= 0px) { return; }
+            if (self.sb-page-action == -1
+                    && self.sb-page-press-y < self.thumb-y) {
+                root.scroll-pos = Math.max(0px,
+                    self.scroll-y - Math.max(14px, self.view - 14px));
+            } else if (self.sb-page-action == 1
+                    && self.sb-page-press-y
+                        > self.thumb-y + self.thumb-h) {
+                root.scroll-pos = Math.min(self.max-scroll,
+                    self.scroll-y + Math.max(14px, self.view - 14px));
+            }
+        }
+        function sb-page-arm(action: int, press-y: length) {
+            self.sb-page-action = action;
+            self.sb-page-inside = true;
+            self.sb-page-live = false;
+            self.sb-page-press-y = press-y;
+            self.sb-page-step();
+        }
+        sb-page-delay := Timer {
+            interval: 200ms;
+            running: parent.sb-page-action != 0
+                && parent.sb-page-inside && !parent.sb-page-live;
+            triggered => {
+                parent.sb-page-live = true;
+                parent.sb-page-step();
+            }
+        }
+        sb-page-timer := Timer {
+            interval: 50ms;
+            running: parent.sb-page-action != 0
+                && parent.sb-page-inside && parent.sb-page-live;
+            triggered => { parent.sb-page-step(); }
+        }
 
         // Screen-reader scroll position: slider semantics (no
         // scrollbar role in Slint) — percent scrolled,
@@ -905,7 +957,7 @@ export component DlgEdit inherits Rectangle {
 
         thumb := Rectangle {
             x: 1px;
-            y: 1px + parent.scroll-y / Math.max(parent.max-scroll, 1px) * parent.travel;
+            y: parent.thumb-y;
             width: 13px;
             height: parent.thumb-h;
             background: root.high-contrast ? root.hc-face : (parent.max-scroll > 0px ? #c8c8c8 : #e4e4e4);
@@ -928,16 +980,38 @@ export component DlgEdit inherits Rectangle {
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down
                     && ev.button == PointerEventButton.left) {
-                    root.sb-drag = true;
-                    root.sb-grab = self.mouse-y - thumb.y;
-                    root.scroll-pos = (self.mouse-y - root.sb-grab)
-                        / parent.travel * parent.max-scroll;
-                } else if (ev.kind == PointerEventKind.move && root.sb-drag) {
-                    root.scroll-pos = (self.mouse-y - root.sb-grab)
-                        / parent.travel * parent.max-scroll;
-                } else if (ev.kind == PointerEventKind.up
-                           && ev.button == PointerEventButton.left) {
+                    if (self.mouse-y < thumb.y) {
+                        parent.sb-page-arm(-1, self.mouse-y);
+                    } else if (self.mouse-y
+                            > thumb.y + parent.thumb-h) {
+                        parent.sb-page-arm(1, self.mouse-y);
+                    } else {
+                        // Pressing the thumb only starts the drag;
+                        // it must not move the scroll position.
+                        root.sb-drag = true;
+                        root.sb-grab = self.mouse-y - thumb.y;
+                    }
+                } else if (ev.kind == PointerEventKind.move
+                        && root.sb-drag) {
+                    // Thumb top sits at 1px + scroll fraction *
+                    // travel, so invert that (grab included) and
+                    // clamp: dragging past either end must not
+                    // leave scroll-pos outside [0, max-scroll].
+                    root.scroll-pos = Math.max(0px, Math.min(parent.max-scroll,
+                        (self.mouse-y - 1px - root.sb-grab)
+                            / Math.max(parent.travel, 1px)
+                            * parent.max-scroll));
+                } else if (ev.kind == PointerEventKind.move
+                        && parent.sb-page-action != 0) {
+                    parent.sb-page-inside = self.mouse-x >= 0px
+                        && self.mouse-x < self.width
+                        && self.mouse-y >= 0px
+                        && self.mouse-y < self.height;
+                } else if ((ev.kind == PointerEventKind.up
+                            && ev.button == PointerEventButton.left)
+                        || ev.kind == PointerEventKind.cancel) {
                     root.sb-drag = false;
+                    parent.sb-page-action = 0;
                 }
             }
         }
