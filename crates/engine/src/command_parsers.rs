@@ -308,6 +308,91 @@ fn hand_authored_coord_y<'a>(ys: &'a str, prefixes: &[char]) -> &'a str {
     }
 }
 
+/// The `describe()` detail columns of a mouse command, as shown in
+/// the command list: `<Event> : X = <x> : Y = <y>` (or `Rel X/Y`,
+/// `Offset X/Y`), and `<Event> : Wheel: <delta>` for wheel events.
+/// A hand-authored line copying those columns used to abort the
+/// whole load (`int.Parse` on the event name, after the blind
+/// `C`-prefix drop turned `Click` into `lick`). No canonical line
+/// can match: its X field is numeric or `R`/`C`-prefixed numeric,
+/// never an event name followed by an `X =` column. Returns `None`
+/// for anything else, leaving the canonical parse (and its errors)
+/// exactly as before.
+fn parse_mouse_describe_columns(fields: &[&str]) -> Option<Result<MouseCommand, String>> {
+    const EVENTS: [&str; 11] = [
+        "LeftButtonDown",
+        "LeftButtonUp",
+        "Move",
+        "Wheel",
+        "HorizontalWheel",
+        "RightButtonDown",
+        "RightButtonUp",
+        "MiddleButtonDown",
+        "MiddleButtonUp",
+        "Click",
+        "RightClick",
+    ];
+    let event_name = fields.get(1)?.trim();
+    if !EVENTS.iter().any(|e| event_name.eq_ignore_ascii_case(e)) {
+        return None;
+    }
+    let detail = fields.get(2)?.trim();
+    // One detail column: `<label> = <int>` for coordinates,
+    // `<Event>: <int>` for the wheel delta.
+    fn column<'a>(text: &'a str, labels: &[&str]) -> Option<(usize, &'a str)> {
+        for (i, label) in labels.iter().enumerate() {
+            if text
+                .get(..label.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(label))
+            {
+                if let Some(value) = text[label.len()..].trim_start().strip_prefix('=') {
+                    return Some((i, value.trim()));
+                }
+            }
+        }
+        None
+    }
+    let event = MouseEventCodes::from_event_name(event_name).ok()?;
+    if matches!(
+        event,
+        MouseEventCodes::Wheel | MouseEventCodes::HorizontalWheel
+    ) {
+        let (name, delta) = detail.split_once(':')?;
+        if !name.trim().eq_ignore_ascii_case(event_name) {
+            return None;
+        }
+        return Some(parse_int(delta.trim()).map(|wheel_delta| MouseCommand {
+            mouse_x: 0,
+            mouse_y: 0,
+            mouse_event_code: event,
+            wheel_delta,
+            use_current_position_ignore_xy: false,
+            coordinates_mode: CoordinatesMode::Absolute,
+            randomize_coordinates_by: 0,
+        }));
+    }
+    let (mode, x) = column(detail, &["X", "Rel X", "Offset X"])?;
+    let (y_mode, y) = column(fields.get(3)?.trim(), &["Y", "Rel Y", "Offset Y"])?;
+    if mode != y_mode {
+        return None;
+    }
+    Some((|| {
+        Ok(MouseCommand {
+            mouse_x: parse_int(x)?,
+            mouse_y: parse_int(y)?,
+            mouse_event_code: event,
+            wheel_delta: 0,
+            use_current_position_ignore_xy: false,
+            coordinates_mode: match mode {
+                1 => CoordinatesMode::RelativeToForegroundWnd,
+                2 => CoordinatesMode::RelativeToCurrentMousePosition,
+                _ => CoordinatesMode::Absolute,
+            },
+            randomize_coordinates_by: 0,
+        })
+    })())
+}
+
 /// `Mouse : X : Y : Event : WheelDelta : useCurXY : randCoords`.
 ///
 /// C# (`MacroCommand.CreateFromCommandString`, reference
@@ -326,6 +411,9 @@ fn hand_authored_coord_y<'a>(ys: &'a str, prefixes: &[char]) -> &'a str {
 /// still loads as 0, as it did when the field was ignored entirely.
 /// `useCurXY`/`randCoords` keep the `array.Length > n` guards.
 fn parse_mouse(fields: &[&str]) -> Result<MouseCommand, String> {
+    if let Some(describe) = parse_mouse_describe_columns(fields) {
+        return describe;
+    }
     let xs = field(fields, 1)?;
     let ys = field(fields, 2)?;
     // `xs.StartsWith("R")`/`("C")` is culture-sensitive (CurrentCulture):
@@ -433,10 +521,35 @@ impl CommandParser for InputParser {
                     })
                 }
                 "Mouse" => mcr::shared_command(parse_mouse(&fields)?),
-                "Keyboard" => mcr::shared_command(KeyboardCommand {
-                    key_code: key_code_strict(field(&fields, 1)?)?,
-                    key_event_type: KeyboardEventType::from_event_name(field(&fields, 2)?),
-                }),
+                "Keyboard" => {
+                    // The command list shows the detail columns
+                    // event-first with the key quoted (`KEYBOARD |
+                    // KeyDown | "A"`), the reverse of the file
+                    // line. Copying that form loaded silently as
+                    // key 0 / KeyUp — a no-op — because `KeyDown`
+                    // is no key name and `"A"` is no event name.
+                    // No canonical line can match: its key field
+                    // is never an event name with a quoted or
+                    // known key after it.
+                    let first = field(&fields, 1)?.trim();
+                    let second = field(&fields, 2)?.trim();
+                    let quoted_key = second.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+                    if ["KeyDown", "KeyUp", "KeyPress"]
+                        .iter()
+                        .any(|e| first.eq_ignore_ascii_case(e))
+                        && (quoted_key.is_some() || vk_by_key_name(second) != 0)
+                    {
+                        mcr::shared_command(KeyboardCommand {
+                            key_code: key_code_strict(quoted_key.unwrap_or(second))?,
+                            key_event_type: KeyboardEventType::from_event_name(first),
+                        })
+                    } else {
+                        mcr::shared_command(KeyboardCommand {
+                            key_code: key_code_strict(field(&fields, 1)?)?,
+                            key_event_type: KeyboardEventType::from_event_name(field(&fields, 2)?),
+                        })
+                    }
+                }
                 // `TYPE TEXT : <escaped>` is a single-text-field
                 // command: re-join the tail like TYPE DATE below, so
                 // authored text containing the raw `" : "` separator
@@ -1086,6 +1199,57 @@ mod tests {
         ];
         for (line, canonical) in cases {
             let commands = crate::mcr::parse_commands(line).unwrap();
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
+        }
+    }
+
+    #[test]
+    fn describe_detail_columns_of_input_commands_load() {
+        // MOUSE and KEYBOARD are the two commands whose
+        // `describe()` detail columns are event-first, unlike
+        // their file lines: the list shows `MOUSE | Click |
+        // X = 10 | Y = 20` and `KEYBOARD | KeyDown | "A"`, while
+        // the file writes `Mouse : 10 : 20 : Click ...` and
+        // `Keyboard : A : KeyDown`. A hand-authored line copying
+        // the displayed columns aborted the whole load for MOUSE
+        // (`int.Parse("Click")`) and silently loaded as key 0 /
+        // KeyUp — a no-op — for KEYBOARD. The displayed forms
+        // load as the same commands and re-save canonically;
+        // canonical lines are untouched (no key is named
+        // KeyDown/KeyUp/KeyPress, and no canonical mouse X field
+        // is an event name followed by an `X =` column).
+        let cases = [
+            (
+                "MOUSE : Click : X = 10 : Y = 20",
+                "Mouse : 10 : 20 : Click : 0 : 0 : 0",
+            ),
+            (
+                "MOUSE : Move : Rel X = -5 : Rel Y = 7",
+                "Mouse : R-5 : R7 : Move : 0 : 0 : 0",
+            ),
+            (
+                "MOUSE : LeftButtonDown : Offset X = 3 : Offset Y = -4",
+                "Mouse : C3 : C-4 : LeftButtonDown : 0 : 0 : 0",
+            ),
+            (
+                "MOUSE : Wheel : Wheel: -120",
+                "Mouse : 0 : 0 : Wheel : -120 : 0 : 0",
+            ),
+            (
+                "MOUSE : HorizontalWheel : HorizontalWheel: 120 : ",
+                "Mouse : 0 : 0 : HorizontalWheel : 120 : 0 : 0",
+            ),
+            ("KEYBOARD : KeyDown : \"A\"", "Keyboard : A : KeyDown"),
+            (
+                "KEYBOARD : KeyUp : \"Enter\" : ",
+                "Keyboard : Enter : KeyUp",
+            ),
+            ("keyboard : keypress : \"F5\"", "Keyboard : F5 : KeyPress"),
+        ];
+        for (line, canonical) in cases {
+            let commands =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
             assert_eq!(commands.len(), 1, "{line}");
             assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
         }
