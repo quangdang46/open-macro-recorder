@@ -867,33 +867,45 @@ export component DlgEdit inherits Rectangle {
             0px, probe.height - view);
         property <length> scroll-y: Math.max(0px,
             Math.min(root.scroll-pos, max-scroll));
+        // Win32 arrow buttons at both ends (ScrollBars.Vertical),
+        // like the command-list/launcher/combo bars; the thumb and
+        // track page zones live between them.
+        property <length> arrow-h: 17px;
+        property <length> track-h: Math.max(
+            0px, view - self.arrow-h * 2 - 2px);
         // Proportional thumb with a usable minimum, capped so the
         // travel never goes negative when the content only just
         // overflows (a negative travel inverted the drag).
-        property <length> thumb-h: Math.max(4px, Math.min(
-            view - 4px,
-            Math.max(16px, view * view / Math.max(probe.height, view))));
-        property <length> travel: Math.max(0px, view - 4px - thumb-h);
-        property <length> thumb-y: 1px + scroll-y
+        property <length> thumb-h: Math.min(self.track-h, Math.max(
+            16px, self.track-h * view / Math.max(probe.height, view)));
+        property <length> travel: Math.max(0px, self.track-h - thumb-h);
+        property <length> thumb-y: self.arrow-h + 1px + scroll-y
             / Math.max(max-scroll, 1px) * travel;
 
-        // Track page zones, like the command-list/launcher/combo
-        // bars: pressing above/below the thumb pages toward the
-        // press (a viewport minus one line), hold-to-repeat after
-        // 200ms then every 50ms while held inside the bar, and the
-        // repeat stops once the thumb reaches the press point.
-        // -1 page-up, 1 page-down, 0 = not held.
+        // Arrow line steps and track page zones, like the
+        // command-list/launcher/combo bars: an arrow press steps
+        // one line, pressing the track above/below the thumb pages
+        // toward the press (a viewport minus one line), both
+        // hold-to-repeat after 200ms then every 50ms while held
+        // inside the pressed zone, and paging stops once the thumb
+        // reaches the press point. -2 page-up, -1 line-up,
+        // 1 line-down, 2 page-down, 0 = not held.
         property <int> sb-page-action: 0;
         property <bool> sb-page-inside: false;
         property <bool> sb-page-live: false;
         property <length> sb-page-press-y: 0px;
         function sb-page-step() {
             if (!root.enabled || self.max-scroll <= 0px) { return; }
-            if (self.sb-page-action == -1
+            if (self.sb-page-action == -1) {
+                root.scroll-pos = Math.max(0px, self.scroll-y - 14px);
+            } else if (self.sb-page-action == 1) {
+                root.scroll-pos = Math.min(self.max-scroll,
+                    self.scroll-y + 14px);
+            } else if (self.sb-page-action == -2
                     && self.sb-page-press-y < self.thumb-y) {
                 root.scroll-pos = Math.max(0px,
                     self.scroll-y - Math.max(14px, self.view - 14px));
-            } else if (self.sb-page-action == 1
+            } else if (self.sb-page-action == 2
                     && self.sb-page-press-y
                         > self.thumb-y + self.thumb-h) {
                 root.scroll-pos = Math.min(self.max-scroll,
@@ -925,7 +937,7 @@ export component DlgEdit inherits Rectangle {
 
         // Screen-reader scroll position: slider semantics (no
         // scrollbar role in Slint) — percent scrolled,
-        // increment/decrement = one wheel notch (3 lines).
+        // increment/decrement = one arrow line-scroll.
         accessible-role: slider;
         accessible-label: root.field-label + " scroll position";
         accessible-orientation: Orientation.vertical;
@@ -935,17 +947,17 @@ export component DlgEdit inherits Rectangle {
         accessible-value-minimum: 0;
         accessible-value-maximum: 100;
         accessible-value-step: self.max-scroll > 0px
-            ? 42px / self.max-scroll * 100 : 0;
+            ? 14px / self.max-scroll * 100 : 0;
         accessible-enabled: root.enabled && self.max-scroll > 0px;
         accessible-action-increment => {
             if (root.enabled && self.max-scroll > 0px) {
                 root.scroll-pos = Math.min(self.max-scroll,
-                    self.scroll-y + 42px);
+                    self.scroll-y + 14px);
             }
         }
         accessible-action-decrement => {
             if (root.enabled && self.max-scroll > 0px) {
-                root.scroll-pos = Math.max(0px, self.scroll-y - 42px);
+                root.scroll-pos = Math.max(0px, self.scroll-y - 14px);
             }
         }
         accessible-action-set-value(v) => {
@@ -981,10 +993,10 @@ export component DlgEdit inherits Rectangle {
                 if (ev.kind == PointerEventKind.down
                     && ev.button == PointerEventButton.left) {
                     if (self.mouse-y < thumb.y) {
-                        parent.sb-page-arm(-1, self.mouse-y);
+                        sb.sb-page-arm(-2, self.mouse-y);
                     } else if (self.mouse-y
                             > thumb.y + parent.thumb-h) {
-                        parent.sb-page-arm(1, self.mouse-y);
+                        sb.sb-page-arm(2, self.mouse-y);
                     } else {
                         // Pressing the thumb only starts the drag;
                         // it must not move the scroll position.
@@ -993,25 +1005,134 @@ export component DlgEdit inherits Rectangle {
                     }
                 } else if (ev.kind == PointerEventKind.move
                         && root.sb-drag) {
-                    // Thumb top sits at 1px + scroll fraction *
-                    // travel, so invert that (grab included) and
-                    // clamp: dragging past either end must not
-                    // leave scroll-pos outside [0, max-scroll].
+                    // Thumb top sits at arrow-h + 1px + scroll
+                    // fraction * travel, so invert that (grab
+                    // included) and clamp: dragging past either
+                    // end must not leave scroll-pos outside
+                    // [0, max-scroll].
                     root.scroll-pos = Math.max(0px, Math.min(parent.max-scroll,
-                        (self.mouse-y - 1px - root.sb-grab)
+                        (self.mouse-y - parent.arrow-h - 1px
+                            - root.sb-grab)
                             / Math.max(parent.travel, 1px)
                             * parent.max-scroll));
                 } else if (ev.kind == PointerEventKind.move
                         && parent.sb-page-action != 0) {
+                    // Page repeat pauses outside the track zone
+                    // (the arrows included), like the other bars'
+                    // separate page-zone TouchAreas.
                     parent.sb-page-inside = self.mouse-x >= 0px
                         && self.mouse-x < self.width
-                        && self.mouse-y >= 0px
-                        && self.mouse-y < self.height;
+                        && self.mouse-y >= parent.arrow-h
+                        && self.mouse-y < self.height - parent.arrow-h;
                 } else if ((ev.kind == PointerEventKind.up
                             && ev.button == PointerEventButton.left)
                         || ev.kind == PointerEventKind.cancel) {
                     root.sb-drag = false;
                     parent.sb-page-action = 0;
+                }
+            }
+        }
+
+        // Arrow buttons — Win32 scrollbar line-scroll (one 14px
+        // line), drawn over the track TouchArea. Glyph grayed
+        // while the content fits, like the other bars; at the
+        // scroll ends the press simply clamps (the themed arrow
+        // does not disable at an end).
+        sb-arrow-up := Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.arrow-h;
+            background: root.high-contrast ? root.hc-face : (root.enabled && sb.max-scroll > 0px && up-ta.has-hover ? #e4e4e4 : #fefefe);
+            border-width: 1px;
+            border-color: root.high-contrast ? root.hc-border : #a4a4a4;
+            Path {
+                x: 4px;
+                y: 6px;
+                width: 7px;
+                height: 5px;
+                fill: root.high-contrast ? root.hc-window-text : (sb.max-scroll > 0px ? #404040 : #a0a0a0);
+                MoveTo { x: 0; y: 5; }
+                LineTo { x: 3.5; y: 0; }
+                LineTo { x: 7; y: 5; }
+                LineTo { x: 0; y: 5; }
+            }
+            up-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                enabled: root.enabled && sb.max-scroll > 0px;
+                // Wheel over the arrow scrolls the text too.
+                scroll-event(event) => {
+                    if (!ti.has-focus || event.modifiers.shift
+                        || event.modifiers.alt) {
+                        return reject;
+                    }
+                    root.textbox-wheel-scroll(event.delta-y) ? accept : reject
+                }
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down
+                            && ev.button == PointerEventButton.left) {
+                        sb.sb-page-arm(-1, self.mouse-y);
+                    } else if (ev.kind == PointerEventKind.move
+                            && sb.sb-page-action == -1) {
+                        sb.sb-page-inside = self.mouse-x >= 0px
+                            && self.mouse-x < self.width
+                            && self.mouse-y >= 0px
+                            && self.mouse-y < self.height;
+                    } else if ((ev.kind == PointerEventKind.up
+                                && ev.button == PointerEventButton.left)
+                            || ev.kind == PointerEventKind.cancel) {
+                        sb.sb-page-action = 0;
+                    }
+                }
+            }
+        }
+        sb-arrow-down := Rectangle {
+            x: 0px;
+            y: parent.height - parent.arrow-h;
+            width: parent.width;
+            height: parent.arrow-h;
+            background: root.high-contrast ? root.hc-face : (root.enabled && sb.max-scroll > 0px && down-ta.has-hover ? #e4e4e4 : #fefefe);
+            border-width: 1px;
+            border-color: root.high-contrast ? root.hc-border : #a4a4a4;
+            Path {
+                x: 4px;
+                y: 6px;
+                width: 7px;
+                height: 5px;
+                fill: root.high-contrast ? root.hc-window-text : (sb.max-scroll > 0px ? #404040 : #a0a0a0);
+                MoveTo { x: 0; y: 0; }
+                LineTo { x: 3.5; y: 5; }
+                LineTo { x: 7; y: 0; }
+                LineTo { x: 0; y: 0; }
+            }
+            down-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                enabled: root.enabled && sb.max-scroll > 0px;
+                scroll-event(event) => {
+                    if (!ti.has-focus || event.modifiers.shift
+                        || event.modifiers.alt) {
+                        return reject;
+                    }
+                    root.textbox-wheel-scroll(event.delta-y) ? accept : reject
+                }
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down
+                            && ev.button == PointerEventButton.left) {
+                        sb.sb-page-arm(1, sb.height
+                            - sb.arrow-h + self.mouse-y);
+                    } else if (ev.kind == PointerEventKind.move
+                            && sb.sb-page-action == 1) {
+                        sb.sb-page-inside = self.mouse-x >= 0px
+                            && self.mouse-x < self.width
+                            && self.mouse-y >= 0px
+                            && self.mouse-y < self.height;
+                    } else if ((ev.kind == PointerEventKind.up
+                                && ev.button == PointerEventButton.left)
+                            || ev.kind == PointerEventKind.cancel) {
+                        sb.sb-page-action = 0;
+                    }
                 }
             }
         }
