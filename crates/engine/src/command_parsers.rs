@@ -2665,6 +2665,30 @@ mod tests {
                 "MOVE WINDOW : Notepad : -5 : -6 : 0 : 0",
                 "MOVE WINDOW : Notepad : 0 : 0 : -5 : -6 : 0 : 0",
             ),
+            // A caption itself containing `" : "` splits the
+            // copied columns into extra fields: the seven-field
+            // shape shifted the rect into the flag/state slots
+            // and aborted on the missing rect tail, and the
+            // eight-field shape aborted on the caption segment
+            // read as the state. Neither has a valid canonical
+            // reading, so the caption re-joins before the rect.
+            (
+                "MOVE WINDOW : Settings : General : 10 : 20 : 800 : 600",
+                "MOVE WINDOW : Settings :: General : 0 : 0 : 10 : 20 : 800 : 600",
+            ),
+            (
+                "MOVE WINDOW : a : b : c : -5 : -6 : 0 : 0",
+                "MOVE WINDOW : a :: b :: c : 0 : 0 : -5 : -6 : 0 : 0",
+            ),
+            // A canonical line whose flag field is garbage
+            // still loads positionally (flag off) instead of
+            // being re-read as a separator-bearing caption:
+            // the rescue only fires when the canonical parse
+            // itself fails.
+            (
+                "MOVE WINDOW : Notepad : x : 1 : 10 : 20 : 800 : 600",
+                "MOVE WINDOW : Notepad : 0 : 1 : 10 : 20 : 800 : 600",
+            ),
             (
                 "WAIT FOR PROCESS : notepad",
                 "WAIT FOR PROCESS : notepad : appear : 0 : 0",
@@ -2712,6 +2736,17 @@ mod tests {
             "IF PIXEL COLOR : 255",
             "MOVE WINDOW : Notepad : 10 : 20 : 800",
             "MOVE WINDOW : Notepad : 10 : 20 : wide : 600",
+            // A truncated canonical line (flag/state present,
+            // rect short its height) is not a separator-bearing
+            // caption, and neither is a copied caption whose
+            // second segment is flag-like — both stay errors,
+            // as does a non-integer rect tail behind a
+            // separator-bearing caption and a garbage state
+            // behind a proper flag.
+            "MOVE WINDOW : Notepad : 0 : 0 : 10 : 20 : 800",
+            "MOVE WINDOW : a : 1 : 10 : 20 : 800 : 600",
+            "MOVE WINDOW : a : b : 10 : 20 : wide : 600",
+            "MOVE WINDOW : Notepad : 0 : Fullscreen : 10 : 20 : 800 : 600",
             "WAIT FOR : Notepad",
             "WAIT FOR WINDOW : Notepad",
         ] {

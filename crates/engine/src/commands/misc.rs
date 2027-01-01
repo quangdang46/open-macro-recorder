@@ -1919,36 +1919,56 @@ impl CommandParser for MiscCommandParser {
                 // The displayed detail columns are the caption
                 // plus the rect alone (`MOVE WINDOW | Notepad |
                 // 10 : 20 : 800 : 600` — no regex flag, no
-                // state); copied into a `.mcr` that six-field
-                // shape shifted into the flag/state slots and
-                // aborted on the missing rect tail. No valid
-                // canonical line is six fields (the rect tail
-                // reads fields 6 and 7 unguarded), so a
-                // six-field line whose last four fields are
-                // integers is the displayed rect, with the
-                // unshown flag/state at their defaults. A
-                // non-integer tail keeps the canonical parse
-                // and its error.
-                let describe_rect = if fields.len() == 6 {
+                // state); copied into a `.mcr` that shape
+                // shifted into the flag/state slots and aborted
+                // on the missing rect tail. A caption itself
+                // containing `" : "` (`Settings : General`)
+                // splits the copy into extra fields and aborted
+                // the same way (or on the caption segment read
+                // as the state). So a line whose last four
+                // fields are integers is the displayed rect
+                // behind a re-joined caption, with the unshown
+                // flag/state at their defaults — but only as a
+                // rescue when the canonical parse itself fails,
+                // so no loadable canonical reading (a garbage
+                // flag field, an anchored overlapping-separator
+                // caption) is re-read as a describe copy. Past
+                // six fields the caption's second segment must
+                // also not be flag-like: a truncated canonical
+                // line (flag/state present, rect short its
+                // height) keeps its parse error instead of
+                // becoming a separator-bearing caption. A
+                // non-integer tail likewise keeps the canonical
+                // parse and its error.
+                let n = fields.len();
+                let describe_rect = if n >= 6 {
                     match (
-                        parse_int(fields[2]),
-                        parse_int(fields[3]),
-                        parse_int(fields[4]),
-                        parse_int(fields[5]),
+                        parse_int(fields[n - 4]),
+                        parse_int(fields[n - 3]),
+                        parse_int(fields[n - 2]),
+                        parse_int(fields[n - 1]),
                     ) {
                         (Ok(l), Ok(t), Ok(w), Ok(h)) => Some((l, t, w, h)),
                         _ => None,
                     }
                 } else {
                     None
-                };
+                }
+                .filter(|_| {
+                    n == 6
+                        || (flag_value(fields[2]).is_none()
+                            && colon_flag_value(fields[2]).is_none())
+                });
                 match describe_rect {
-                    Some((l, t, w, h)) => mcr::shared_command(MoveWindowCommand {
-                        window_caption: mcr::unescape_title(fields[1]),
-                        treat_as_regex: false,
-                        state: 0,
-                        rect: Rect::new(l, t, l.wrapping_add(w), t.wrapping_add(h)),
-                    }),
+                    Some((l, t, w, h)) => match parse_move_window_canonical(&fields) {
+                        Ok(canonical) => canonical,
+                        Err(_) => mcr::shared_command(MoveWindowCommand {
+                            window_caption: mcr::unescape_title(&fields[1..n - 4].join(" : ")),
+                            treat_as_regex: false,
+                            state: 0,
+                            rect: Rect::new(l, t, l.wrapping_add(w), t.wrapping_add(h)),
+                        }),
+                    },
                     None => parse_move_window_canonical(&fields)?,
                 }
             }
