@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  eb41e9e2, targeted green `-j1` flock on merged head:
+  engine color_fields 1/0, ui settings_tab 2/0 Xvfb
+  serial; both fail-first): pixel-colour fields store
+  decimal in `.mcr` but every surface shows hex, so a
+  hand editor copying the displayed spelling
+  (`FIND PIXEL : FF0000 : 0`) aborted the whole macro
+  load; unambiguous hex (`0x` prefix or a hex letter,
+  bounded `0xRRGGBB`) now loads at all three colour
+  sites, decimal/all-digit meaning unchanged, re-save
+  canonical decimal. Settings tab strip swallowed
+  every modified arrow (Ctrl/Alt/Shift/Win+arrow) as
+  tab switching; only bare arrows switch tabs now,
+  modified chords fall through like every other
+  surface. Residuals: all-digit hex stays decimal
+  (ambiguous), similar bare-key handlers without
+  modifier guards (EditMouse F2/F3, FindPixel F2,
+  spin/TrackBar arrows), real AT/Wayland/Windows/
+  macOS DOC-20; maintainer decisions, glyph/halftone
+  oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   37581754, targeted green `-j1` flock on merged head:
   engine guard_rejects_fifo 1/0, app compile_parent_dir_sync
   1/0, ui schedule_calendar 4/0 Xvfb serial; both
