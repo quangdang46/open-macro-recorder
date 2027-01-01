@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  6a7e2df9, targeted green `-j1` flock on merged head:
+  engine describe_detail_columns_of_pixel_move_and_wait_process_load
+  1/0, ui launcher_focus_rect_tracks_focused_row 1/0 Xvfb;
+  both fail-first): a MOVE WINDOW caption containing
+  `" : "` made its displayed caption+rect columns abort
+  the whole macro load when copied into a `.mcr`; an
+  integer rect tail now rescues the re-joined caption,
+  only when the canonical parse itself fails, so no
+  loadable canonical line is reinterpreted. Neither
+  list painted the comctl32 dotted focus rect, so
+  Ctrl+arrow focus-only moves (and right-click anchor
+  moves) were invisible while Space/Shift+arrow acted
+  on that row; launcher and command list now draw it
+  on the focused row while the list holds keyboard
+  focus (white on selection, HC honoured). Residuals:
+  WAIT FOR PROCESS name containing `" : "` silently
+  flips to wait-disappear, colours wider than 6 hex
+  digits, strip pressed visual, pre-existing context
+  type-ahead space failure in main bin suite; real
+  AT/Wayland/Windows/macOS DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   3c933727, targeted green `-j1` flock on merged head:
   engine describe_detail 3/0, ui
   launcher_row_click_uses_press_time_modifiers 1/0 Xvfb;
