@@ -886,13 +886,32 @@ impl<'de> Deserialize<'de> for Frequency {
         // A case-variant or padded spelling (`weekly`,
         // ` Weekly `) is the frequency the hand editor plainly
         // meant, like a case-variant field name (see
-        // `parse_scheduled_entry`); anything else unrecognized
-        // still falls through to Daily.
+        // `parse_scheduled_entry`). So are the schedule
+        // dialog's own radio labels for the two frequencies
+        // whose stored spelling differs from what the user
+        // sees: "One time" (stored `OneTime`; the hyphen and
+        // underscore forms of that two-word label likewise)
+        // and "Every" (stored `Hourly`, the interval mode).
+        // Copying either label into a hand-edited store
+        // previously fell through to Daily — a one-off macro
+        // firing every day. Anything else unrecognized still
+        // falls through to Daily, and the lossy predicate
+        // `.bak`-preserves the label spelling the next save
+        // heals to canonical.
         Ok(match s.as_deref().map(str::trim) {
             Some(v) if v.eq_ignore_ascii_case("Weekly") => Self::Weekly,
             Some(v) if v.eq_ignore_ascii_case("Monthly") => Self::Monthly,
-            Some(v) if v.eq_ignore_ascii_case("OneTime") => Self::OneTime,
-            Some(v) if v.eq_ignore_ascii_case("Hourly") => Self::Hourly,
+            Some(v)
+                if v.eq_ignore_ascii_case("OneTime")
+                    || v.eq_ignore_ascii_case("One time")
+                    || v.eq_ignore_ascii_case("One-time")
+                    || v.eq_ignore_ascii_case("One_time") =>
+            {
+                Self::OneTime
+            }
+            Some(v) if v.eq_ignore_ascii_case("Hourly") || v.eq_ignore_ascii_case("Every") => {
+                Self::Hourly
+            }
             _ => Self::Daily,
         })
     }
@@ -18498,6 +18517,54 @@ mod tests {
         assert!(disk.contains(r#""DayOfWeek":3"#), "{disk}");
         assert!(disk.contains(r#""Frequency":"Weekly""#), "{disk}");
         assert!(disk.contains(r#""DayOfWeek":3.5"#), "{disk}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dialog_label_frequency_spellings_load_as_picked() {
+        // The schedule dialog's radio labels are "One time" and
+        // "Every" (misc_schedule.slint), but the stored values
+        // are "OneTime"/"Hourly". A hand editor copying the
+        // label they saw into `Frequency` fell through to Daily:
+        // a one-off macro then fired every day, and an interval
+        // macro fired daily instead of every interval. The
+        // dialog-label spellings (and the hyphen/underscore
+        // forms of the two-word label) load as picked and heal
+        // to the canonical spelling on save, `.bak`-preserved;
+        // anything else unrecognized still falls through to
+        // Daily exactly as before.
+        let dir = tmpdir("freqlabel");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        let original = r#"[{"File":"/tmp/a.mcr","Frequency":"One time","FirstRun":"2099-01-01T07:30:00"},
+                {"File":"/tmp/b.mcr","Frequency":"Every","IntervalHours":2,"IntervalMinutes":30},
+                {"File":"/tmp/c.mcr","Frequency":"one-time"},
+                {"File":"/tmp/d.mcr","Frequency":"ONE_TIME"},
+                {"File":"/tmp/e.mcr","Frequency":"Yearly"},
+                {"File":"/tmp/f.mcr","Frequency":"One times"},
+                {"File":"/tmp/g.mcr","Frequency":"Hourly"}]"#;
+        fs::write(&path, original).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 7);
+        assert_eq!(store.all[0].frequency, Frequency::OneTime);
+        assert_eq!(store.all[1].frequency, Frequency::Hourly);
+        assert_eq!(store.all[2].frequency, Frequency::OneTime);
+        assert_eq!(store.all[3].frequency, Frequency::OneTime);
+        assert_eq!(store.all[4].frequency, Frequency::Daily, "garbage defaults");
+        assert_eq!(store.all[5].frequency, Frequency::Daily, "near-miss defaults");
+        assert_eq!(store.all[6].frequency, Frequency::Hourly, "canonical unchanged");
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""Frequency":"OneTime""#), "{disk}");
+        assert!(disk.contains(r#""Frequency":"Hourly""#), "{disk}");
+        assert!(!disk.contains("One time"), "label spelling healed: {disk}");
+        assert_eq!(
+            fs::read(dir.join("scheduled.json.bak")).unwrap(),
+            original.as_bytes(),
+            "lossy spelling preserved as .bak"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
