@@ -238,11 +238,17 @@ fn default_command(action_id: &str) -> Option<SharedCommand> {
             window_caption: String::new(),
             treat_as_regex: false,
         }),
+        // Prefill an 800x600 size at 0,0, not Rect::EMPTY: the
+        // dialog rejects a typed zero width/height in the Normal
+        // state, but its stored-size preservation (for a
+        // non-positive size loaded from a file) let an untouched
+        // OK on a fresh insert silently keep 0x0, which playback
+        // clamps to a 1x1 window.
         "MoveWindowCommand" => shared(MoveWindowCommand {
             window_caption: String::new(),
             treat_as_regex: false,
             state: 0,
-            rect: Rect::EMPTY,
+            rect: Rect::new(0, 0, 800, 600),
         }),
         "IfWindowExistsCommand" => shared(IfWindowExistsCommand {
             window_name: String::new(),
@@ -7778,6 +7784,38 @@ mod tests {
         assert!(matches!(
             cmd.lock().unwrap().edit_dialog_fields(),
             Some(EditDialogFields::IncrementClipboard(ref f)) if f.value == 1
+        ));
+        state.cancel_dialog();
+    }
+
+    #[test]
+    fn fresh_move_window_insert_prefills_a_valid_size() {
+        // The dialog rejects a typed zero width/height in the
+        // Normal state ("Enter a valid width/height please"), and
+        // a stored non-positive size loaded from a file is kept on
+        // an untouched OK so editing such a command is not wedged.
+        // A FRESH insert used to prefill that same 0x0 (Normal
+        // state, Rect::EMPTY), so once a title was typed the
+        // stored-size preservation let OK silently create a
+        // command playback clamps to a 1x1 window at 0,0 — the
+        // exact size the validation exists to refuse. Fresh
+        // inserts prefill 800x600 instead; stored sizes (zero
+        // included) still survive an untouched OK.
+        let mut state = AppState::new();
+        let outcome = state.insert_command("MoveWindowCommand");
+        assert!(matches!(outcome, MenuOutcome::ShowEditDialog { .. }));
+        let cmd = state.collection().commands()[0].clone();
+        let mut draft = crate::dialogs_edit2::MoveWndDraft::load(&*cmd.lock().unwrap()).unwrap();
+        assert_eq!(draft.x_text, "0");
+        assert_eq!(draft.y_text, "0");
+        assert_eq!(draft.width_text, "800");
+        assert_eq!(draft.height_text, "600");
+        draft.window_title_text = "Notepad".into();
+        draft.commit(&cmd).unwrap();
+        assert!(matches!(
+            cmd.lock().unwrap().edit_dialog_fields(),
+            Some(EditDialogFields::MoveWindow(ref f))
+                if f.state == 0 && f.rect == Rect::new(0, 0, 800, 600)
         ));
         state.cancel_dialog();
     }
