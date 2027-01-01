@@ -13794,6 +13794,69 @@ mod tests {
         );
     }
 
+    /// The multiline TextBox scrollbar (RUN CSHARP code editor) was
+    /// the only hand-rolled bar without arrow buttons: the command
+    /// list, launcher, combo dropdown and Welcome bars all draw the
+    /// Win32 17px arrows (line-scroll on press, hold-to-repeat,
+    /// grayed while the content fits), but DlgEdit's bar was thumb +
+    /// track only, so pressing the very top/bottom of the bar paged
+    /// a viewport instead of stepping one line like
+    /// ScrollBars.Vertical. The arrows now sit at both ends with
+    /// the thumb/track between them, step one 14px line per press
+    /// (clamped), repeat while held inside the button, respond to
+    /// the left button only, and clear the repeat on cancel.
+    #[test]
+    fn multiline_textbox_scrollbar_has_arrow_buttons() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let src = std::fs::read_to_string(ui.join("edit_dialog_base.slint")).unwrap();
+        // Scope to DlgEdit so ComboScrollBar's arrows (later in the
+        // file) cannot satisfy these pins.
+        let dlg = src
+            .split("export component DlgEdit")
+            .nth(1)
+            .unwrap()
+            .split("export component DlgCheckBox")
+            .next()
+            .unwrap();
+        for needle in [
+            // Arrow buttons at both ends of the bar.
+            "property <length> arrow-h: 17px;",
+            "sb-arrow-up := Rectangle",
+            "sb-arrow-down := Rectangle",
+            // Arrows arm the line actions (-1/1); the track keeps
+            // the page actions (-2/2), same encoding as the other
+            // bars.
+            "sb.sb-page-arm(-1,",
+            "sb.sb-page-arm(1,",
+            "sb.sb-page-arm(-2,",
+            "sb.sb-page-arm(2,",
+            // One line (14px) per arrow step, clamped at the ends.
+            "self.scroll-y - 14px",
+            "self.scroll-y + 14px",
+        ] {
+            assert!(
+                dlg.contains(needle),
+                "DlgEdit scrollbar missing {needle:?}: ScrollBars.\
+                 Vertical needs arrow buttons stepping one line"
+            );
+        }
+        // Arrow glyphs gray out while the content fits (both ends),
+        // like the command-list/launcher arrows.
+        assert_eq!(
+            dlg.matches("(sb.max-scroll > 0px ? #404040 : #a0a0a0)")
+                .count(),
+            2,
+            "both DlgEdit scrollbar arrows must gray out on no overflow"
+        );
+        // Repeat state clears on pointer cancel as well as release
+        // (track/thumb handler + both arrow buttons).
+        assert!(
+            dlg.matches("PointerEventKind.cancel").count() >= 3,
+            "DlgEdit scrollbar arrow/track handlers must clear the \
+             hold-to-repeat state on pointer cancel"
+        );
+    }
+
     /// Text-field editing affordances of the native edit control that
     /// the underlying text input does not provide on its own: the
     /// right-click / Shift+F10 / Menu-key context menu (Undo, Cut,
