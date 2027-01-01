@@ -1886,6 +1886,31 @@ fn create_owner_only_dir(
     Ok(())
 }
 
+/// Open `dir` as a directory for syncing or fd chmod, without
+/// ever parking on a swapped-in non-directory. Every caller
+/// judged the path a directory moments earlier (or, for the
+/// parent-dir sync, just renamed a file into it), but the path
+/// can be replaced between that judgement and the open — a
+/// sync tool or stray cleanup racing a settings/recent/license
+/// save or the trial check — and a plain blocking `File::open`
+/// of a swapped-in FIFO (or a symlink to one) parks forever,
+/// in the sync case after the save's rename already landed.
+/// On unix the open is non-blocking and directory-only, so a
+/// FIFO/device/regular-file replacement fails fast and the
+/// callers' best-effort / identity-recheck handling takes
+/// over; `O_NONBLOCK` is inert on a real directory, and a
+/// symlink to one still opens, as before.
+pub(crate) fn open_directory(dir: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_DIRECTORY);
+    }
+    opts.open(dir)
+}
+
 /// Restore usable owner access on a directory the caller
 /// just created ([`create_owner_only_dir`], the `RUN CSHARP`
 /// throwaway project dir), whose requested mode the process
@@ -1918,7 +1943,7 @@ pub(crate) fn heal_freshly_created_dir_mode(dir: &Path, owner_only: bool) {
         if target_for(mode) == mode {
             return;
         }
-        match fs::File::open(dir) {
+        match open_directory(dir) {
             Ok(opened) => {
                 let Ok(current) = opened.metadata() else {
                     return;
@@ -2043,7 +2068,7 @@ fn tighten_owner_only_dir_mode(
         if healed(mode) == mode {
             return;
         }
-        let opened = match fs::File::open(dir) {
+        let opened = match open_directory(dir) {
             Ok(opened) => opened,
             Err(_) => {
                 // Unopenable (no owner read bit): no fd to chmod
@@ -6613,7 +6638,7 @@ fn sync_parent_dir(path: &Path) {
             Some(d) if !d.as_os_str().is_empty() => d,
             _ => Path::new("."),
         };
-        if let Ok(dir_file) = fs::File::open(dir) {
+        if let Ok(dir_file) = open_directory(dir) {
             let _ = dir_file.sync_all();
         }
     }
@@ -17775,6 +17800,36 @@ mod tests {
             fs::symlink_metadata(&path).unwrap().file_type().is_fifo(),
             "swapped-in FIFO must be left in place"
         );
+    }
+
+    /// Regression: the directory opens on the save path
+    /// ([`sync_parent_dir`] after every atomic rename, and the
+    /// config-dir heal/tighten opens) used a plain blocking
+    /// `File::open`, trusting that the path still named the
+    /// directory judged moments earlier. A parent/config
+    /// directory swapped for a FIFO (or a symlink to one)
+    /// between that judgement and the open — a sync tool or
+    /// stray cleanup racing a settings/recent/license save —
+    /// parked the save in `open` forever, after the rename had
+    /// already landed. The sync must fail fast instead, while
+    /// a real directory still syncs.
+    #[cfg(unix)]
+    #[test]
+    fn parent_dir_sync_does_not_block_on_fifo_parent() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = temp_file("parent-dir-sync-fifo");
+        let dir = path.parent().unwrap().to_path_buf();
+        sync_parent_dir(&path);
+        fs::remove_dir_all(&dir).unwrap();
+        let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            sync_parent_dir(&path);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("parent-dir sync blocked on a swapped-in FIFO");
     }
 
     /// A destination above the in-memory snapshot cap used to have
