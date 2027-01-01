@@ -16585,21 +16585,33 @@ fn sh_single_quote(s: &str) -> String {
 /// so the entry silently fired at 09:00 instead of 21:30. The
 /// marker only counts after a digit (`9:30 spam` stays
 /// garbage), and a redundant marker on a 24-hour value
-/// (`21:30 PM`) keeps the stated hour.
+/// (`21:30 PM`) keeps the stated hour. The same applies to
+/// hand-edited `h`/`.` separators (`21h30`, `9h`, `9h30m`,
+/// `9.30`): the colon-only split failed to parse the whole
+/// string as an hour and defaulted to 09:00, so the entry
+/// silently fired at the wrong time. Those spellings are
+/// recognized strictly (see [`parse_separator_time`]) so
+/// garbage still defaults instead of being guessed at.
 pub fn parse_time(t: &str) -> (i32, i32) {
     let (body, pm) = strip_am_pm_marker(t);
-    let parts: Vec<&str> = (if body.is_empty() { "09:00" } else { body })
-        .split(':')
-        .collect();
-    // `int.TryParse` allows surrounding whitespace — trim first.
-    let h = parts
-        .first()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .unwrap_or(9);
-    let m = parts
-        .get(1)
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .unwrap_or(0);
+    let (h, m) = match parse_separator_time(body) {
+        Some(pair) => pair,
+        None => {
+            let parts: Vec<&str> = (if body.is_empty() { "09:00" } else { body })
+                .split(':')
+                .collect();
+            // `int.TryParse` allows surrounding whitespace — trim first.
+            let h = parts
+                .first()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .unwrap_or(9);
+            let m = parts
+                .get(1)
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .unwrap_or(0);
+            (h, m)
+        }
+    };
     let h = match pm {
         Some(true) if (1..12).contains(&h) => h + 12,
         Some(false) if h == 12 => 0,
@@ -16608,12 +16620,74 @@ pub fn parse_time(t: &str) -> (i32, i32) {
     (h.clamp(0, 23), m.clamp(0, 59))
 }
 
+/// Strict `h`/`.`-separator `Time` spellings: `21h30`,
+/// `9H30`, `21h`, `9h30m`/`9h30min`, `21 h 30`, `9.30`,
+/// `9.30.45` (seconds ignored, like `9:30:45`). The whole
+/// string must be the time — an optional sign, hour digits,
+/// the separator, minute digits (optional only after `h`),
+/// and nothing else — so garbage (`9x30`, `h30`, `9h30x`)
+/// returns `None` and keeps the colon path's 09:00 default
+/// instead of being guessed at. Overflow defaults exactly
+/// like the colon form (hour 9, minute 0); range clamping
+/// is the caller's, shared with every other spelling.
+fn parse_separator_time(body: &str) -> Option<(i32, i32)> {
+    let s = body.trim();
+    let bytes = s.as_bytes();
+    let mut i = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let hour_start = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if i == hour_start {
+        return None;
+    }
+    let hour = s[..i].parse::<i32>().unwrap_or(9);
+    while bytes.get(i) == Some(&b' ') {
+        i += 1;
+    }
+    let separator = *bytes.get(i)?;
+    if !matches!(separator, b'h' | b'H' | b'.') {
+        return None;
+    }
+    i += 1;
+    while bytes.get(i) == Some(&b' ') {
+        i += 1;
+    }
+    let minute_start = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    let minute_digits = &s[minute_start..i];
+    if separator == b'.' && minute_digits.is_empty() {
+        return None;
+    }
+    let minute = if minute_digits.is_empty() {
+        0
+    } else {
+        minute_digits.parse::<i32>().unwrap_or(0)
+    };
+    let rest = s[i..].trim();
+    let rest_ok = if separator == b'.' {
+        // Optional `.ss` seconds, ignored like the colon form.
+        rest.is_empty()
+            || rest
+                .strip_prefix('.')
+                .is_some_and(|sec| !sec.is_empty() && sec.bytes().all(|b| b.is_ascii_digit()))
+    } else if minute_digits.is_empty() {
+        rest.is_empty()
+    } else {
+        rest.is_empty() || rest.eq_ignore_ascii_case("m") || rest.eq_ignore_ascii_case("min")
+    };
+    rest_ok.then_some((hour, minute))
+}
+
 /// Split a trailing AM/PM marker off a stored `Time` spelling:
 /// `(body, Some(is_pm))`, or `(t, None)` when there is no
 /// marker. Plain and dotted spellings, glued or spaced, any
 /// case; the character before the marker must end a number
-/// (a digit, optionally across whitespace) so a word merely
-/// ending in the marker letters is not a time.
+/// (a digit, optionally across whitespace) or a strict
+/// `h`/`.`-separator time (`9h PM`, `9h30m pm`), so a word
+/// merely ending in the marker letters is not a time.
 fn strip_am_pm_marker(t: &str) -> (&str, Option<bool>) {
     let trimmed = t.trim_end();
     let lower = trimmed.to_ascii_lowercase();
@@ -16627,7 +16701,9 @@ fn strip_am_pm_marker(t: &str) -> (&str, Option<bool>) {
     ] {
         if let Some(body) = lower.strip_suffix(suffix) {
             let body = &trimmed[..body.len()];
-            if body.trim_end().ends_with(|c: char| c.is_ascii_digit()) {
+            if body.trim_end().ends_with(|c: char| c.is_ascii_digit())
+                || parse_separator_time(body).is_some()
+            {
                 return (body.trim_end(), Some(is_pm));
             }
             return (t, None);
@@ -18920,6 +18996,46 @@ mod tests {
         // letters is still garbage, not a time.
         assert_eq!(parse_time("21:30 PM"), (21, 30));
         assert_eq!(parse_time("9:30 spam"), (9, 0));
+    }
+
+    #[test]
+    fn parse_time_accepts_h_and_dot_separators() {
+        // Hand-edited `Time` spellings with an `h` or `.`
+        // separator are the time the user plainly meant, but
+        // the colon-only split failed to parse the whole
+        // string as an hour and defaulted to 09:00, so
+        // `21h30` / `9.30` silently fired at the wrong time
+        // on every backend (all of them take hh:mm from here).
+        assert_eq!(parse_time("21h30"), (21, 30));
+        assert_eq!(parse_time("9h30"), (9, 30));
+        assert_eq!(parse_time("9H30"), (9, 30));
+        assert_eq!(parse_time("21h"), (21, 0));
+        assert_eq!(parse_time("9h30m"), (9, 30));
+        assert_eq!(parse_time("21 h 30"), (21, 30));
+        assert_eq!(parse_time("9.30"), (9, 30));
+        assert_eq!(parse_time("21.30"), (21, 30));
+        assert_eq!(parse_time("9.5"), (9, 5));
+        assert_eq!(parse_time("9.30.45"), (9, 30));
+        // The AM/PM marker composes with both separators,
+        // including after a trailing `h`/`m`.
+        assert_eq!(parse_time("9h30 PM"), (21, 30));
+        assert_eq!(parse_time("9h PM"), (21, 0));
+        assert_eq!(parse_time("9h30m pm"), (21, 30));
+        assert_eq!(parse_time("9.30 pm"), (21, 30));
+        // Out-of-range values clamp exactly like the colon
+        // form; already-working spellings keep working.
+        assert_eq!(parse_time("99h99"), (23, 59));
+        assert_eq!(parse_time(" 9 : 30 "), (9, 30));
+        assert_eq!(parse_time("9:30:45"), (9, 30));
+        // Garbage stays garbage: no separator guessing for
+        // other letters, a missing hour, or trailing junk,
+        // and a word ending in `m` before a marker is not
+        // a time.
+        assert_eq!(parse_time("9x30"), (9, 0));
+        assert_eq!(parse_time("h30"), (9, 0));
+        assert_eq!(parse_time(".30"), (9, 0));
+        assert_eq!(parse_time("9h30x"), (9, 0));
+        assert_eq!(parse_time("team pm"), (9, 0));
     }
 
     #[test]
