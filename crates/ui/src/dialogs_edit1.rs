@@ -1018,12 +1018,27 @@ fn parse_caption_flag_tail(fields: &[&str], tail_len: usize) -> Option<(String, 
 /// sacrificial two-field form, tail anchoring past the
 /// canonical length when the positional segment is not a mode,
 /// and a merged `": appear"`/`": disappear"` colon returned to
-/// the caption. Returns caption/exists/timeout/regex.
+/// the caption. The mode word matches ASCII-case-insensitively
+/// with padding trimmed — including after the merged colon —
+/// exactly as the engine reads hand-authored lines, so an
+/// `Appear`/`APPEAR`/padded mode is not read back as disappear
+/// here. Returns caption/exists/timeout/regex.
 fn parse_wait_tail(fields: &[&str]) -> Option<(String, bool, i64, bool)> {
     if fields.len() == 2 && fields[1].ends_with(" :") {
         return Some((fields[1].replace(" :: ", " : "), true, 0, false));
     }
-    let mode_like = |f: &str| matches!(f, "appear" | "disappear" | ": appear" | ": disappear");
+    let mode_of = |f: &str| -> Option<bool> {
+        let f = f.trim();
+        if f.eq_ignore_ascii_case("appear") {
+            Some(true)
+        } else if f.eq_ignore_ascii_case("disappear") {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let colon_mode_of = |f: &str| f.trim().strip_prefix(':').and_then(mode_of);
+    let mode_like = |f: &str| mode_of(f).is_some() || colon_mode_of(f).is_some();
     let anchored = if fields.len() > 5
         && !mode_like(fields[2])
         && mode_like(fields[fields.len() - 3])
@@ -1040,16 +1055,17 @@ fn parse_wait_tail(fields: &[&str]) -> Option<(String, bool, i64, bool)> {
     } else {
         fields.get(1)?.to_string()
     };
-    let (caption, mode) = match *fields.get(start)? {
-        ": appear" => (
+    let mode_field = *fields.get(start)?;
+    let (caption, exists) = match colon_mode_of(mode_field) {
+        Some(exists) => (
             format!("{} :", written_caption.replace(" :: ", " : ")),
-            "appear",
+            exists,
         ),
-        ": disappear" => (
-            format!("{} :", written_caption.replace(" :: ", " : ")),
-            "disappear",
+        // An unknown mode keeps the disappear fallback.
+        None => (
+            written_caption.replace(" :: ", " : "),
+            mode_of(mode_field).unwrap_or(false),
         ),
-        mode => (written_caption.replace(" :: ", " : "), mode),
     };
     let mut ms = 0i64;
     let mut regex = false;
@@ -1059,7 +1075,7 @@ fn parse_wait_tail(fields: &[&str]) -> Option<(String, bool, i64, bool)> {
             regex = *f == "1";
         }
     }
-    Some((caption, mode == "appear", ms, regex))
+    Some((caption, exists, ms, regex))
 }
 
 /// Reject OPEN FILE arguments the raw middle field cannot
@@ -5124,6 +5140,74 @@ mod tests {
             Err(DialogReject::Message(_))
         ));
         assert_eq!(cmd.window_caption, "orig");
+    }
+
+    #[test]
+    fn parse_wait_tail_tolerates_mode_case_and_padding_variants() {
+        // Mirror of the engine's `wait_tail` tolerance: a
+        // hand-authored mode field matches ASCII-case-insensitively
+        // with padding trimmed, including the colon-merged spelling
+        // and the overlapping-separator tail anchoring, so an
+        // `Appear`/`APPEAR`/padded appear-wait is not read back as
+        // disappear here. Unknown modes keep the disappear fallback.
+        for (line, expected) in [
+            (
+                "WAIT FOR : Notepad : Appear : 5000 : 0",
+                ("Notepad", true, 5000, false),
+            ),
+            (
+                "WAIT FOR : Notepad : APPEAR : 0 : 1",
+                ("Notepad", true, 0, true),
+            ),
+            (
+                "WAIT FOR PROCESS : notepad :  appear  : 100 : 0",
+                ("notepad", true, 100, false),
+            ),
+            (
+                "WAIT FOR : Notepad : Disappear : 5000 : 0",
+                ("Notepad", false, 5000, false),
+            ),
+            // Caption ending in " :" merges its colon into the mode
+            // field; the merged spelling gets the same tolerance.
+            (
+                "WAIT FOR : Notepad : : Appear : 5000 : 0",
+                ("Notepad :", true, 5000, false),
+            ),
+            (
+                "WAIT FOR : Notepad : :  DISAPPEAR  : 5000 : 0",
+                ("Notepad :", false, 5000, false),
+            ),
+            // Overlapping-separator caption anchoring on the tail.
+            (
+                "WAIT FOR : a :: : b : Appear : 5000 : 0",
+                ("a : : b", true, 5000, false),
+            ),
+            // Genuinely unknown modes keep the disappear fallback.
+            (
+                "WAIT FOR : Notepad : vanish : 5000 : 0",
+                ("Notepad", false, 5000, false),
+            ),
+        ] {
+            let fields = split_mcr_line(line);
+            let (caption, exists, ms, regex) =
+                parse_wait_tail(&fields).unwrap_or_else(|| panic!("`{line}`"));
+            assert_eq!((caption.as_str(), exists, ms, regex), expected, "`{line}`");
+        }
+        // A caption segment mimicking a variant mode resolves
+        // positionally in the engine (no tail anchoring), so the
+        // representability check must refuse it just like the
+        // canonical "a : : appear" spelling.
+        for bad in ["a : : Appear", "a : : APPEAR", "a : :  appear "] {
+            let mut cmd = WaitForWindowCommand::new();
+            cmd.window_caption = "orig".to_string();
+            let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+            draft.window_title_text = bad.to_string();
+            assert!(
+                matches!(draft.apply(&mut cmd), Err(DialogReject::Message(_))),
+                "title {bad:?} must be rejected"
+            );
+            assert_eq!(cmd.window_caption, "orig");
+        }
     }
 
     #[test]
