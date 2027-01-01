@@ -455,8 +455,9 @@ export component WinSpinInt inherits Rectangle {
                         } else if (root.spin-state == 1) {
                             root.spin-state = 2;
                         }
-                    } else if (ev.kind == PointerEventKind.up
-                            && ev.button == PointerEventButton.left
+                    } else if (((ev.kind == PointerEventKind.up
+                                && ev.button == PointerEventButton.left)
+                                || ev.kind == PointerEventKind.cancel)
                             && root.spin-state > 0) {
                         root.spin-state = 0;
                     }
@@ -500,8 +501,9 @@ export component WinSpinInt inherits Rectangle {
                         } else if (root.spin-state == -1) {
                             root.spin-state = -2;
                         }
-                    } else if (ev.kind == PointerEventKind.up
-                            && ev.button == PointerEventButton.left
+                    } else if (((ev.kind == PointerEventKind.up
+                                && ev.button == PointerEventButton.left)
+                                || ev.kind == PointerEventKind.cancel)
                             && root.spin-state < 0) {
                         root.spin-state = 0;
                     }
