@@ -19,7 +19,7 @@ use crate::commands::input::{
 };
 use crate::commands::misc::{
     self, caption_and_regex_flag, colon_flag_value, field, flag_field, flag_value, parse_int,
-    parse_int64_saturating, parse_uint,
+    parse_color, parse_int64_saturating,
 };
 use crate::commands_if::{
     IfClipboardCommand, IfCurIterCommand, IfFileExistsCommand, IfImageCommand, IfMessageCommand,
@@ -893,12 +893,12 @@ impl CommandParser for IfParser {
                     relative_coordinates: relative,
                     x,
                     y,
-                    color: parse_uint(field(&fields, 3)?)?,
+                    color: parse_color(field(&fields, 3)?)?,
                     not_equals: flag_field(&fields, 4),
                 })
             }
             "IF PIXEL FOUND" => mcr::shared_command(IfPixelFoundCommand {
-                color: parse_uint(field(&fields, 1)?)?,
+                color: parse_color(field(&fields, 1)?)?,
                 // C# reads `array[2]` unguarded in the object initializer —
                 // a 2-field line throws IndexOutOfRange and aborts the load.
                 foreground_window_only: flag_value(field(&fields, 2)?).unwrap_or(false),

@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::command::{
     caption_nul_can_never_match, escape_text_last_field, escape_title_middle_field,
-    middle_field_needs_sacrificial_tail, parse_integer, parse_integer_saturating,
+    is_dotnet_white, middle_field_needs_sacrificial_tail, parse_integer, parse_integer_saturating,
     parse_unsigned_integer, raw_last_field, window_caption_is_blank, CommandContext, CommandKind,
     MacroCommand, SharedCommand,
 };
@@ -1505,6 +1505,44 @@ pub(crate) fn parse_uint(s: &str) -> Result<u32, String> {
     parse_unsigned_integer(s).ok_or_else(|| format!("uint.Parse(`{s}`)"))
 }
 
+/// A pixel-colour field (`FIND PIXEL`, `IF PIXEL COLOR EQUALS`,
+/// `IF PIXEL FOUND`): the file stores decimal (`16711680`), but
+/// every surface the user sees names the colour in hex — the
+/// command list shows `FF0000` and the RGB dialog field is hex
+/// (`Convert.ToUInt32(text, 16)`, optional `0x` prefix) — so a
+/// hand editor copying what they saw wrote `FF0000` and the
+/// whole macro failed to load. Unambiguous hex therefore loads
+/// as that colour: a `0x`/`0X` prefix, or a field carrying a
+/// hex letter digit. An all-digit field stays decimal, exactly
+/// as every existing file means it (`123456` is decimal, not
+/// `0x123456`). Past `0xRRGGBB` stays a parse error, like the
+/// dialog: an ARGB `FFFFFFFF` could never equal a screen pixel,
+/// so accepting it would store a dead colour behind a
+/// valid-looking spelling. `#`/signs are not dialog spellings
+/// and stay errors; padding is the numeric fields' IsWhite set.
+pub(crate) fn parse_color(s: &str) -> Result<u32, String> {
+    if let Ok(v) = parse_uint(s) {
+        return Ok(v);
+    }
+    let t = s.trim_matches(is_dotnet_white);
+    let (digits, prefixed) = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        Some(rest) => (rest, true),
+        None => (t, false),
+    };
+    let unambiguous_hex = prefixed
+        || digits
+            .bytes()
+            .any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'));
+    if unambiguous_hex && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(v) = u32::from_str_radix(digits, 16) {
+            if v <= 0xFF_FFFF {
+                return Ok(v);
+            }
+        }
+    }
+    Err(format!("uint.Parse(`{s}`)"))
+}
+
 /// A `0`/`1` flag field's value, tolerating padding around the
 /// digit — the same hand-authored-line tolerance the numeric
 /// fields (`int.Parse` grammar) and the word fields (mouse /
@@ -1807,7 +1845,7 @@ impl CommandParser for MiscCommandParser {
                     Rect::EMPTY
                 };
                 mcr::shared_command(FindPixelCommand {
-                    color: parse_uint(field(&fields, 1)?)?,
+                    color: parse_color(field(&fields, 1)?)?,
                     // `ForegroundWindowOnly = array[2] == "1"` is
                     // unguarded — a missing field is a parse error.
                     foreground_window_only: flag_value(field(&fields, 2)?).unwrap_or(false),
@@ -4558,6 +4596,76 @@ mod tests {
         assert_eq!(parse_uint("4294967295").unwrap(), u32::MAX);
         assert!(parse_uint("4294967296").is_err());
         assert!(parse_uint(&"9".repeat(60)).is_err());
+    }
+
+    #[test]
+    fn color_fields_accept_dialog_hex_spelling() {
+        // The RGB dialog field and the command list both show the
+        // colour as hex (`FF0000`, dialog also accepts `0xFF0000`),
+        // but the file stores decimal — copying the displayed
+        // spelling into a hand-edited .mcr aborted the whole load
+        // (`uint.Parse` on `FF0000`). Unambiguous hex (a letter
+        // digit, or the `0x` prefix) now loads as that colour and
+        // re-saves in the canonical decimal form; an all-digit
+        // field stays decimal, as every existing file means it.
+        for (line, describe_hex, canonical) in [
+            (
+                "FIND PIXEL : FF0000 : 0",
+                "FF0000",
+                "FIND PIXEL : 16711680 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            (
+                "IF PIXEL COLOR EQUALS : 10 : 20 : 00ff00 : 0",
+                "00FF00",
+                "IF PIXEL COLOR EQUALS : 10 : 20 : 65280 : 0",
+            ),
+            (
+                "IF PIXEL FOUND : 0x0000FF : 0",
+                "0000FF",
+                "IF PIXEL FOUND : 255 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            // Padding around the field, like the numeric fields.
+            (
+                "FIND PIXEL :  FF0000  : 0",
+                "FF0000",
+                "FIND PIXEL : 16711680 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            // Decimal spellings are untouched, including an
+            // all-digit field that could be read as hex.
+            (
+                "FIND PIXEL : 16711680 : 0",
+                "FF0000",
+                "FIND PIXEL : 16711680 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            (
+                "FIND PIXEL : 123456 : 0",
+                "01E240",
+                "FIND PIXEL : 123456 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+        ] {
+            let cmds = crate::mcr::parse_commands(line)
+                .unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "line `{line}`");
+            let cmd = cmds[0].lock().unwrap();
+            assert_eq!(cmd.describe()[1], describe_hex, "line `{line}`");
+            assert_eq!(cmd.to_line(), canonical, "line `{line}`");
+        }
+        // Past `0xRRGGBB` the dialog rejects the colour (an ARGB
+        // `FFFFFFFF` could never equal a screen pixel); the file
+        // keeps rejecting it instead of storing a dead colour.
+        // `#` and signs are not dialog spellings either.
+        for line in [
+            "FIND PIXEL : FFFFFFFF : 0",
+            "FIND PIXEL : 0x1000000 : 0",
+            "FIND PIXEL : #FF0000 : 0",
+            "FIND PIXEL : -FF0000 : 0",
+            "FIND PIXEL : GG0000 : 0",
+        ] {
+            assert!(
+                crate::mcr::parse_commands(line).is_err(),
+                "line `{line}` must stay a parse error"
+            );
+        }
     }
 
     #[test]
