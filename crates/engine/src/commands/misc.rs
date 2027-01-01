@@ -1543,6 +1543,29 @@ pub(crate) fn parse_color(s: &str) -> Result<u32, String> {
     Err(format!("uint.Parse(`{s}`)"))
 }
 
+/// The sole colour field of a copied `describe()` detail column
+/// (`FIND PIXEL : FF0000`): the list shows exactly six zero-padded
+/// hex digits and nothing else, while the file line carries the
+/// colour plus flag/rect fields the canonical parse reads
+/// unguarded — so the copied form aborted the whole load. A sole
+/// field of exactly six hex digits is that displayed spelling
+/// (all-digit included: `123456` displayed is `0x123456`, and no
+/// valid canonical line is a sole colour field, so no decimal
+/// reading is intercepted). Anything else — a short decimal
+/// (`255`, a truncated canonical line), a longer all-digit field
+/// (a truncated decimal colour, ambiguous with hex), garbage —
+/// is not the displayed form and keeps its parse error. Colours
+/// past `0xRRGGBB` display wider and stay errors, matching
+/// [`parse_color`]'s hex cap.
+pub(crate) fn parse_describe_hex_color(s: &str) -> Option<u32> {
+    let t = s.trim_matches(is_dotnet_white);
+    if t.len() == 6 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        u32::from_str_radix(t, 16).ok()
+    } else {
+        None
+    }
+}
+
 /// Normalised form for comparing a hand-authored enum-name
 /// spelling: padding trimmed, ASCII case folded, and internal
 /// spaces dropped, so the dialog label (`Log Off`,
@@ -1723,6 +1746,29 @@ pub(crate) fn rect_wh(parts: &[&str]) -> Result<Rect, String> {
     Ok(Rect::new(l, t, l.wrapping_add(w), t.wrapping_add(h)))
 }
 
+/// Canonical `MOVE WINDOW` line: caption, regex flag, state and
+/// the `L : T : W : H` rect. C# reads `array[2]` unguarded in
+/// the object initializer — a 2-field line throws and aborts.
+/// The 6-field tail (flag/state/rect) anchors to the last
+/// fields when an overlapping-separator caption split into
+/// extra fields (see `caption_and_tail_start`).
+fn parse_move_window_canonical(fields: &[&str]) -> Result<SharedCommand, String> {
+    let (window_caption, treat_as_regex, tail) = caption_and_tail_start(fields, 6, true)?;
+    let mut c = MoveWindowCommand {
+        window_caption,
+        treat_as_regex,
+        state: 0,
+        rect: Rect::EMPTY,
+    };
+    c.set_state_code(parse_move_window_state(field(fields, tail + 1)?)?);
+    let l = parse_int(field(fields, tail + 2)?)?;
+    let t = parse_int(field(fields, tail + 3)?)?;
+    let w = parse_int(field(fields, tail + 4)?)?;
+    let h = parse_int(field(fields, tail + 5)?)?;
+    c.rect = Rect::new(l, t, l.wrapping_add(w), t.wrapping_add(h));
+    Ok(mcr::shared_command(c))
+}
+
 impl CommandParser for MiscCommandParser {
     fn field_keywords(&self) -> &'static [&'static str] {
         &[
@@ -1870,28 +1916,52 @@ impl CommandParser for MiscCommandParser {
                 })
             }
             "MOVE WINDOW" => {
-                // C# reads `array[2]` unguarded in the object
-                // initializer — a 2-field line throws and aborts.
-                // The 6-field tail (flag/state/rect) anchors to
-                // the last fields when an overlapping-separator
-                // caption split into extra fields (see
-                // `caption_and_tail_start`).
-                let (window_caption, treat_as_regex, tail) =
-                    caption_and_tail_start(&fields, 6, true)?;
-                let mut c = MoveWindowCommand {
-                    window_caption,
-                    treat_as_regex,
-                    state: 0,
-                    rect: Rect::EMPTY,
+                // The displayed detail columns are the caption
+                // plus the rect alone (`MOVE WINDOW | Notepad |
+                // 10 : 20 : 800 : 600` — no regex flag, no
+                // state); copied into a `.mcr` that six-field
+                // shape shifted into the flag/state slots and
+                // aborted on the missing rect tail. No valid
+                // canonical line is six fields (the rect tail
+                // reads fields 6 and 7 unguarded), so a
+                // six-field line whose last four fields are
+                // integers is the displayed rect, with the
+                // unshown flag/state at their defaults. A
+                // non-integer tail keeps the canonical parse
+                // and its error.
+                let describe_rect = if fields.len() == 6 {
+                    match (
+                        parse_int(fields[2]),
+                        parse_int(fields[3]),
+                        parse_int(fields[4]),
+                        parse_int(fields[5]),
+                    ) {
+                        (Ok(l), Ok(t), Ok(w), Ok(h)) => Some((l, t, w, h)),
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
-                c.set_state_code(parse_move_window_state(field(&fields, tail + 1)?)?);
-                // File order `L : T : W : H`.
-                let l = parse_int(field(&fields, tail + 2)?)?;
-                let t = parse_int(field(&fields, tail + 3)?)?;
-                let w = parse_int(field(&fields, tail + 4)?)?;
-                let h = parse_int(field(&fields, tail + 5)?)?;
-                c.rect = Rect::new(l, t, l.wrapping_add(w), t.wrapping_add(h));
-                mcr::shared_command(c)
+                match describe_rect {
+                    Some((l, t, w, h)) => mcr::shared_command(MoveWindowCommand {
+                        window_caption: mcr::unescape_title(fields[1]),
+                        treat_as_regex: false,
+                        state: 0,
+                        rect: Rect::new(l, t, l.wrapping_add(w), t.wrapping_add(h)),
+                    }),
+                    None => parse_move_window_canonical(&fields)?,
+                }
+            }
+            "FIND PIXEL" if fields.len() == 2 && parse_describe_hex_color(fields[1]).is_some() => {
+                // Copied displayed columns: the colour alone in
+                // hex (see `parse_describe_hex_color`), with the
+                // unshown flags/rect at their defaults.
+                mcr::shared_command(FindPixelCommand {
+                    color: parse_describe_hex_color(fields[1]).unwrap(),
+                    foreground_window_only: false,
+                    search_in_rect: false,
+                    rectangle_to_search_in: Rect::EMPTY,
+                })
             }
             "FIND PIXEL" => {
                 // File field order `T : L : B : R` -> Rect(left, top,

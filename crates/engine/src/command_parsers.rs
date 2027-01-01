@@ -18,8 +18,8 @@ use crate::commands::input::{
     PasteCommand, SetClipboardCommand, TypeDateCommand, TypeEnvironmentCommand, TypeTextCommand,
 };
 use crate::commands::misc::{
-    self, caption_and_regex_flag, colon_flag_value, field, flag_field, flag_value, parse_int,
-    parse_color, parse_int64_saturating,
+    self, caption_and_regex_flag, colon_flag_value, field, flag_field, flag_value, parse_color,
+    parse_describe_hex_color, parse_int, parse_int64_saturating,
 };
 use crate::commands_if::{
     IfClipboardCommand, IfCurIterCommand, IfFileExistsCommand, IfImageCommand, IfMessageCommand,
@@ -895,6 +895,29 @@ impl CommandParser for WaitParser {
                     })
                 }
                 "WAIT FOR PROCESS" => {
+                    // The displayed detail column is the process
+                    // name alone (`WAIT FOR PROCESS | notepad`);
+                    // copied into a `.mcr` it aborted on the
+                    // missing mode field. Unlike WAIT FOR
+                    // WINDOW — whose displayed columns include
+                    // the mode, so its name-only shape stays a
+                    // truncated-line error — name-only here is
+                    // the displayed form, loading with the
+                    // unshown tail at its defaults (appear, no
+                    // timeout, literal name). A name carrying a
+                    // colon is not taken: it may be a bare-colon
+                    // canonical tail (`notepad:appear:100:0`)
+                    // for the flexible-separator rescue, or the
+                    // sacrificial trailing-colon form, both of
+                    // which keep their existing reading.
+                    if fields.len() == 2 && !fields[1].contains(':') {
+                        return Ok(mcr::shared_command(WaitForProcessCommand {
+                            process_name: mcr::unescape_title(fields[1]),
+                            exists: true,
+                            pause_in_milliseconds: 0,
+                            treat_as_regex: false,
+                        }));
+                    }
                     let (process_name, exists, ms, regex) = wait_tail(&fields, 2)?;
                     mcr::shared_command(WaitForProcessCommand {
                         process_name,
@@ -1151,6 +1174,22 @@ impl CommandParser for IfParser {
                 iteration_number: parse_int64_saturating(field(&fields, 1)?)?,
                 mod_flag: flag_field(&fields, 2),
             }),
+            // Copied displayed columns: the colour alone in
+            // hex (see `parse_describe_hex_color`), with the
+            // unshown coordinates/flag at their defaults. The
+            // canonical line always carries the coordinate
+            // pair, so a sole hex field intercepts nothing.
+            "IF PIXEL COLOR EQUALS" | "IF PIXEL COLOR"
+                if fields.len() == 2 && parse_describe_hex_color(fields[1]).is_some() =>
+            {
+                mcr::shared_command(IfPixelColorCommand {
+                    relative_coordinates: false,
+                    x: 0,
+                    y: 0,
+                    color: parse_describe_hex_color(fields[1]).unwrap(),
+                    not_equals: false,
+                })
+            }
             "IF PIXEL COLOR EQUALS" | "IF PIXEL COLOR" => {
                 let (x, y, relative) = pixel_xy(&fields)?;
                 mcr::shared_command(IfPixelColorCommand {
@@ -1159,6 +1198,17 @@ impl CommandParser for IfParser {
                     y,
                     color: parse_color(field(&fields, 3)?)?,
                     not_equals: flag_field(&fields, 4),
+                })
+            }
+            // Copied displayed columns, like FIND PIXEL.
+            "IF PIXEL FOUND"
+                if fields.len() == 2 && parse_describe_hex_color(fields[1]).is_some() =>
+            {
+                mcr::shared_command(IfPixelFoundCommand {
+                    color: parse_describe_hex_color(fields[1]).unwrap(),
+                    foreground_window_only: false,
+                    search_in_rect: false,
+                    rectangle_to_search_in: Rect::EMPTY,
                 })
             }
             "IF PIXEL FOUND" => mcr::shared_command(IfPixelFoundCommand {
@@ -2563,6 +2613,107 @@ mod tests {
             "WAIT FOR USER : Banana : 5000",
             "WAIT FOR USER : any : garbage",
             "WAIT FOR USER : Ctrl+Alt+X : garbage",
+        ] {
+            assert!(crate::mcr::parse_commands(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn describe_detail_columns_of_pixel_move_and_wait_process_load() {
+        // The last `describe()` detail columns that were not
+        // loadable spellings: FIND PIXEL / IF PIXEL FOUND /
+        // IF PIXEL COLOR show only the colour as zero-padded
+        // hex (`FF0000`), MOVE WINDOW shows the caption plus
+        // the rect (`10 : 20 : 800 : 600`, no regex flag or
+        // state), and WAIT FOR PROCESS shows only the process
+        // name. Copying those columns into a `.mcr` aborted
+        // the whole load (unguarded field reads past the end).
+        // None of these shapes can be a valid canonical line —
+        // each is short of a field the canonical parse reads
+        // unguarded — so they load with the defaults for the
+        // unshown fields and re-save canonically.
+        let cases = [
+            (
+                "FIND PIXEL : FF0000",
+                "FIND PIXEL : 16711680 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            // All-digit hex: the sole field is the displayed
+            // zero-padded spelling, not a decimal colour (a
+            // decimal sole field is a truncated canonical line
+            // and still errors below).
+            (
+                "FIND PIXEL : 123456",
+                "FIND PIXEL : 1193046 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            (
+                "find pixel : 00ff00",
+                "FIND PIXEL : 65280 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            (
+                "IF PIXEL FOUND : 0000FF",
+                "IF PIXEL FOUND : 255 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            (
+                "IF PIXEL COLOR : FF0000",
+                "IF PIXEL COLOR EQUALS : 0 : 0 : 16711680 : 0",
+            ),
+            (
+                "MOVE WINDOW : Notepad : 10 : 20 : 800 : 600",
+                "MOVE WINDOW : Notepad : 0 : 0 : 10 : 20 : 800 : 600",
+            ),
+            (
+                "MOVE WINDOW : Notepad : -5 : -6 : 0 : 0",
+                "MOVE WINDOW : Notepad : 0 : 0 : -5 : -6 : 0 : 0",
+            ),
+            (
+                "WAIT FOR PROCESS : notepad",
+                "WAIT FOR PROCESS : notepad : appear : 0 : 0",
+            ),
+            // Canonical lines keep their exact reading.
+            (
+                "FIND PIXEL : 16711680 : 1 : 0 : 0 : 0 : 0 : 0",
+                "FIND PIXEL : 16711680 : 1 : 0 : 0 : 0 : 0 : 0",
+            ),
+            (
+                "MOVE WINDOW : Notepad : 1 : 1 : 10 : 20 : 800 : 600",
+                "MOVE WINDOW : Notepad : 1 : 1 : 10 : 20 : 800 : 600",
+            ),
+            (
+                "WAIT FOR PROCESS : notepad : disappear : 5000 : 1",
+                "WAIT FOR PROCESS : notepad : disappear : 5000 : 1",
+            ),
+            // A padded-colon canonical tail still loads
+            // through the flexible-separator rescue, not as a
+            // name-only wait for a colon-bearing name.
+            (
+                "WAIT FOR PROCESS : notepad :appear :100 :0",
+                "WAIT FOR PROCESS : notepad : appear : 100 : 0",
+            ),
+        ];
+        for (line, canonical) in cases {
+            let commands =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
+        }
+        // Garbage and truncated canonical lines still abort:
+        // a decimal sole colour field, a non-hex sole field,
+        // an all-digit field past the displayed width (a
+        // truncated decimal colour, ambiguous with hex), a
+        // MOVE WINDOW rect short a field or carrying a
+        // non-integer, and WAIT FOR WINDOW name-only (its
+        // displayed columns include the mode, so name-only
+        // stays the truncated-line error it always was).
+        for line in [
+            "FIND PIXEL : 255",
+            "FIND PIXEL : GGGGGG",
+            "FIND PIXEL : 1234567",
+            "IF PIXEL FOUND : 255",
+            "IF PIXEL COLOR : 255",
+            "MOVE WINDOW : Notepad : 10 : 20 : 800",
+            "MOVE WINDOW : Notepad : 10 : 20 : wide : 600",
+            "WAIT FOR : Notepad",
+            "WAIT FOR WINDOW : Notepad",
         ] {
             assert!(crate::mcr::parse_commands(line).is_err(), "{line}");
         }
