@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  78d5eac6, targeted green `-j1` flock on merged head:
+  engine enum_name_spellings 1/0, ui modified_bare_key
+  1/0 Xvfb; both fail-first): SHUTDOWN / MOVE WINDOW
+  state / IF CLIPBOARD compare type now load their
+  displayed enum names (`Reboot`, `Maximize`,
+  `Contains`, `Log Off`) instead of aborting the macro
+  load or silently flipping the IF branch; numeric
+  spelling and canonical re-save unchanged. Bare-key
+  dialog actions (spin/trackbar arrows, EditMouse
+  F2/F3, FindPixel/IF-pixel/colour-picker F2) no
+  longer fire on Ctrl/Alt/Shift/Win chords. Residuals:
+  Welcome recent-list and text context-menu keys still
+  unguarded, 3 pre-existing engine test failures at
+  base a19c05c4 (message-box/if-message trailing-colon,
+  no-panicking-stdio) need triage, real AT/Wayland/
+  Windows/macOS DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   eb41e9e2, targeted green `-j1` flock on merged head:
   engine color_fields 1/0, ui settings_tab 2/0 Xvfb
   serial; both fail-first): pixel-colour fields store
