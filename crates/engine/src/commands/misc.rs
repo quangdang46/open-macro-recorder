@@ -1505,11 +1505,34 @@ pub(crate) fn parse_uint(s: &str) -> Result<u32, String> {
     parse_unsigned_integer(s).ok_or_else(|| format!("uint.Parse(`{s}`)"))
 }
 
+/// A `0`/`1` flag field's value, tolerating padding around the
+/// digit — the same hand-authored-line tolerance the numeric
+/// fields (`int.Parse` grammar) and the word fields (mouse /
+/// keyboard events, WAIT appear/disappear) already apply, so
+/// `:  1` or a trailing space at end of line does not silently
+/// load as false and re-save as `0`. Only padding is tolerated:
+/// `01`/`true` stay non-flags, as before.
+pub(crate) fn flag_value(f: &str) -> Option<bool> {
+    match f.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+/// The colon-merged flag spelling (`: 1`): a middle text field
+/// ending in `" :"` merges its colon into the flag field when
+/// the canonical tail is written. Padding around the colon and
+/// the digit gets the same tolerance as [`flag_value`].
+pub(crate) fn colon_flag_value(f: &str) -> Option<bool> {
+    f.trim().strip_prefix(':').and_then(flag_value)
+}
+
 /// `array[n] == "1"` flag read — missing or non-"1" is false, matching the
 /// `try { x = array[n] == "1" } catch { }` pattern used for optional
-/// flags.
+/// flags, with [`flag_value`]'s padding tolerance.
 pub(crate) fn flag_field(fields: &[&str], i: usize) -> bool {
-    fields.get(i).is_some_and(|s| *s == "1")
+    fields.get(i).and_then(|s| flag_value(s)).unwrap_or(false)
 }
 
 /// Caption/name field 1 + regex flag field 2 (CLOSE/SWITCH/MOVE
@@ -1557,17 +1580,13 @@ pub(crate) fn caption_and_tail_start(
     tail_len: usize,
     flag_required: bool,
 ) -> Result<(String, bool, usize), String> {
-    let flag_like = |f: &str| matches!(f, "0" | "1");
-    let colon_flag = |f: &str| match f {
-        ": 0" => Some(false),
-        ": 1" => Some(true),
-        _ => None,
-    };
+    let flag_like = |f: &str| flag_value(f).is_some();
+    let colon_flag = colon_flag_value;
     if fields.len() > 2 + tail_len {
         let start = fields.len() - tail_len;
         let positional = fields[2];
-        let anchored_flag = if flag_like(fields[start]) {
-            Some((fields[start] == "1", false))
+        let anchored_flag = if let Some(flag) = flag_value(fields[start]) {
+            Some((flag, false))
         } else {
             colon_flag(fields[start]).map(|flag| (flag, true))
         };
@@ -1586,9 +1605,10 @@ pub(crate) fn caption_and_tail_start(
     }
     let caption = mcr::unescape_title(field(fields, 1)?);
     match fields.get(2).copied() {
-        Some(": 0") => Ok((format!("{caption} :"), false, 2)),
-        Some(": 1") => Ok((format!("{caption} :"), true, 2)),
-        Some(f) => Ok((caption, f == "1", 2)),
+        Some(f) if colon_flag_value(f).is_some() => {
+            Ok((format!("{caption} :"), colon_flag_value(f).unwrap(), 2))
+        }
+        Some(f) => Ok((caption, flag_value(f).unwrap_or(false), 2)),
         None if flag_required => Err(field(fields, 2).unwrap_err()),
         None => Ok((caption, false, 2)),
     }
@@ -1670,12 +1690,8 @@ impl CommandParser for MiscCommandParser {
                 // exactly as before; an arguments segment that
                 // itself looks like the flag resolves
                 // positionally, as with the clipboard anchoring.
-                let flag_like = |f: &str| matches!(f, "0" | "1");
-                let colon_flag = |f: &str| match f {
-                    ": 0" => Some(false),
-                    ": 1" => Some(true),
-                    _ => None,
-                };
+                let flag_like = |f: &str| flag_value(f).is_some();
+                let colon_flag = colon_flag_value;
                 let last = fields[fields.len() - 1];
                 let (arguments, run_as_administrator) =
                     if fields.len() == 4 && colon_flag(last).is_some() {
@@ -1689,7 +1705,12 @@ impl CommandParser for MiscCommandParser {
                         if colon_flag(last).is_some() {
                             arguments.push_str(" :");
                         }
-                        (arguments, colon_flag(last).unwrap_or(last == "1"))
+                        (
+                            arguments,
+                            colon_flag(last)
+                                .or_else(|| flag_value(last))
+                                .unwrap_or(false),
+                        )
                     } else {
                         (
                             fields.get(2).copied().unwrap_or("").to_string(),
@@ -1789,15 +1810,15 @@ impl CommandParser for MiscCommandParser {
                     color: parse_uint(field(&fields, 1)?)?,
                     // `ForegroundWindowOnly = array[2] == "1"` is
                     // unguarded — a missing field is a parse error.
-                    foreground_window_only: field(&fields, 2)? == "1",
-                    search_in_rect: fields.get(3).is_some_and(|s| *s == "1"),
+                    foreground_window_only: flag_value(field(&fields, 2)?).unwrap_or(false),
+                    search_in_rect: flag_field(&fields, 3),
                     rectangle_to_search_in: rect,
                 })
             }
             "FIND IMAGE" => {
                 let mut c = FindImageCommand::try_from_base64(field(&fields, 1)?)?;
                 // Unguarded `array[2] == "1"` like FIND PIXEL.
-                c.foreground_window_only = field(&fields, 2)? == "1";
+                c.foreground_window_only = flag_value(field(&fields, 2)?).unwrap_or(false);
                 if fields.len() > 3 {
                     c.similarity = parse_int(field(&fields, 3)?)?;
                 }
