@@ -2528,6 +2528,40 @@ fn open_compile_tmp_exclusive(tmp: &Path) -> std::io::Result<std::fs::File> {
     opts.open(tmp)
 }
 
+/// Open a path expected to name a directory (for syncing,
+/// flocking or fd chmod) without ever parking in the open
+/// itself. Every caller judged the path a directory moments
+/// earlier (or just renamed a file into it), but the spelling
+/// can be replaced between that judgement and the open — a
+/// sync tool or stray cleanup racing a compile, a scheduler
+/// commit, a file-association registration or a config-dir
+/// heal — and a plain blocking `File::open` of a swapped-in
+/// FIFO (or a symlink to one) parks forever, in the sync case
+/// after the rename already landed. On unix the open is
+/// non-blocking, so a FIFO/device replacement opens at once
+/// and the callers' existing `is_dir` / identity re-checks
+/// (or, for the best-effort sync, the failing `sync_all`)
+/// refuse it; `O_NONBLOCK` is inert on a real directory, and
+/// a symlink to one still opens, as before. (The app crate
+/// has no libc dependency, so the flag value is declared
+/// directly, as in `open_capped_input_judged`.)
+#[cfg(unix)]
+pub(crate) fn open_directory_without_blocking(dir: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `O_NONBLOCK`: Linux/Android spell it 0o4000, the BSDs
+        // and macOS 0x0004.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NONBLOCK: i32 = 0x0004;
+        opts.custom_flags(O_NONBLOCK);
+    }
+    opts.open(dir)
+}
+
 /// Fsync the parent directory so the rename into it is durable —
 /// same best-effort helper as `settings_store`'s (private there):
 /// the tmp data was synced before the rename, but without a
@@ -2539,7 +2573,7 @@ fn sync_parent_dir(path: &Path) {
             Some(d) if !d.as_os_str().is_empty() => d,
             _ => Path::new("."),
         };
-        if let Ok(dir_file) = std::fs::File::open(dir) {
+        if let Ok(dir_file) = open_directory_without_blocking(dir) {
             let _ = dir_file.sync_all();
         }
     }
@@ -2609,7 +2643,7 @@ impl CompileLanding {
             _ => std::path::PathBuf::from("."),
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let dir = std::fs::File::open(&parent)
+        let dir = open_directory_without_blocking(&parent)
             .ok()
             .filter(|f| f.metadata().is_ok_and(|md| md.is_dir()))
             // A write+execute-only parent cannot be opened
@@ -4366,6 +4400,43 @@ fn ensure_output_not_app_binary(output: &Path, exe: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: the compile landing's parent-dir sync used a
+    /// plain blocking `File::open` on the parent spelling. A
+    /// parent directory swapped for a FIFO between the rename
+    /// and the sync (sync tool / stray cleanup racing a
+    /// compile) parked the compile in `open` forever, after the
+    /// exe had already landed. The sync must fail fast instead,
+    /// while a real directory still syncs.
+    #[cfg(unix)]
+    #[test]
+    fn compile_parent_dir_sync_does_not_block_on_fifo_parent() {
+        let dir = std::env::temp_dir().join(format!(
+            "or_compile_sync_fifo_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        sync_parent_dir(&dir.join("out.exe"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&dir)
+            .status()
+            .unwrap()
+            .success());
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let path = dir.join("out.exe");
+        std::thread::spawn(move || {
+            sync_parent_dir(&path);
+            let _ = tx.send(());
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = std::fs::remove_file(&dir);
+        result.expect("compile parent-dir sync blocked on a swapped-in FIFO");
+    }
 
     #[test]
     fn append_extract_round_trip() {

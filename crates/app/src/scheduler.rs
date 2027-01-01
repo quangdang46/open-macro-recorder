@@ -8634,7 +8634,7 @@ fn acquire_scheduler_lock(path: &Path, timeout: StdDuration) -> Option<fs::File>
         // Bounded retries for the directory being replaced under
         // us (below); contention waits on the deadline instead.
         for _ in 0..4 {
-            let dir = fs::File::open(parent).ok()?;
+            let dir = crate::open_directory_without_blocking(parent).ok()?;
             if !dir.metadata().ok()?.is_dir() {
                 return None;
             }

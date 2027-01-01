@@ -205,7 +205,7 @@ fn heal_freshly_created_dir_mode(dir: &Path, owner_only: bool) {
         if target_for(mode) == mode {
             return;
         }
-        match fs::File::open(dir) {
+        match crate::open_directory_without_blocking(dir) {
             Ok(opened) => {
                 let Ok(current) = opened.metadata() else {
                     return;
@@ -270,7 +270,7 @@ fn tighten_config_dir_mode(dir: &Path, named: &fs::Metadata) {
         if healed(mode) == mode {
             return;
         }
-        let opened = match fs::File::open(dir) {
+        let opened = match crate::open_directory_without_blocking(dir) {
             Ok(opened) => opened,
             Err(_) => {
                 // Unopenable (no owner read bit): no fd to chmod
