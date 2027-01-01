@@ -13999,7 +13999,13 @@ mod tests {
             "spinner repeat interval must accelerate ×7/10 per tick"
         );
 
-        for rel in ["command_list.slint", "launcher_window.slint"] {
+        // Every hand-rolled vertical scrollbar, including the
+        // Welcome recent-files ListBox bar.
+        for rel in [
+            "command_list.slint",
+            "launcher_window.slint",
+            "dialogs/misc_welcome.slint",
+        ] {
             let src = read(rel);
             assert!(
                 src.contains("sb-repeat-delay"),
@@ -14022,9 +14028,9 @@ mod tests {
     /// repeat timer keeps scrolling/stepping with no button held
     /// (sb-inside stays true) until the next press on that zone.
     /// The multiline DlgEdit bar already clears on cancel; the
-    /// command-list, launcher and combo bars (4 zones each: page-up,
-    /// page-down, arrow-up, arrow-down) and both NumericUpDown
-    /// spinner halves must do the same.
+    /// command-list, launcher, Welcome recent-list and combo bars
+    /// (4 zones each: page-up, page-down, arrow-up, arrow-down) and
+    /// both NumericUpDown spinner halves must do the same.
     #[test]
     fn hold_to_repeat_clears_on_pointer_cancel() {
         let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
@@ -14032,7 +14038,11 @@ mod tests {
 
         // Each scrollbar zone that clears the repeat on release must
         // pair that release with a cancel branch in the same handler.
-        for rel in ["command_list.slint", "launcher_window.slint"] {
+        for rel in [
+            "command_list.slint",
+            "launcher_window.slint",
+            "dialogs/misc_welcome.slint",
+        ] {
             let src = read(rel);
             assert_eq!(
                 src.matches("sb-repeat-action = 0;").count(),
