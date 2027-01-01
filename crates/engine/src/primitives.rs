@@ -136,8 +136,12 @@ impl MouseEventCodes {
     /// Port of `MouseCommand.GetMouseCodeByEventName`
     /// (`(MouseEventCodes)Enum.Parse(typeof(MouseEventCodes), eventName)`):
     /// numeric strings parse to their discriminant (defined or `Other`),
-    /// names match case-sensitively, and only `ArgumentException` falls back
-    /// to `LeftButtonDown`. An out-of-i32-range number throws
+    /// and only `ArgumentException` falls back to `LeftButtonDown`.
+    /// Member names additionally match ASCII-case-insensitively (with
+    /// padding trimmed), the same hand-authored-line tolerance the
+    /// keyboard event parser applies: a lowercase `move`/`wheel` field
+    /// must not silently become `LeftButtonDown`, a button press with
+    /// no release. An out-of-i32-range number throws
     /// `OverflowException` in C# — NOT caught — so it is a parse `Err` here.
     /// .NET's numeric path is `Convert.ChangeType` → decimal `int.Parse`:
     /// `0x` hex literals are NOT accepted (they fall to the name lookup and
@@ -160,23 +164,27 @@ impl MouseEventCodes {
     }
 
     /// Discriminant for a member NAME (the same table the whole-string
-    /// name lookup uses); `None` for non-members — inside a comma list
-    /// an unknown element is an ArgumentException for the WHOLE value.
+    /// name lookup uses), ASCII-case-insensitive per the tolerance
+    /// above; `None` for non-members — inside a comma list an unknown
+    /// element is an ArgumentException for the WHOLE value.
     fn name_discriminant(name: &str) -> Option<i32> {
-        Some(match name {
-            "LeftButtonDown" => 513,
-            "LeftButtonUp" => 514,
-            "Move" => 512,
-            "Wheel" => 522,
-            "HorizontalWheel" => 526,
-            "RightButtonDown" => 516,
-            "RightButtonUp" => 517,
-            "MiddleButtonDown" => 519,
-            "MiddleButtonUp" => 520,
-            "Click" => -1,
-            "RightClick" => -2,
-            _ => return None,
-        })
+        const MEMBERS: [(&str, i32); 11] = [
+            ("LeftButtonDown", 513),
+            ("LeftButtonUp", 514),
+            ("Move", 512),
+            ("Wheel", 522),
+            ("HorizontalWheel", 526),
+            ("RightButtonDown", 516),
+            ("RightButtonUp", 517),
+            ("MiddleButtonDown", 519),
+            ("MiddleButtonUp", 520),
+            ("Click", -1),
+            ("RightClick", -2),
+        ];
+        MEMBERS
+            .iter()
+            .find(|(member, _)| name.eq_ignore_ascii_case(member))
+            .map(|(_, discriminant)| *discriminant)
     }
 
     /// Resolve one comma-list element to its i32 discriminant: decimal
@@ -203,7 +211,7 @@ impl MouseEventCodes {
         // .NET `Enum.Parse` accepts comma-separated lists for ANY enum
         // (not just [Flags]) and bitwise-ORs the discriminant values —
         // "Click, Move" -> -1|512 = -1 -> Click; "Move, Wheel" ->
-        // 512|522 = 526 -> HorizontalWheel. An unknown element throws
+        // 512|522 = 522 -> Wheel. An unknown element throws
         // ArgumentException -> the same LeftButtonDown catch arm.
         if trimmed.contains(',') {
             let mut acc: i32 = 0;
@@ -231,21 +239,8 @@ impl MouseEventCodes {
             let v = i32::try_from(v).map_err(|_| format!("Enum.Parse overflow `{name}`"))?;
             return Ok(Self::from_discriminant(v));
         }
-        Ok(match trimmed {
-            "LeftButtonUp" => Self::LeftButtonUp,
-            "Move" => Self::Move,
-            "Wheel" => Self::Wheel,
-            "HorizontalWheel" => Self::HorizontalWheel,
-            "RightButtonDown" => Self::RightButtonDown,
-            "RightButtonUp" => Self::RightButtonUp,
-            "MiddleButtonDown" => Self::MiddleButtonDown,
-            "MiddleButtonUp" => Self::MiddleButtonUp,
-            "Click" => Self::Click,
-            "RightClick" => Self::RightClick,
-            "LeftButtonDown" => Self::LeftButtonDown,
-            // ArgumentException -> LeftButtonDown (C# catch arm).
-            _ => Self::LeftButtonDown,
-        })
+        // ArgumentException -> LeftButtonDown (C# catch arm).
+        Ok(Self::name_discriminant(trimmed).map_or(Self::LeftButtonDown, Self::from_discriminant))
     }
 }
 
@@ -1490,6 +1485,41 @@ mod tests {
         );
         // i64-overflow element still propagates OverflowException.
         assert!(MouseEventCodes::from_event_name("Click, 99999999999999999999999").is_err());
+    }
+
+    #[test]
+    fn mouse_event_name_tolerates_case_variants() {
+        // Hand-authored lines: a lowercase/padded event field must not
+        // silently become LeftButtonDown (a button press with no
+        // release) — the same tolerance the keyboard event parser
+        // already applies so `keydown` does not become KeyUp.
+        for (name, expected) in [
+            ("move", MouseEventCodes::Move),
+            ("MOVE", MouseEventCodes::Move),
+            (" wheel ", MouseEventCodes::Wheel),
+            ("horizontalwheel", MouseEventCodes::HorizontalWheel),
+            ("click", MouseEventCodes::Click),
+            ("Rightclick", MouseEventCodes::RightClick),
+            ("leftbuttonup", MouseEventCodes::LeftButtonUp),
+            ("RIGHTBUTTONDOWN", MouseEventCodes::RightButtonDown),
+            ("middlebuttonup", MouseEventCodes::MiddleButtonUp),
+        ] {
+            assert_eq!(
+                MouseEventCodes::from_event_name(name).unwrap(),
+                expected,
+                "{name:?}"
+            );
+        }
+        // Comma-list elements get the same tolerance.
+        assert_eq!(
+            MouseEventCodes::from_event_name("move, wheel").unwrap(),
+            MouseEventCodes::Wheel
+        );
+        // Genuinely unknown names keep the LeftButtonDown catch arm.
+        assert_eq!(
+            MouseEventCodes::from_event_name("clik").unwrap(),
+            MouseEventCodes::LeftButtonDown
+        );
     }
 
     // ---- keys_enum_name / keys_representation (Hotkey.GetStringRepresentation)

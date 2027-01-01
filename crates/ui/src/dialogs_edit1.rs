@@ -1532,8 +1532,9 @@ impl MouseDraft {
         if !self.event_text.split(',').all(|part| {
             let part = part.trim();
             part.parse::<i32>().is_ok()
-                || MOUSE_EVENT_NAMES.contains(&part)
-                || part == "LeftButtonDown"
+                || MOUSE_EVENT_NAMES
+                    .iter()
+                    .any(|name| part.eq_ignore_ascii_case(name))
         }) {
             return Err(DialogReject::Message("Enter a valid mouse event please"));
         }
@@ -3510,9 +3511,10 @@ mod tests {
     fn mouse_apply_wheel_delta_for_equivalent_wheel_event_forms() {
         // The editable combo accepts forms that resolve to Wheel
         // other than the exact text "Wheel" (surrounding spaces,
-        // the numeric discriminant); the delta box must still save
-        // for those instead of silently keeping the old delta.
-        for event_text in [" Wheel ", "522"] {
+        // lowercase, the numeric discriminant); the delta box must
+        // still save for those instead of silently keeping the old
+        // delta.
+        for event_text in [" Wheel ", "wheel", "522"] {
             let mut cmd = MouseCommand {
                 wheel_delta: 7,
                 ..Default::default()
