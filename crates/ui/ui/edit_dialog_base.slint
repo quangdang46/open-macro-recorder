@@ -1863,7 +1863,13 @@ export component EditableCombo inherits Rectangle {
 
     // Move by `delta` from `from` (highlight when open, selection when
     // closed), clamped to the list ends like the native listbox.
+    // A navigation move (arrows/Page keys, closed-combo wheel)
+    // ends any live type-ahead search, like every other
+    // type-ahead surface: the next typed letter starts a fresh
+    // prefix from the row the move landed on instead of
+    // extending the pre-move prefix and jumping back.
     function move-by(delta: int) {
+        root.type-buffer = "";
         let n = root.values.length;
         if (n == 0) {
             return;
@@ -2141,6 +2147,7 @@ export component EditableCombo inherits Rectangle {
                     return accept;
                 }
                 if (bare && event.text == Key.Home) {
+                    root.type-buffer = "";
                     if (root.values.length > 0) {
                         root.highlighted-index = 0;
                         root.reveal-highlight();
@@ -2148,6 +2155,7 @@ export component EditableCombo inherits Rectangle {
                     return accept;
                 }
                 if (bare && event.text == Key.End) {
+                    root.type-buffer = "";
                     if (root.values.length > 0) {
                         root.highlighted-index = root.values.length - 1;
                         root.reveal-highlight();
@@ -2198,10 +2206,12 @@ export component EditableCombo inherits Rectangle {
             // Home/End for the caret and characters for the text.
             if (root.read-only && bare) {
                 if (event.text == Key.Home) {
+                    root.type-buffer = "";
                     root.select-index(0);
                     return accept;
                 }
                 if (event.text == Key.End) {
+                    root.type-buffer = "";
                     root.select-index(root.values.length - 1);
                     return accept;
                 }

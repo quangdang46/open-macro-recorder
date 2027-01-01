@@ -8267,6 +8267,80 @@ mod tests {
         ));
     }
 
+    /// A navigation key ends a live combo type-ahead search, like
+    /// every other type-ahead surface (menu / context / popup /
+    /// command list / launcher / Welcome): typing "r" lands on
+    /// Reboot, Down moves to Log Off, and the next letter must
+    /// start a fresh search instead of extending the stale "r"
+    /// prefix — "re" jumped back to Reboot, silently undoing the
+    /// arrow move and changing the field value. Space still
+    /// extends a live search through the blank in "Log Off".
+    #[test]
+    fn shutdown_combo_nav_key_resets_type_ahead() {
+        crate::ui_test_harness::run_on_ui_thread(
+            shutdown_combo_nav_key_resets_type_ahead_body,
+        );
+    }
+
+    fn shutdown_combo_nav_key_resets_type_ahead_body() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = EditShutdownForm::new().unwrap();
+        form.set_shut_index(0);
+        form.show().unwrap();
+        pump();
+        // Click the combo field (211,128,281x21 plus the caption)
+        // to focus it without opening the dropdown.
+        let pos = slint::LogicalPosition::new(300.0, 128.0 + 32.0 + 10.0);
+        form.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        form.window().dispatch_event(WindowEvent::PointerReleased {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        pump();
+        let key = |form: &EditShutdownForm, text: &str| {
+            form.window().dispatch_event(WindowEvent::KeyPressed {
+                text: text.into(),
+            });
+            form.window().dispatch_event(WindowEvent::KeyReleased {
+                text: text.into(),
+            });
+            pump();
+        };
+        // "r" type-ahead lands on Reboot; Down is an intervening
+        // navigation move to Log Off.
+        key(&form, "r");
+        assert_eq!(form.get_shut_index(), 1, "r must land on Reboot");
+        key(&form, slint::SharedString::from(Key::DownArrow).as_str());
+        assert_eq!(form.get_shut_index(), 2, "Down must move to Log Off");
+        // Fresh "e" matches nothing and leaves the arrow's pick
+        // standing; extending the stale prefix to "re" would
+        // jump back to Reboot.
+        key(&form, "e");
+        assert_eq!(
+            form.get_shut_index(),
+            2,
+            "letter after a nav key must not extend the stale prefix"
+        );
+        // A live search still crosses the blank: "log o" stays on
+        // Log Off (not Lock).
+        for text in ["l", "o", "g", " ", "o"] {
+            key(&form, text);
+        }
+        assert_eq!(form.get_shut_index(), 2, "log o must stay on Log Off");
+        form.hide().unwrap();
+    }
+
     // -- OPEN URL ---------------------------------------------------------------
 
     #[test]
