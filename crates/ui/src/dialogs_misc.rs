@@ -5122,6 +5122,80 @@ mod tests {
         assert_eq!(modifiers_display(MOD_SHIFT | MOD_WIN), "Shift, Win");
     }
 
+    /// The bind grid is the dialog's whole payload, but it was a
+    /// plain Flickable with no tab stop: with more bindings than
+    /// fit the viewport, rows below the fold were unreachable by
+    /// keyboard (Tab landed only on Close, and the list keys did
+    /// nothing). The grid must take focus like the native
+    /// DataGridView and answer Up/Down (one row), PageUp/PageDown
+    /// (one page), and Home/End (first/last), clamped at both ends.
+    #[test]
+    fn hotkey_bind_grid_keyboard_scrolls() {
+        crate::ui_test_harness::run_on_ui_thread(hotkey_bind_grid_keyboard_scrolls_body);
+    }
+
+    fn hotkey_bind_grid_keyboard_scrolls_body() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = HotkeyBindDialog::new().unwrap();
+        let entries: Vec<HotkeyBindEntry> = (0..40)
+            .map(|i| HotkeyBindEntry {
+                file: format!("/macros/m{i}.mcr"),
+                vk: 0x41,
+                modifier: MOD_CTRL,
+            })
+            .collect();
+        apply_hotkey_bind_rows(&form, &entries);
+        form.show().unwrap();
+        pump();
+        let key = |form: &HotkeyBindDialog, k: Key| {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+            pump();
+        };
+        // Tab from the dialog scope into the grid (first tab stop,
+        // before Close).
+        key(&form, Key::Tab);
+        assert_eq!(form.get_grid_scroll_y(), 0.0);
+        key(&form, Key::DownArrow);
+        assert_eq!(
+            form.get_grid_scroll_y(),
+            22.0,
+            "Down must scroll the grid by one 22px row"
+        );
+        key(&form, Key::UpArrow);
+        assert_eq!(form.get_grid_scroll_y(), 0.0, "Up must scroll back");
+        key(&form, Key::PageDown);
+        let page = form.get_grid_scroll_y();
+        assert!(page > 22.0, "PageDown must scroll by a page, got {page}");
+        key(&form, Key::PageUp);
+        assert!(
+            form.get_grid_scroll_y() < page,
+            "PageUp must scroll back by a page"
+        );
+        key(&form, Key::End);
+        let max = form.get_grid_scroll_y();
+        assert!(max > page, "End must scroll to the last rows, got {max}");
+        key(&form, Key::DownArrow);
+        assert_eq!(
+            form.get_grid_scroll_y(),
+            max,
+            "Down at the bottom must clamp, not overscroll"
+        );
+        key(&form, Key::Home);
+        assert_eq!(form.get_grid_scroll_y(), 0.0, "Home must scroll to top");
+        form.hide().unwrap();
+    }
+
     // ---------------- Update dialogs --------------------------------------
 
     #[test]

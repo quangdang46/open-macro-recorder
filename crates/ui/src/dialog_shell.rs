@@ -4338,6 +4338,9 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
     center_dialog(&form);
     crate::strips::install_dialog_chrome(&form);
     apply_linux_x11_modality(&form);
+    // Focus the bind grid on open so its list keys (arrows/page/
+    // Home/End) work before the first click or Tab.
+    form.invoke_focus_primary();
     // `HotkeyBindDialog.Show(owner)` is `ShowDialog` — the owner is
     // disabled while it's up. `modal_dialog_open` runs LAST.
     modal_dialog_open(ctx);
