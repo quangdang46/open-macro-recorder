@@ -1543,6 +1543,58 @@ pub(crate) fn parse_color(s: &str) -> Result<u32, String> {
     Err(format!("uint.Parse(`{s}`)"))
 }
 
+/// Normalised form for comparing a hand-authored enum-name
+/// spelling: padding trimmed, ASCII case folded, and internal
+/// spaces dropped, so the dialog label (`Log Off`,
+/// `Greater Than`) and the enum name (`LogOff`, `GreaterThan`)
+/// the command list shows are the same spelling.
+pub(crate) fn enum_name_key(s: &str) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| *c != ' ')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// `SHUTDOWN` type field: the file stores the discriminant
+/// (1 ShutDown, 2 Reboot, 3 LogOff, 4 Lock), but the dialog
+/// combo and the command list name it (`Shutdown`, `Reboot`,
+/// `Log Off`, `Lock`), so a hand-authored line using the
+/// displayed name aborted the whole load on `int.Parse`.
+/// Accept the names like the mouse/keyboard event parsers do;
+/// numeric values (out-of-range included, inert at playback)
+/// and unknown-name errors are unchanged.
+pub(crate) fn parse_shutdown_type(s: &str) -> Result<i32, String> {
+    if let Ok(v) = parse_int(s) {
+        return Ok(v);
+    }
+    match enum_name_key(s).as_str() {
+        "shutdown" => Ok(1),
+        "reboot" => Ok(2),
+        "logoff" => Ok(3),
+        "lock" => Ok(4),
+        _ => Err(format!("int.Parse(`{s}`)")),
+    }
+}
+
+/// `MOVE WINDOW` state field as a FILE code (0 Normal,
+/// 1 Maximized, 2 Minimized — see `MoveWindowCommand`): the
+/// dialog radios read Maximize/Minimize/Normal, so those
+/// spellings (and the `-ized` forms) load instead of aborting
+/// the whole file. Numeric codes are unchanged; the caller
+/// still runs the code through `set_state_code`'s swap.
+pub(crate) fn parse_move_window_state(s: &str) -> Result<i32, String> {
+    if let Ok(v) = parse_int(s) {
+        return Ok(v);
+    }
+    match enum_name_key(s).as_str() {
+        "normal" => Ok(0),
+        "maximize" | "maximized" => Ok(1),
+        "minimize" | "minimized" => Ok(2),
+        _ => Err(format!("int.Parse(`{s}`)")),
+    }
+}
+
 /// A `0`/`1` flag field's value, tolerating padding around the
 /// digit — the same hand-authored-line tolerance the numeric
 /// fields (`int.Parse` grammar) and the word fields (mouse /
@@ -1628,10 +1680,17 @@ pub(crate) fn caption_and_tail_start(
         } else {
             colon_flag(fields[start]).map(|flag| (flag, true))
         };
+        // MOVE WINDOW's tail (the only `tail_len` past 1) opens
+        // with the state field, which may carry its dialog name
+        // (`Maximize`) instead of the file code; the rect fields
+        // after it stay integers.
+        let tail_like = fields[start + 1..].iter().enumerate().all(|(i, f)| {
+            parse_int(f).is_ok() || (tail_len == 6 && i == 0 && parse_move_window_state(f).is_ok())
+        });
         if !flag_like(positional)
             && colon_flag(positional).is_none()
             && anchored_flag.is_some()
-            && fields[start + 1..].iter().all(|f| parse_int(f).is_ok())
+            && tail_like
         {
             let (regex, colon) = anchored_flag.unwrap();
             let mut written = fields[1..start].join(" : ");
@@ -1782,7 +1841,7 @@ impl CommandParser for MiscCommandParser {
                 })
             }
             "SHUTDOWN" => mcr::shared_command(ShutdownCommand {
-                shut_type: parse_int(field(&fields, 1)?)?,
+                shut_type: parse_shutdown_type(field(&fields, 1)?)?,
             }),
             // Single raw text field: re-join the tail like OPEN
             // WEBSITE.
@@ -1821,7 +1880,7 @@ impl CommandParser for MiscCommandParser {
                     state: 0,
                     rect: Rect::EMPTY,
                 };
-                c.set_state_code(parse_int(field(&fields, tail + 1)?)?);
+                c.set_state_code(parse_move_window_state(field(&fields, tail + 1)?)?);
                 // File order `L : T : W : H`.
                 let l = parse_int(field(&fields, tail + 2)?)?;
                 let t = parse_int(field(&fields, tail + 3)?)?;

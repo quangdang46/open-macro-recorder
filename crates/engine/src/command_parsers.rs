@@ -798,7 +798,16 @@ impl CommandParser for IfParser {
                 // positional field, the whole tail is the
                 // compared text at the defaults.
                 let flag_like = |f: &str| flag_value(f).is_some();
-                let compare_like = |f: &str| matches!(f.trim(), "0" | "1" | "2" | "3");
+                // The compare type may carry its dialog/enum name
+                // (`Contains`, `Greater Than`, …) instead of the
+                // discriminant; it anchors the tail the same way.
+                let compare_like = |f: &str| {
+                    matches!(f.trim(), "0" | "1" | "2" | "3")
+                        || matches!(
+                            misc::enum_name_key(f).as_str(),
+                            "equals" | "contains" | "greaterthan" | "empty"
+                        )
+                };
                 let pair_like = |a: &str, b: &str| flag_like(a) && compare_like(b);
                 let colon_flag = colon_flag_value;
                 let anchored = fields.len() >= 4
@@ -846,13 +855,21 @@ impl CommandParser for IfParser {
                 let mut compare_type = ClipboardCompareType::Equals;
                 if let Some((f2, f3)) = tail {
                     not_equals = f2;
-                    contains = flag_value(f3).unwrap_or(false);
-                    compare_type = match f3.trim() {
-                        "1" => ClipboardCompareType::Contains,
-                        "2" => ClipboardCompareType::GreaterThan,
-                        "3" => ClipboardCompareType::Empty,
+                    // The discriminant may be spelled with the
+                    // dialog/enum name (`Contains`, `Greater
+                    // Than`, `Empty`, `Equals`): a hand-authored
+                    // name used to fall through to Equals and
+                    // flip the branch, unlike every other named
+                    // field. Unknown spellings keep the Equals
+                    // fallback, and `contains` stays derived
+                    // from the compare type as with `1`.
+                    compare_type = match misc::enum_name_key(f3).as_str() {
+                        "1" | "contains" => ClipboardCompareType::Contains,
+                        "2" | "greaterthan" => ClipboardCompareType::GreaterThan,
+                        "3" | "empty" => ClipboardCompareType::Empty,
                         _ => ClipboardCompareType::Equals,
                     };
+                    contains = compare_type == ClipboardCompareType::Contains;
                 }
                 mcr::shared_command(IfClipboardCommand {
                     compared_text: crate::unescape_text(&text),
@@ -2083,5 +2100,94 @@ mod tests {
             "WAIT FOR USER : 120 : 4 : 0 : 5000"
         );
         assert!(crate::mcr::parse_commands("WAIT FOR USER : garbage : 4 : 0 : 5000").is_err());
+    }
+
+    #[test]
+    fn enum_name_spellings_load_for_numeric_enum_fields() {
+        // SHUTDOWN, MOVE WINDOW state and IF CLIPBOARD compare
+        // type are the remaining numeric-enum `.mcr` fields: the
+        // dialogs and command list name them (Shutdown/Reboot/
+        // Log Off/Lock, Maximize/Minimize/Normal,
+        // Equals/Contains/GreaterThan/Empty), but a hand-authored
+        // line using the displayed name aborted the whole load
+        // (SHUTDOWN, MOVE WINDOW) or silently fell back to Equals
+        // (IF CLIPBOARD, flipping the branch). Like the mouse/
+        // keyboard event names and WAIT mode, the name spellings
+        // load and re-save in the canonical numeric form.
+        let round_trip = |line: &str| -> String {
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        for (line, expected) in [
+            ("SHUTDOWN : Shutdown", "SHUTDOWN : 1"),
+            ("SHUTDOWN : ShutDown", "SHUTDOWN : 1"),
+            ("SHUTDOWN : reboot", "SHUTDOWN : 2"),
+            ("SHUTDOWN : Log Off", "SHUTDOWN : 3"),
+            ("SHUTDOWN : LogOff", "SHUTDOWN : 3"),
+            ("SHUTDOWN : LOCK", "SHUTDOWN : 4"),
+            // Numeric forms unchanged, out-of-range included.
+            ("SHUTDOWN : 2", "SHUTDOWN : 2"),
+            ("SHUTDOWN : 9", "SHUTDOWN : 9"),
+            // MOVE WINDOW file codes: 0 Normal, 1 Maximized,
+            // 2 Minimized (the dialog radio labels).
+            (
+                "MOVE WINDOW : Notepad : 0 : Normal : 10 : 20 : 800 : 600",
+                "MOVE WINDOW : Notepad : 0 : 0 : 10 : 20 : 800 : 600",
+            ),
+            (
+                "MOVE WINDOW : Notepad : 0 : Maximize : 10 : 20 : 800 : 600",
+                "MOVE WINDOW : Notepad : 0 : 1 : 10 : 20 : 800 : 600",
+            ),
+            (
+                "MOVE WINDOW : Notepad : 1 : minimized : 10 : 20 : 800 : 600",
+                "MOVE WINDOW : Notepad : 1 : 2 : 10 : 20 : 800 : 600",
+            ),
+            // Overlapping-separator caption anchoring still finds
+            // the tail when the state is a word.
+            (
+                "MOVE WINDOW : a :: : b : 0 : Maximize : 10 : 20 : 800 : 600",
+                "MOVE WINDOW : a :: : b : 0 : 1 : 10 : 20 : 800 : 600",
+            ),
+            // IF CLIPBOARD compare type names.
+            (
+                "IF CLIPBOARD EQUALS : hello : 0 : Equals",
+                "IF CLIPBOARD EQUALS : hello : 0 : 0",
+            ),
+            (
+                "IF CLIPBOARD EQUALS : hello : 0 : Contains",
+                "IF CLIPBOARD EQUALS : hello : 0 : 1",
+            ),
+            (
+                "IF CLIPBOARD EQUALS : 5 : 1 : Greater Than",
+                "IF CLIPBOARD EQUALS : 5 : 1 : 2",
+            ),
+            (
+                "IF CLIPBOARD EQUALS : hello : 0 : empty",
+                "IF CLIPBOARD EQUALS : hello : 0 : 3",
+            ),
+            // Separator text before a word compare type anchors.
+            (
+                "IF CLIPBOARD EQUALS : a : b : 0 : Contains",
+                "IF CLIPBOARD EQUALS : a :: b : 0 : 1",
+            ),
+        ] {
+            assert_eq!(round_trip(line), expected, "`{line}`");
+            assert_eq!(round_trip(expected), expected, "`{expected}`");
+        }
+        // Unknown names keep the old behaviour: a parse error for
+        // SHUTDOWN/MOVE WINDOW, the Equals fallback for
+        // IF CLIPBOARD.
+        assert!(crate::mcr::parse_commands("SHUTDOWN : Hibernate").is_err());
+        assert!(crate::mcr::parse_commands(
+            "MOVE WINDOW : Notepad : 0 : Fullscreen : 10 : 20 : 800 : 600"
+        )
+        .is_err());
+        assert_eq!(
+            round_trip("IF CLIPBOARD EQUALS : hello : 0 : Bogus"),
+            "IF CLIPBOARD EQUALS : hello : 0 : 0"
+        );
     }
 }
