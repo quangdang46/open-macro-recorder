@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  e594c0b8, targeted green `-j1` flock on merged head:
+  app parse_time 4/0, ui hotkey_bind 5/0 Xvfb; both
+  fail-first): a hand-edited compact scheduled `Time`
+  (`"2130"`) read as a bare hour and clamped to 23:00,
+  and `"9:30m"` fired at 09:00; compact 3-4 digit and
+  unit-suffixed (`h`/`m`/`min`) spellings now parse to
+  the stated time, AM/PM composing, bare `"30m"` and
+  garbage still default. The HotkeyBind grid scrolled
+  blind with no current row; it now has a current row
+  (highlight while focused, click/keyboard carried,
+  selectable AT state) and type-ahead by macro file
+  (~1s buffer, same-char cycling, path-component
+  matching). Residuals: 5/6-digit `Time` runs keep the
+  legacy bare-hour clamp, type-ahead matches only the
+  macro-file column, current row can sit outside the
+  viewport after wheel scroll, real
+  launchd/schtasks/AT/Wayland/Windows/macOS DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   377937c9, targeted green `-j1` flock on merged head:
   app parse_time 3/0, ui hotkey_bind 3/0 Xvfb; both
   fail-first): a hand-edited scheduled `Time` with an
