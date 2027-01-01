@@ -14016,6 +14016,66 @@ mod tests {
         }
     }
 
+    /// Pointer cancel (window loses capture/activation mid-hold, OS
+    /// gesture takeover) delivers no pointer-up, so a hold-to-repeat
+    /// armed on mouse-down must clear on cancel too — otherwise the
+    /// repeat timer keeps scrolling/stepping with no button held
+    /// (sb-inside stays true) until the next press on that zone.
+    /// The multiline DlgEdit bar already clears on cancel; the
+    /// command-list, launcher and combo bars (4 zones each: page-up,
+    /// page-down, arrow-up, arrow-down) and both NumericUpDown
+    /// spinner halves must do the same.
+    #[test]
+    fn hold_to_repeat_clears_on_pointer_cancel() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let read = |rel: &str| std::fs::read_to_string(ui.join(rel)).unwrap();
+
+        // Each scrollbar zone that clears the repeat on release must
+        // pair that release with a cancel branch in the same handler.
+        for rel in ["command_list.slint", "launcher_window.slint"] {
+            let src = read(rel);
+            assert_eq!(
+                src.matches("sb-repeat-action = 0;").count(),
+                4,
+                "{rel}: expected 4 scrollbar repeat zones"
+            );
+            assert!(
+                src.matches("|| ev.kind == PointerEventKind.cancel")
+                    .count()
+                    >= 4,
+                "{rel}: every scrollbar arrow/page zone must clear \
+                 hold-to-repeat on pointer cancel, not only on release"
+            );
+        }
+        // ComboScrollBar is scoped so DlgEdit's already-correct
+        // sb-page cancel branches cannot satisfy this pin.
+        let base = read("edit_dialog_base.slint");
+        let combo = base
+            .split("component ComboScrollBar")
+            .nth(1)
+            .unwrap()
+            .split("export component EditableCombo")
+            .next()
+            .unwrap();
+        assert_eq!(
+            combo.matches("sb-repeat-action = 0;").count(),
+            4,
+            "ComboScrollBar: expected 4 scrollbar repeat zones"
+        );
+        assert!(
+            combo.matches("|| ev.kind == PointerEventKind.cancel").count() >= 4,
+            "ComboScrollBar: every arrow/page zone must clear \
+             hold-to-repeat on pointer cancel, not only on release"
+        );
+        // Both spinner halves.
+        let misc = read("dialogs/misc_widgets.slint");
+        assert!(
+            misc.matches("|| ev.kind == PointerEventKind.cancel").count() >= 2,
+            "WinSpinInt: both spinner halves must clear the repeat \
+             state on pointer cancel, not only on release"
+        );
+    }
+
     #[test]
     #[should_panic(expected = "startup trial dialog")]
     fn startup_gate_form_failure_is_fatal() {

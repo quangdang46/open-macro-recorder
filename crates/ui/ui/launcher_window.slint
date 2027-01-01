@@ -1172,8 +1172,9 @@ export component LauncherWindow inherits DialogWindow {
                                 && self.mouse-x < self.width
                                 && self.mouse-y >= 0px
                                 && self.mouse-y < self.height;
-                        } else if (ev.kind == PointerEventKind.up
-                                && ev.button == PointerEventButton.left) {
+                        } else if ((ev.kind == PointerEventKind.up
+                                    && ev.button == PointerEventButton.left)
+                                    || ev.kind == PointerEventKind.cancel) {
                             listview.sb-repeat-action = 0;
                         }
                     }
@@ -1197,8 +1198,9 @@ export component LauncherWindow inherits DialogWindow {
                                 && self.mouse-x < self.width
                                 && self.mouse-y >= 0px
                                 && self.mouse-y < self.height;
-                        } else if (ev.kind == PointerEventKind.up
-                                && ev.button == PointerEventButton.left) {
+                        } else if ((ev.kind == PointerEventKind.up
+                                    && ev.button == PointerEventButton.left)
+                                    || ev.kind == PointerEventKind.cancel) {
                             listview.sb-repeat-action = 0;
                         }
                     }
@@ -1300,8 +1302,9 @@ export component LauncherWindow inherits DialogWindow {
                                     && self.mouse-x < self.width
                                     && self.mouse-y >= 0px
                                     && self.mouse-y < self.height;
-                            } else if (ev.kind == PointerEventKind.up
-                                    && ev.button == PointerEventButton.left) {
+                            } else if ((ev.kind == PointerEventKind.up
+                                        && ev.button == PointerEventButton.left)
+                                        || ev.kind == PointerEventKind.cancel) {
                                 listview.sb-repeat-action = 0;
                             }
                         }
@@ -1342,8 +1345,9 @@ export component LauncherWindow inherits DialogWindow {
                                     && self.mouse-x < self.width
                                     && self.mouse-y >= 0px
                                     && self.mouse-y < self.height;
-                            } else if (ev.kind == PointerEventKind.up
-                                    && ev.button == PointerEventButton.left) {
+                            } else if ((ev.kind == PointerEventKind.up
+                                        && ev.button == PointerEventButton.left)
+                                        || ev.kind == PointerEventKind.cancel) {
                                 listview.sb-repeat-action = 0;
                             }
                         }
