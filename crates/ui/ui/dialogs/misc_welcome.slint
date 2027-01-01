@@ -237,9 +237,11 @@ export component WelcomeForm inherits DialogWindow {
 
         // C# listRecent is a ListBox, TabIndex 1:
         // Tab stops here, Up/Down move the selection (no wraparound,
-        // the desktop UI default). C# closes on SelectedIndexChanged
+        // the desktop UI default), Home/End jump to the first/last
+        // entry and PageUp/PageDown move by a page of visible rows.
+        // C# closes on SelectedIndexChanged
         // — the first arrow key opens the file,
-        // so arrows emit recent-picked immediately like the real
+        // so these keys emit recent-picked immediately like the real
         // control. Space does nothing (ListBox has no Space action).
         // Disabled — and skipped by Tab — when the list shows
         // "none found" (WelcomeForm_Load sets Enabled=false).
@@ -266,6 +268,23 @@ export component WelcomeForm inherits DialogWindow {
                         root.sel-index = root.sel-index < 0
                             ? root.shown-files.length - 1
                             : Math.max(root.sel-index - 1, 0);
+                        root.recent-picked(root.sel-index);
+                    }
+                    accept
+                } else if (event.text == Key.Home || event.text == Key.End
+                        || event.text == Key.PageUp
+                        || event.text == Key.PageDown) {
+                    if (root.has-recent && root.shown-files.length > 0) {
+                        root.sel-index = event.text == Key.Home ? 0
+                            : event.text == Key.End
+                                ? root.shown-files.length - 1
+                            : event.text == Key.PageDown
+                                ? Math.min(Math.max(root.sel-index, 0)
+                                    + root.visible-rows,
+                                    root.shown-files.length - 1)
+                                : Math.max((root.sel-index < 0
+                                    ? root.shown-files.length - 1
+                                    : root.sel-index) - root.visible-rows, 0);
                         root.recent-picked(root.sel-index);
                     }
                     accept

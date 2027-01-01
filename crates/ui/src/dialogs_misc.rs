@@ -4737,6 +4737,79 @@ mod tests {
         assert_eq!(draft.recent_files[0].as_path(), std::path::Path::new("f0.mcr"));
     }
 
+    /// The recent-files ListBox must answer the native list keys
+    /// beyond Up/Down: Home/End jump to the first/last entry and
+    /// PageUp/PageDown move by a page, each firing
+    /// SelectedIndexChanged (which opens the file) like the
+    /// arrows do. Without them those keys fall through dead
+    /// while the list owns focus.
+    #[test]
+    fn welcome_recent_list_home_end_page_keys_pick() {
+        crate::ui_test_harness::run_on_ui_thread(welcome_recent_list_home_end_page_keys_pick_body);
+    }
+
+    fn welcome_recent_list_home_end_page_keys_pick_body() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = WelcomeForm::new().unwrap();
+        let picked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        {
+            let picked = picked.clone();
+            form.on_recent_picked(move |i| picked.borrow_mut().push(i));
+        }
+        let files: Vec<PathBuf> = (0..5)
+            .map(|i| PathBuf::from(format!("f{i}.mcr")))
+            .collect();
+        apply_welcome_draft_to_form(&WelcomeDraft::from_recent_files(&files), &form);
+        form.show().unwrap();
+        pump();
+        form.invoke_focus_primary();
+        pump();
+        let key = |form: &WelcomeForm, k: Key| {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+            pump();
+        };
+        // Tab from the Record button into the recent list.
+        key(&form, Key::Tab);
+        key(&form, Key::End);
+        assert_eq!(
+            picked.borrow().as_slice(),
+            [4],
+            "End must pick the last recent file"
+        );
+        key(&form, Key::Home);
+        assert_eq!(
+            picked.borrow().as_slice(),
+            [4, 0],
+            "Home must pick the first recent file"
+        );
+        // The 56px box shows 4 rows at the default size, so a
+        // page down from the first entry lands on the last.
+        key(&form, Key::PageDown);
+        assert_eq!(
+            picked.borrow().as_slice(),
+            [4, 0, 4],
+            "PageDown must move the pick by a page"
+        );
+        key(&form, Key::PageUp);
+        assert_eq!(
+            picked.borrow().as_slice(),
+            [4, 0, 4, 0],
+            "PageUp must move the pick back by a page"
+        );
+        form.hide().unwrap();
+    }
+
     #[test]
     fn welcome_disable_startup_commits_on_any_close() {
         let mut s = Settings::default();
