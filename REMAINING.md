@@ -7,6 +7,30 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  1f2a7d88, targeted green `-j1` flock on merged head:
+  engine hand_authored_separator_spellings 1/0, ui
+  welcome_recent_list_type_ahead_picks 1/0 Xvfb; drained
+  from the timed-out 11:35 batch, engine slice finished
+  this run): a hand-authored `.mcr` line whose field
+  separator differed from canonical ` : ` (`GOTO:top`,
+  tab/NBSP around the colon, delay prefix `100:GOTO:top`)
+  matched no keyword and was silently dropped on load,
+  then a save baked the loss in; tab separators between
+  later fields aborted the whole file. Such lines now
+  load via a rescue re-split that only runs when the
+  canonical split drops or fails to build the line, so
+  payload colons (`12:30`, URLs, labels) stay verbatim
+  and malformed fields still error. Lowercase
+  `keycode<n>` escapes degraded to key 0; the escape
+  word is now ASCII-case-insensitive everywhere key
+  names are. Welcome recent-files list now answers
+  native ListBox type-ahead (1s prefix buffer, same-char
+  cycling, path-component matching) instead of typed
+  letters falling through dead. Residuals: pre-existing
+  fuzz_fixtures 3 fails and playback_fixtures 4 fails
+  verified at base, real AT/Wayland/Windows/macOS
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   de659ae0, targeted green `-j1` flock on merged head:
   engine mcr_parse 54/0, ui welcome_recent_list 1/0
   Xvfb; both fail-first): a hand-authored `.mcr` line
