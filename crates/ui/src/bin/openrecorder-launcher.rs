@@ -316,6 +316,15 @@ impl LauncherState {
             .map(|e| format!("{}, playing", e.hotkey_display()))
             .unwrap_or_default();
         window.set_playing_announcement(announcement.into());
+        // FocusedItem VIEW row for the dotted focus rectangle: the
+        // `focus` entry id mapped through the (possibly sorted)
+        // view; a focus id with no row left paints no rect.
+        let focused = self
+            .focus
+            .and_then(|id| self.view_order.iter().position(|&e| e == id))
+            .map(|pos| pos as i32)
+            .unwrap_or(-1);
+        window.set_focused_index(focused);
         window.set_rows(ModelRc::new(VecModel::from(rows)));
         self.last_signature = (entries.len(), playing);
     }
@@ -2136,8 +2145,8 @@ fn selection_changed(
 /// last plain/Ctrl-clicked row made a following Shift+click /
 /// Shift+arrow range from the wrong row, and Delete/Play then acted
 /// on entries the user never ranged over. Same rule as the
-/// recorder's `on_focus_changed`. No repaint: the anchor has no
-/// focus rect in this list.
+/// recorder's `on_focus_changed`. No rows repaint: the Slint side
+/// already moved `focused-index` (the focus rect) on mouse-down.
 fn focus_changed(state: &Rc<RefCell<LauncherState>>, row: i32) {
     let mut st = state.borrow_mut();
     st.reset_type_ahead();
@@ -2429,6 +2438,9 @@ fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key
         // this row, not from this row.
         let idx = state.borrow().view_order[new_row as usize];
         state.borrow_mut().focus = Some(idx);
+        // No rows rebuild on this path, so push the focus-rect row
+        // directly — it is the only visible sign the focus moved.
+        window.set_focused_index(new_row);
         return;
     }
     if shift {
@@ -6727,6 +6739,86 @@ mod tests {
         let text = super::save_settings_error_text(&long);
         assert!(text.chars().count() <= 384 + 96, "{}", text.chars().count());
         assert!(text.contains("tail.json"), "{text}");
+    }
+
+    /// The focused item carries the dotted focus rectangle while
+    /// the list holds keyboard focus (comctl32 `LVIS_FOCUSED`).
+    /// Ctrl+Down moves only the focus, leaving the selection on
+    /// row 1: without a rect on row 2 the user cannot see which
+    /// row Space/Shift+arrow will act on. Losing list focus (a
+    /// toolbar press) hides the rect; the empty-area sentinel
+    /// clears the focused item with the selection.
+    #[test]
+    fn launcher_focus_rect_tracks_focused_row() {
+        openrecorder_ui::ui_test_harness::run_on_ui_thread(
+            launcher_focus_rect_tracks_focused_row_body,
+        );
+    }
+
+    fn launcher_focus_rect_tracks_focused_row_body() {
+        use openrecorder_engine::backends::MockHost;
+        use openrecorder_engine::settings::Settings;
+        use openrecorder_ui::launcher::LauncherStore;
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let runtime = LauncherRuntime::with_hosts(
+            LauncherStore {
+                entries: (0..4)
+                    .map(|i| entry(0x41 + i, &format!("m{i}.mcr")))
+                    .collect(),
+                start_minimized: true,
+            },
+            Arc::new(MockHost::new()),
+            Box::new(MockHost::new()),
+            Settings::default(),
+        );
+        let state = Rc::new(RefCell::new(LauncherState::new(runtime)));
+        let window = super::LauncherWindow::new().unwrap();
+        state.borrow_mut().refresh_rows(&window);
+        window.show().unwrap();
+        pump();
+        window.invoke_focus_list();
+        pump();
+        assert_eq!(window.get_focus_rect_row(), -1, "no focused item yet");
+        // Plain click row 1: selection and focus land there.
+        super::selection_changed(&state, &window, 1, false, false);
+        pump();
+        assert_eq!(window.get_focus_rect_row(), 1);
+        // Ctrl+Down: focus-only move to the unselected row 2.
+        super::key_navigate(&state, &window, 1, 1);
+        pump();
+        assert_eq!(state.borrow().selection, BTreeSet::from([1]));
+        assert_eq!(
+            window.get_focus_rect_row(),
+            2,
+            "focus rect must follow the Ctrl+arrow focus-only move"
+        );
+        // A toolbar press takes keyboard focus off the list: the
+        // rect hides even though the focused item is unchanged.
+        window.window().dispatch_event(WindowEvent::PointerPressed {
+            position: slint::LogicalPosition::new(30.0, 45.0),
+            button: PointerEventButton::Left,
+        });
+        pump();
+        assert_eq!(window.get_focus_rect_row(), -1, "unfocused list, no rect");
+        window.window().dispatch_event(WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(30.0, 45.0),
+            button: PointerEventButton::Left,
+        });
+        pump();
+        // Empty-area plain click clears focus with the selection.
+        window.invoke_focus_list();
+        super::selection_changed(&state, &window, -1, false, false);
+        pump();
+        assert_eq!(window.get_focus_rect_row(), -1);
+        window.hide().unwrap();
     }
 
     /// Row selection modifiers are the ones held at mouse-DOWN
