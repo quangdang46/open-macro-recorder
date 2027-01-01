@@ -16591,10 +16591,19 @@ fn sh_single_quote(s: &str) -> String {
 /// string as an hour and defaulted to 09:00, so the entry
 /// silently fired at the wrong time. Those spellings are
 /// recognized strictly (see [`parse_separator_time`]) so
-/// garbage still defaults instead of being guessed at.
+/// garbage still defaults instead of being guessed at. The
+/// same applies to compact digits (`2130`, `930`) and a
+/// trailing unit suffix on the colon form (`9:30m`,
+/// `21:30h`): the digit run was read as a bare hour and
+/// clamped (`2130` fired at 23:00), and the suffixed minute
+/// part failed to parse and defaulted to 0. Those spellings
+/// are recognized strictly too (see [`parse_compact_time`]).
 pub fn parse_time(t: &str) -> (i32, i32) {
     let (body, pm) = strip_am_pm_marker(t);
-    let (h, m) = match parse_separator_time(body) {
+    // Compact first: `2130h` is compact digits plus a unit
+    // suffix, but the separator parser would read it as a
+    // bare hour 2130 with no minutes and clamp to 23:00.
+    let (h, m) = match parse_compact_time(body).or_else(|| parse_separator_time(body)) {
         Some(pair) => pair,
         None => {
             let parts: Vec<&str> = (if body.is_empty() { "09:00" } else { body })
@@ -16681,12 +16690,95 @@ fn parse_separator_time(body: &str) -> Option<(i32, i32)> {
     rest_ok.then_some((hour, minute))
 }
 
+/// Strict compact/unit-suffix `Time` spellings: compact
+/// digits `2130`/`930`/`0930` (last two digits are the
+/// minutes), either form with a trailing unit suffix
+/// (`2130h`, `930m`, `9:30m`, `21:30h`, `9:30min`), and
+/// the colon form with ignored seconds before the suffix
+/// (`9:30:45m`, like `9:30:45`). The whole string must be
+/// the time, so garbage (`2130x`, `21 30`, `9:30mm`)
+/// returns `None` and keeps the colon path's default
+/// instead of being guessed at. Deliberately not accepted:
+/// a bare minute suffix (`30m` states no hour, and
+/// inventing 00:30 would guess one), signed compact digits
+/// (`-930` keeps the legacy bare-hour reading), and digit
+/// runs of other lengths (a bare hour like `7`, or a longer
+/// run, keeps its existing reading). Overflow defaults
+/// exactly like the colon form (hour 9, minute 0); range
+/// clamping is the caller's, shared with every spelling.
+fn parse_compact_time(body: &str) -> Option<(i32, i32)> {
+    fn unit_suffix(rest: &str) -> bool {
+        rest.is_empty()
+            || rest.eq_ignore_ascii_case("m")
+            || rest.eq_ignore_ascii_case("min")
+            || rest.eq_ignore_ascii_case("h")
+    }
+    let s = body.trim();
+    let bytes = s.as_bytes();
+    // Compact digits, optionally unit-suffixed. No sign: a
+    // signed run is the legacy bare-hour spelling, not this.
+    let digit_end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if (3..=4).contains(&digit_end) && unit_suffix(s[digit_end..].trim()) {
+        let (hour, minute) = s[..digit_end].split_at(digit_end - 2);
+        return Some((
+            hour.parse::<i32>().unwrap_or(9),
+            minute.parse::<i32>().unwrap_or(0),
+        ));
+    }
+    // Colon form with a required unit suffix; without the
+    // suffix the legacy colon path already handles it.
+    let mut i = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let hour_start = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if i == hour_start {
+        return None;
+    }
+    let hour = s[..i].parse::<i32>().unwrap_or(9);
+    let skip_spaces = |mut j: usize| {
+        while bytes.get(j) == Some(&b' ') {
+            j += 1;
+        }
+        j
+    };
+    i = skip_spaces(i);
+    if bytes.get(i) != Some(&b':') {
+        return None;
+    }
+    i = skip_spaces(i + 1);
+    let minute_start = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    if i == minute_start {
+        return None;
+    }
+    let minute = s[minute_start..i].parse::<i32>().unwrap_or(0);
+    i = skip_spaces(i);
+    if bytes.get(i) == Some(&b':') {
+        // Optional `:ss` seconds, ignored like the colon form.
+        i = skip_spaces(i + 1);
+        let second_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == second_start {
+            return None;
+        }
+        i = skip_spaces(i);
+    }
+    let rest = s[i..].trim();
+    (!rest.is_empty() && unit_suffix(rest)).then_some((hour, minute))
+}
+
 /// Split a trailing AM/PM marker off a stored `Time` spelling:
 /// `(body, Some(is_pm))`, or `(t, None)` when there is no
 /// marker. Plain and dotted spellings, glued or spaced, any
 /// case; the character before the marker must end a number
 /// (a digit, optionally across whitespace) or a strict
-/// `h`/`.`-separator time (`9h PM`, `9h30m pm`), so a word
+/// `h`/`.`-separator or compact/unit-suffix time (`9h PM`,
+/// `9h30m pm`, `9:30m pm`), so a word
 /// merely ending in the marker letters is not a time.
 fn strip_am_pm_marker(t: &str) -> (&str, Option<bool>) {
     let trimmed = t.trim_end();
@@ -16703,6 +16795,7 @@ fn strip_am_pm_marker(t: &str) -> (&str, Option<bool>) {
             let body = &trimmed[..body.len()];
             if body.trim_end().ends_with(|c: char| c.is_ascii_digit())
                 || parse_separator_time(body).is_some()
+                || parse_compact_time(body).is_some()
             {
                 return (body.trim_end(), Some(is_pm));
             }
@@ -19036,6 +19129,52 @@ mod tests {
         assert_eq!(parse_time(".30"), (9, 0));
         assert_eq!(parse_time("9h30x"), (9, 0));
         assert_eq!(parse_time("team pm"), (9, 0));
+    }
+
+    #[test]
+    fn parse_time_accepts_compact_and_unit_suffix() {
+        // Hand-edited compact `Time` spellings are the time the
+        // user plainly meant, but the colon-only split read the
+        // whole digit run as an hour and clamped it, so `2130`
+        // silently fired at 23:00 instead of 21:30; a trailing
+        // unit suffix (`9:30m`) made the minute part fail to
+        // parse and default to 0, firing at 09:00.
+        assert_eq!(parse_time("2130"), (21, 30));
+        assert_eq!(parse_time("930"), (9, 30));
+        assert_eq!(parse_time("0930"), (9, 30));
+        assert_eq!(parse_time("0000"), (0, 0));
+        assert_eq!(parse_time(" 2130 "), (21, 30));
+        assert_eq!(parse_time("9:30m"), (9, 30));
+        assert_eq!(parse_time("21:30h"), (21, 30));
+        assert_eq!(parse_time("9:30min"), (9, 30));
+        assert_eq!(parse_time("9:30 M"), (9, 30));
+        assert_eq!(parse_time("21:30H"), (21, 30));
+        assert_eq!(parse_time("2130h"), (21, 30));
+        assert_eq!(parse_time("930m"), (9, 30));
+        // The AM/PM marker composes with both spellings,
+        // including after a trailing unit suffix; a redundant
+        // marker on a 24-hour compact value keeps the hour.
+        assert_eq!(parse_time("930pm"), (21, 30));
+        assert_eq!(parse_time("1230am"), (0, 30));
+        assert_eq!(parse_time("1230 PM"), (12, 30));
+        assert_eq!(parse_time("2130pm"), (21, 30));
+        assert_eq!(parse_time("9:30m pm"), (21, 30));
+        assert_eq!(parse_time("9:30h PM"), (21, 30));
+        // Out-of-range values clamp exactly like the colon form.
+        assert_eq!(parse_time("9999"), (23, 59));
+        assert_eq!(parse_time("99:99m"), (23, 59));
+        // Deliberately not accepted: a bare minute suffix has
+        // no hour to attach to (`30m` is not a wall-clock time,
+        // and guessing 00:30 would invent one), an internal
+        // space or trailing junk breaks the whole-string
+        // spelling, and signed compact digits keep the legacy
+        // bare-hour reading instead of guessing a sign.
+        assert_eq!(parse_time("30m"), (9, 0));
+        assert_eq!(parse_time("21 30"), (9, 0));
+        assert_eq!(parse_time("2130x"), (9, 0));
+        assert_eq!(parse_time("9:30x"), (9, 0));
+        assert_eq!(parse_time("9:30mm"), (9, 0));
+        assert_eq!(parse_time("-930"), (0, 0));
     }
 
     #[test]
