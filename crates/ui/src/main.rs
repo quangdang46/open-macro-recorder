@@ -160,6 +160,17 @@ fn push_menu_nav_state(win: &ui::MainWindow, ns: &ui::menu_nav::MenuNavState) {
     win.set_menu_sub2(ns.sub2);
 }
 
+/// Bump the panels' reveal request after a menu/context
+/// navigation key or type-ahead character. A key clamped at a
+/// panel edge leaves the selection unchanged, so no
+/// selection-change reveal fires — yet wheel scrolling may have
+/// left the highlighted row outside the viewport. The panels
+/// answer every bump with the same minimum-scroll reveal, a
+/// no-op when the row is already visible.
+fn bump_nav_reveal(win: &ui::MainWindow) {
+    win.set_nav_reveal_request(win.get_nav_reveal_request().wrapping_add(1));
+}
+
 /// Gather the `context_nav` inputs from the live window: current nav
 /// state, top-level rows, and sub/leaf rows for the open sub1/sub2
 /// popups. Shared by `context-nav-key` and `context-nav-char`.
@@ -1445,6 +1456,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     {
                         let ns = ui::menu_nav::type_ahead(&st, &needle, &ctx);
                         push_menu_nav_state(&win, &ns);
+                        bump_nav_reveal(&win);
                         return;
                     }
                 }
@@ -1458,6 +1470,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 type_buf.borrow_mut().reset();
                 let res = ui::menu_nav::nav_key(&st, key, &ctx);
                 push_menu_nav_state(&win, &res.state);
+                bump_nav_reveal(&win);
                 // Enter on a leaf fires the same callback a click would —
                 // `invoke_*` runs the `on_menu_action`/`on_insert_command`
                 // handlers registered above.
@@ -1501,6 +1514,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 };
                 let ns = ui::menu_nav::type_ahead(&st, &needle, &ctx);
                 push_menu_nav_state(&win, &ns);
+                bump_nav_reveal(&win);
                 true
             })
             .unwrap_or(false)
@@ -1542,6 +1556,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     {
                         let ns = ui::context_nav::type_ahead(&st, &needle, &ctx);
                         push_context_nav_state(&win, &ns);
+                        bump_nav_reveal(&win);
                         return;
                     }
                 }
@@ -1552,6 +1567,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 type_buf.borrow_mut().reset();
                 let res = ui::context_nav::nav_key(&st, key, &ctx);
                 push_context_nav_state(&win, &res.state);
+                bump_nav_reveal(&win);
                 if res.dismiss {
                     win.set_context_menu_visible(false);
                 }
@@ -1611,6 +1627,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 };
                 let ns = ui::context_nav::type_ahead(&st, &needle, &ctx);
                 push_context_nav_state(&win, &ns);
+                bump_nav_reveal(&win);
                 true
             })
             .unwrap_or(false)

@@ -603,6 +603,12 @@ export component MainWindow inherits Window {
     in-out property <int> menu-sel-leaf: -1;
     in-out property <int> menu-sub1: -1;
     in-out property <int> menu-sub2: -1;
+    // Bumped by Rust on every menu/context navigation key and
+    // type-ahead character so the open panel reveals its
+    // highlighted row even when the key was clamped at an edge
+    // and the selection did not change (wheel scrolling can
+    // leave it outside the panel viewport).
+    in-out property <int> nav-reveal-request: 0;
 
     // the desktop UI ProcessCmdKey suppression: ToolStripMenuItem.ShortcutKeys
     // are dead while ANY dropdown/menu owns the keyboard — the menu-strip
@@ -1953,6 +1959,7 @@ export component MainWindow inherits Window {
             sel-drop <=> root.menu-sel-drop;
             sel-mid <=> root.menu-sel-mid;
             sel-leaf <=> root.menu-sel-leaf;
+            reveal-request: root.nav-reveal-request;
             menu-action(a) => { root.menu-action(a); }
             insert-command(a) => { root.insert-command(a); }
             // Outside press / item activation closed the menu — leave
@@ -1999,6 +2006,7 @@ export component MainWindow inherits Window {
             sel-top <=> root.context-nav-sel-top;
             sel-sub <=> root.context-nav-sel-sub;
             sel-leaf <=> root.context-nav-sel-leaf;
+            reveal-request: root.nav-reveal-request;
             item-activated(a) => { root.context-menu-action(a); }
             dismissed => {
                 root.context-nav-sel-top = -1;

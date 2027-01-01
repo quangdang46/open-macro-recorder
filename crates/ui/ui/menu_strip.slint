@@ -145,6 +145,11 @@ export component MenuLeafPanel inherits Rectangle {
     // the row under the pointer (and the highlight persists after the
     // pointer leaves, like the desktop UI `Selected`).
     in-out property <int> key-sel: -1;
+    // Navigation-key counter (MainWindow `nav-reveal-request`):
+    // reveal the highlighted row on every bump, even when a
+    // clamped key left the selection unchanged after wheel
+    // scrolling (`changed is-key-sel` stays silent then).
+    in property <int> reveal-request: 0;
     // Full content height (rows only, excluding the 1px top/bottom
     // border) — the parent passes sub-h - 2. The IF leaf is 374px;
     // in a body shorter than that the parent clamps this panel's
@@ -187,6 +192,16 @@ export component MenuLeafPanel inherits Rectangle {
             // MenuMidPanel): reveal the highlighted row with the
             // minimum scroll; no-op when the content fits.
             property <bool> is-key-sel: root.key-sel == i;
+            property <int> reveal-req: root.reveal-request;
+            changed reveal-req => {
+                if (is-key-sel) {
+                    if (self.y < -flick.content-y) {
+                        flick.content-y = -self.y;
+                    } else if (self.y + self.height > -flick.content-y + flick.height) {
+                        flick.content-y = -(self.y + self.height - flick.height);
+                    }
+                }
+            }
             changed is-key-sel => {
                 if (is-key-sel) {
                     if (self.y < -flick.content-y) {
@@ -348,6 +363,11 @@ export component MenuMidPanel inherits Rectangle {
     // mouse-opened/switch popup also clears `sel-leaf` since the new
     // leaf dropdown has no selection yet (mouse-open convention).
     in-out property <int> key-sel: -1;
+    // Navigation-key counter (MainWindow `nav-reveal-request`):
+    // reveal the highlighted row on every bump, even when a
+    // clamped key left the selection unchanged after wheel
+    // scrolling (`changed is-key-sel` stays silent then).
+    in property <int> reveal-request: 0;
     in-out property <int> sel-leaf: -1;
     // Viewport width (body px) and this panel's absolute x — used to
     // flip leaf popups left when they'd overflow the right edge
@@ -403,6 +423,16 @@ export component MenuMidPanel inherits Rectangle {
             // MenuDropPanel): reveal the highlighted row with the
             // minimum scroll; no-op when the content fits.
             property <bool> is-key-sel: root.key-sel == i;
+            property <int> reveal-req: root.reveal-request;
+            changed reveal-req => {
+                if (is-key-sel) {
+                    if (self.y < -flick.content-y) {
+                        flick.content-y = -self.y;
+                    } else if (self.y + self.height > -flick.content-y + flick.height) {
+                        flick.content-y = -(self.y + self.height - flick.height);
+                    }
+                }
+            }
             changed is-key-sel => {
                 if (is-key-sel) {
                     if (self.y < -flick.content-y) {
@@ -617,6 +647,7 @@ export component MenuMidPanel inherits Rectangle {
         content-h: root.items[root.open-sub].sub-h * 1px - 2px;
         items: root.items[root.open-sub].children;
         key-sel <=> root.sel-leaf;
+        reveal-request: root.reveal-request;
         item-activated(a, k) => { root.item-activated(a, k); }
     }
 }
@@ -815,6 +846,11 @@ export component MenuDropPanel inherits Rectangle {
     // mouse-driven popup open/switch also clears the deeper sel state
     // since the new dropdowns have no selection yet.
     in-out property <int> key-sel: -1;
+    // Navigation-key counter (MainWindow `nav-reveal-request`):
+    // reveal the highlighted row on every bump, even when a
+    // clamped key left the selection unchanged after wheel
+    // scrolling (`changed is-key-sel` stays silent then).
+    in property <int> reveal-request: 0;
     in-out property <int> sel-mid: -1;
     in-out property <int> sel-leaf: -1;
     // Viewport width (body px) — submenus flip left when they'd overflow
@@ -906,6 +942,16 @@ export component MenuDropPanel inherits Rectangle {
                 // -content-y + flick.height]. No-op when the content fits
                 // (content-y stays 0 and every row is in view).
                 property <bool> is-key-sel: root.key-sel == i;
+                property <int> reveal-req: root.reveal-request;
+                changed reveal-req => {
+                    if (is-key-sel) {
+                        if (self.y < -flick.content-y) {
+                            flick.content-y = -self.y;
+                        } else if (self.y + self.height > -flick.content-y + flick.height) {
+                            flick.content-y = -(self.y + self.height - flick.height);
+                        }
+                    }
+                }
                 changed is-key-sel => {
                     if (is-key-sel) {
                         if (self.y < -flick.content-y) {
@@ -1119,6 +1165,7 @@ export component MenuDropPanel inherits Rectangle {
         vp-w: root.vp-w;
         open-sub <=> root.open-sub2;
         key-sel <=> root.sel-mid;
+        reveal-request: root.reveal-request;
         sel-leaf <=> root.sel-leaf;
         item-activated(a, k) => { root.item-activated(a, k); }
     }
@@ -1434,6 +1481,9 @@ export component MenuDropOverlay inherits Rectangle {
     in-out property <int> sel-drop: -1;
     in-out property <int> sel-mid: -1;
     in-out property <int> sel-leaf: -1;
+    // Navigation-key counter forwarded to every dropdown panel
+    // so a clamped key still reveals the highlighted row.
+    in property <int> reveal-request: 0;
 
     callback menu-action(string);
     callback insert-command(string);
@@ -1485,6 +1535,7 @@ export component MenuDropOverlay inherits Rectangle {
         open-sub2 <=> root.open-sub2;
         vp-w: root.width;
         key-sel <=> root.sel-drop;
+        reveal-request: root.reveal-request;
         sel-mid <=> root.sel-mid;
         sel-leaf <=> root.sel-leaf;
         item-activated(a, k) => {
@@ -1517,6 +1568,7 @@ export component MenuDropOverlay inherits Rectangle {
         open-sub2 <=> root.open-sub2;
         vp-w: root.width;
         key-sel <=> root.sel-drop;
+        reveal-request: root.reveal-request;
         sel-mid <=> root.sel-mid;
         sel-leaf <=> root.sel-leaf;
         item-activated(a, k) => {
@@ -1549,6 +1601,7 @@ export component MenuDropOverlay inherits Rectangle {
         open-sub2 <=> root.open-sub2;
         vp-w: root.width;
         key-sel <=> root.sel-drop;
+        reveal-request: root.reveal-request;
         sel-mid <=> root.sel-mid;
         sel-leaf <=> root.sel-leaf;
         item-activated(a, k) => {
@@ -1584,6 +1637,7 @@ export component MenuDropOverlay inherits Rectangle {
         open-sub2 <=> root.open-sub2;
         vp-w: root.width;
         key-sel <=> root.sel-drop;
+        reveal-request: root.reveal-request;
         sel-mid <=> root.sel-mid;
         sel-leaf <=> root.sel-leaf;
         item-activated(a, k) => {
@@ -1616,6 +1670,7 @@ export component MenuDropOverlay inherits Rectangle {
         open-sub2 <=> root.open-sub2;
         vp-w: root.width;
         key-sel <=> root.sel-drop;
+        reveal-request: root.reveal-request;
         sel-mid <=> root.sel-mid;
         sel-leaf <=> root.sel-leaf;
         item-activated(a, k) => {
@@ -1650,6 +1705,7 @@ export component MenuDropOverlay inherits Rectangle {
         open-sub2 <=> root.open-sub2;
         vp-w: root.width;
         key-sel <=> root.sel-drop;
+        reveal-request: root.reveal-request;
         sel-mid <=> root.sel-mid;
         sel-leaf <=> root.sel-leaf;
         item-activated(a, k) => {
@@ -1684,6 +1740,7 @@ export component MenuDropOverlay inherits Rectangle {
         open-sub2 <=> root.open-sub2;
         vp-w: root.width;
         key-sel <=> root.sel-drop;
+        reveal-request: root.reveal-request;
         sel-mid <=> root.sel-mid;
         sel-leaf <=> root.sel-leaf;
         item-activated(a, k) => {
