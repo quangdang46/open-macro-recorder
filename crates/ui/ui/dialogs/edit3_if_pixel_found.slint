@@ -89,7 +89,11 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
         key-pressed(event) => {
-            if (event.text == Key.F2) {
+            // Bare F2 only: a modified chord (Ctrl/Alt/Shift/
+            // Win+F2) must not latch the pick/confirm.
+            if (!event.modifiers.control && !event.modifiers.alt
+                    && !event.modifiers.shift && !event.modifiers.meta
+                    && event.text == Key.F2) {
                 root.f2-down = true;
                 return accept;
             }

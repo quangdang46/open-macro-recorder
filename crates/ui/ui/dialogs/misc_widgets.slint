@@ -287,11 +287,19 @@ export component WinSpinInt inherits Rectangle {
         focus-on-tab-navigation: false;
         capture-key-pressed(event) => {
             if (!root.enabled) { return reject; }
-            if (event.text == Key.UpArrow) {
+            // Bare arrows only: Shift+arrow is text selection in
+            // the edit part and Ctrl/Alt/Win+arrow are not spin
+            // keys — modified chords fall through instead of
+            // stepping (and rewriting) the typed value.
+            if (!event.modifiers.control && !event.modifiers.alt
+                    && !event.modifiers.shift && !event.modifiers.meta
+                    && event.text == Key.UpArrow) {
                 root.step-by(1);
                 return accept;
             }
-            if (event.text == Key.DownArrow) {
+            if (!event.modifiers.control && !event.modifiers.alt
+                    && !event.modifiers.shift && !event.modifiers.meta
+                    && event.text == Key.DownArrow) {
                 root.step-by(-1);
                 return accept;
             }
@@ -915,27 +923,34 @@ export component WinTrackBar inherits Rectangle {
         }
 
         capture-key-pressed(event) => {
-            if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {
+            // Bare keys only: Ctrl/Alt/Shift+arrow and Win+arrow
+            // (a window-management chord) are not track-bar keys
+            // and must fall through instead of moving the thumb.
+            let bare = !event.modifiers.control && !event.modifiers.alt
+                && !event.modifiers.shift && !event.modifiers.meta;
+            if (bare && (event.text == Key.LeftArrow
+                    || event.text == Key.DownArrow)) {
                 root.value = Math.max(root.minimum, root.value - 1);
                 return accept;
             }
-            if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
+            if (bare && (event.text == Key.RightArrow
+                    || event.text == Key.UpArrow)) {
                 root.value = Math.min(root.maximum, root.value + 1);
                 return accept;
             }
-            if (event.text == Key.PageUp) {
+            if (bare && event.text == Key.PageUp) {
                 root.value = Math.min(root.maximum, root.value + 5);
                 return accept;
             }
-            if (event.text == Key.PageDown) {
+            if (bare && event.text == Key.PageDown) {
                 root.value = Math.max(root.minimum, root.value - 5);
                 return accept;
             }
-            if (event.text == Key.Home) {
+            if (bare && event.text == Key.Home) {
                 root.value = root.minimum;
                 return accept;
             }
-            if (event.text == Key.End) {
+            if (bare && event.text == Key.End) {
                 root.value = root.maximum;
                 return accept;
             }
