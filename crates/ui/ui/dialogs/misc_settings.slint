@@ -286,10 +286,20 @@ export component SettingsForm inherits DialogWindow {
         width: 473px;
         height: 21px;
         capture-key-pressed(event) => {
-            if event.text == Key.RightArrow || event.text == Key.DownArrow {
+            // Bare arrows only, like the radio-group arrows:
+            // Ctrl/Alt/Shift+arrow and Win+arrow (a window-
+            // management chord) are not tab keys and must fall
+            // through instead of switching tabs.
+            if !event.modifiers.control && !event.modifiers.alt
+                    && !event.modifiers.shift && !event.modifiers.meta
+                    && (event.text == Key.RightArrow
+                        || event.text == Key.DownArrow) {
                 if root.current-tab < 3 { root.current-tab += 1; }
                 accept
-            } else if event.text == Key.LeftArrow || event.text == Key.UpArrow {
+            } else if !event.modifiers.control && !event.modifiers.alt
+                    && !event.modifiers.shift && !event.modifiers.meta
+                    && (event.text == Key.LeftArrow
+                        || event.text == Key.UpArrow) {
                 if root.current-tab > 0 { root.current-tab -= 1; }
                 accept
             } else {
