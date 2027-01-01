@@ -7,6 +7,22 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  377937c9, targeted green `-j1` flock on merged head:
+  app parse_time 3/0, ui hotkey_bind 3/0 Xvfb; both
+  fail-first): a hand-edited scheduled `Time` with an
+  h/dot separator (`"21h30"`, `"9.30"`, `"9h30m"`)
+  silently fired at 09:00 on every backend; such
+  spellings (strict whole-string, AM/PM composing,
+  garbage still defaults) now parse to the stated time.
+  The HotkeyBind dialog grid had no tab stop, so rows
+  below the fold were unreachable by keyboard; the grid
+  is now focusable on open and scrolls with
+  Up/Down/PageUp/PageDown/Home/End/Left/Right.
+  Residuals: compact `"2130"` and `"9:30m"` spellings,
+  grid has no cell-selection/type-ahead, real
+  launchd/schtasks/AT/Wayland/Windows/macOS DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   45f61062, targeted green `-j1` flock on merged head:
   app parse_time 2/0, ui text_field_context_menu 4/0
   Xvfb; both fail-first): a hand-edited scheduled
