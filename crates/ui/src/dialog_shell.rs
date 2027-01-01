@@ -11364,6 +11364,93 @@ mod tests {
         assert_eq!(wired, total, "every ComboPopup must forward field-label");
     }
 
+    /// Clamped-edge navigation keys must still reveal the
+    /// highlighted row after wheel scrolling. Wheel scrolling a
+    /// combo dropdown / menu panel does not move the highlight, so
+    /// it can sit far outside the viewport; a key that does not
+    /// change the highlight because it is clamped at an edge (Up
+    /// on the first row, Down on the last, Home/End/Page/type-
+    /// ahead landing on the already-highlighted row) fired no
+    /// `changed highlighted-index` / `changed is-key-sel`, so the
+    /// reveal-on-change never ran and the keypress appeared to do
+    /// nothing. Every navigation key now also bumps a reveal
+    /// request the dropdown/panels honour with the same
+    /// minimum-scroll reveal (a no-op when already visible).
+    #[test]
+    fn clamped_nav_keys_reveal_highlight_after_wheel_scroll() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let base = std::fs::read_to_string(ui.join("edit_dialog_base.slint")).unwrap();
+        // Combo: one reveal helper (internal viewport + request
+        // bump for the external popup), called from every open-
+        // dropdown navigation path: move-by (arrows/Page), Home,
+        // End, and type-ahead apply.
+        assert!(
+            base.contains("function reveal-highlight()"),
+            "EditableCombo needs a reveal helper for clamped keys"
+        );
+        assert!(
+            base.contains("root.reveal-request += 1;"),
+            "reveal helper must bump the external popup's request"
+        );
+        assert!(
+            base.matches("root.reveal-highlight();").count() >= 4,
+            "move-by/Home/End/type-ahead must all reveal, found {}",
+            base.matches("root.reveal-highlight();").count()
+        );
+        assert!(
+            base.contains("changed reveal-request =>"),
+            "ComboPopup must reveal on request, not only on change"
+        );
+        // Every ComboPopup usage forwards the owning combo's
+        // reveal request (all real combos use the external popup).
+        let dir = ui.join("dialogs");
+        let (mut total, mut wired) = (0usize, 0usize);
+        for entry in std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.extension().is_none_or(|x| x != "slint") {
+                continue;
+            }
+            let slint = std::fs::read_to_string(&path).unwrap();
+            for chunk in slint.split("ComboPopup {").skip(1) {
+                total += 1;
+                let block = chunk.split("\n    }").next().unwrap_or("");
+                if block.contains("reveal-request:") && block.contains(".reveal-request;") {
+                    wired += 1;
+                }
+            }
+        }
+        assert!(total >= 15, "scan found only {total} ComboPopup usages");
+        assert_eq!(wired, total, "every ComboPopup must forward reveal-request");
+        // Menus: each scrollable panel (menu leaf/mid/drop,
+        // context leaf/sub/top) reveals its highlighted row on
+        // request as well as on selection change.
+        for (file, panels) in [("menu_strip.slint", 3), ("context_menu.slint", 3)] {
+            let slint = std::fs::read_to_string(ui.join(file)).unwrap();
+            assert_eq!(
+                slint.matches("changed reveal-req =>").count(),
+                panels,
+                "{file}: every scrollable panel must reveal on request"
+            );
+        }
+        let main_window = std::fs::read_to_string(ui.join("main_window.slint")).unwrap();
+        assert!(
+            main_window.matches("nav-reveal-request").count() >= 3,
+            "MainWindow must own and forward the nav reveal request"
+        );
+        // Rust nav handlers bump it on every menu/context
+        // navigation key and type-ahead character (incl. the
+        // Space-in-search branches), changed highlight or not.
+        let main_rs = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
+        )
+        .unwrap();
+        assert!(
+            main_rs.matches("bump_nav_reveal(&win)").count() >= 6,
+            "menu/context key+char handlers must bump the reveal request, found {}",
+            main_rs.matches("bump_nav_reveal(&win)").count()
+        );
+    }
+
     /// Startup/Trial/Register/Welcome audit: a TrialForm that fails
     /// to create/show at the startup gate must NOT fail open into the
     /// full app (that silently bypasses the trial/licence gate for

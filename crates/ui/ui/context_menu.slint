@@ -102,6 +102,11 @@ export component ContextMenuLeafPanel inherits Rectangle {
     // the row under the pointer (and the highlight persists after the
     // pointer leaves, like the desktop UI `Selected`).
     in-out property <int> key-sel: -1;
+    // Navigation-key counter (MainWindow `nav-reveal-request`):
+    // reveal the highlighted row on every bump, even when a
+    // clamped key left the selection unchanged after wheel
+    // scrolling (`changed is-key-sel` stays silent then).
+    in property <int> reveal-request: 0;
     // Full content height (rows only, excluding the 1px top/bottom
     // border) — the parent passes submenu-height - 2. The IF leaf
     // is 374px; in a body shorter than that the parent clamps this
@@ -146,6 +151,16 @@ export component ContextMenuLeafPanel inherits Rectangle {
             // ContextMenuSubPanel): reveal the highlighted row with
             // the minimum scroll; no-op when the content fits.
             property <bool> is-key-sel: root.key-sel == i;
+            property <int> reveal-req: root.reveal-request;
+            changed reveal-req => {
+                if (is-key-sel) {
+                    if (self.y < -flick.content-y) {
+                        flick.content-y = -self.y;
+                    } else if (self.y + self.height > -flick.content-y + flick.height) {
+                        flick.content-y = -(self.y + self.height - flick.height);
+                    }
+                }
+            }
             changed is-key-sel => {
                 if (is-key-sel) {
                     if (self.y < -flick.content-y) {
@@ -298,6 +313,11 @@ export component ContextMenuSubPanel inherits Rectangle {
     // switch also clears `sel-leaf` since the new leaf dropdown has
     // no selection yet (mouse-open convention).
     in-out property <int> key-sel: -1;
+    // Navigation-key counter (MainWindow `nav-reveal-request`):
+    // reveal the highlighted row on every bump, even when a
+    // clamped key left the selection unchanged after wheel
+    // scrolling (`changed is-key-sel` stays silent then).
+    in property <int> reveal-request: 0;
     in-out property <int> sel-leaf: -1;
     // Viewport width (body px) and this panel's absolute x — used to
     // flip leaf popups left when they'd overflow the right edge
@@ -355,6 +375,16 @@ export component ContextMenuSubPanel inherits Rectangle {
             // MenuDropPanel): reveal the highlighted row with the
             // minimum scroll; no-op when the content fits.
             property <bool> is-key-sel: root.key-sel == i;
+            property <int> reveal-req: root.reveal-request;
+            changed reveal-req => {
+                if (is-key-sel) {
+                    if (self.y < -flick.content-y) {
+                        flick.content-y = -self.y;
+                    } else if (self.y + self.height > -flick.content-y + flick.height) {
+                        flick.content-y = -(self.y + self.height - flick.height);
+                    }
+                }
+            }
             changed is-key-sel => {
                 if (is-key-sel) {
                     if (self.y < -flick.content-y) {
@@ -569,6 +599,7 @@ export component ContextMenuSubPanel inherits Rectangle {
         content-h: root.items[root.open-sub].submenu-height * 1px - 2px;
         items: root.items[root.open-sub].children;
         key-sel <=> root.sel-leaf;
+        reveal-request: root.reveal-request;
         item-activated(a) => { root.item-activated(a); }
     }
 }
@@ -605,6 +636,11 @@ export component ContextMenuPanel inherits Rectangle {
     // highlight; a mouse-driven popup open/switch also clears the
     // deeper sel state since the new dropdowns have no selection yet.
     in-out property <int> key-sel: -1;
+    // Navigation-key counter (MainWindow `nav-reveal-request`):
+    // reveal the highlighted row on every bump, even when a
+    // clamped key left the selection unchanged after wheel
+    // scrolling (`changed is-key-sel` stays silent then).
+    in property <int> reveal-request: 0;
     in-out property <int> sel-sub: -1;
     in-out property <int> sel-leaf: -1;
     // Viewport width (body px) — submenus flip left when they'd overflow
@@ -671,6 +707,16 @@ export component ContextMenuPanel inherits Rectangle {
             // ContextMenuSubPanel): reveal the highlighted row with
             // the minimum scroll; no-op when the content fits.
             property <bool> is-key-sel: root.key-sel == i;
+            property <int> reveal-req: root.reveal-request;
+            changed reveal-req => {
+                if (is-key-sel) {
+                    if (self.y < -flick.content-y) {
+                        flick.content-y = -self.y;
+                    } else if (self.y + self.height > -flick.content-y + flick.height) {
+                        flick.content-y = -(self.y + self.height - flick.height);
+                    }
+                }
+            }
             changed is-key-sel => {
                 if (is-key-sel) {
                     if (self.y < -flick.content-y) {
@@ -884,6 +930,7 @@ export component ContextMenuPanel inherits Rectangle {
         vp-w: root.vp-w;
         open-sub <=> root.open-sub2;
         key-sel <=> root.sel-sub;
+        reveal-request: root.reveal-request;
         sel-leaf <=> root.sel-leaf;
         item-activated(a) => { root.item-activated(a); }
     }
@@ -923,6 +970,9 @@ export component ContextMenu inherits Rectangle {
     in-out property <int> sel-top: -1;
     in-out property <int> sel-sub: -1;
     in-out property <int> sel-leaf: -1;
+    // Navigation-key counter forwarded to every panel so a
+    // clamped key still reveals the highlighted row.
+    in property <int> reveal-request: 0;
 
     callback item-activated(string);
     // Any press outside the panel (any button) or programmatic close.
@@ -1001,6 +1051,7 @@ export component ContextMenu inherits Rectangle {
         open-sub <=> root.open-sub1;
         open-sub2 <=> root.open-sub2;
         key-sel <=> root.sel-top;
+        reveal-request: root.reveal-request;
         sel-sub <=> root.sel-sub;
         sel-leaf <=> root.sel-leaf;
         item-activated(a) => {

@@ -1476,6 +1476,13 @@ export component EditableCombo inherits Rectangle {
     // Keyboard-highlighted dropdown row (the desktop UI tracks a separate
     // "current" item while the list is open).
     in-out property <int> highlighted-index: -1;
+    // Bumped by every dropdown navigation key so the external
+    // ComboPopup reveals the highlighted row even when the key
+    // was clamped at an edge and the highlight did not change
+    // (wheel scrolling can leave it outside the viewport, and
+    // `changed highlighted-index` never fires for a clamped
+    // key). Dialogs forward it to their ComboPopup overlay.
+    out property <int> reveal-request: 0;
     private property <length> dd-desired-height:
         min(root.dropdown-max-height, max(0, root.values.length) * 22px);
     // Room below/above the field inside the host window. A native
@@ -1535,6 +1542,17 @@ export component EditableCombo inherits Rectangle {
             root.dd-viewport-y = -(item-bottom - root.dd-height);
         }
     }
+    // Reveal the highlighted row after a navigation key, even
+    // when the key was clamped at an edge and the highlight did
+    // not change: wheel scrolling does not move the highlight,
+    // so it can sit outside the viewport while
+    // `changed highlighted-index` stays silent. Minimum-scroll,
+    // so an already-visible row does not move; the request bump
+    // covers the external ComboPopup's own viewport.
+    function reveal-highlight() {
+        root.ensure-highlight-visible();
+        root.reveal-request += 1;
+    }
     // the desktop UI SelectedIndex displays the item text — programmatic
     // index sets (dialog load) must sync `text` too, or DropDownList
     // combos render blank. User picks already set both; typed custom
@@ -1593,6 +1611,9 @@ export component EditableCombo inherits Rectangle {
             root.highlighted-index = h < 0
                 ? (delta > 0 ? 0 : n - 1)
                 : min(max(h + delta, 0), n - 1);
+            // Clamped at an edge the highlight is unchanged and
+            // no change callback fires — reveal explicitly.
+            root.reveal-highlight();
         } else {
             let c = root.current-index;
             root.select-index(c < 0
@@ -1655,6 +1676,10 @@ export component EditableCombo inherits Rectangle {
     function apply-type-ahead(idx: int) {
         if (root.open) {
             root.highlighted-index = idx;
+            // A prefix matching the already-highlighted row
+            // changes nothing — still reveal it after wheel
+            // scrolling.
+            root.reveal-highlight();
         } else {
             root.select-index(idx);
         }
@@ -1856,12 +1881,14 @@ export component EditableCombo inherits Rectangle {
                 if (bare && event.text == Key.Home) {
                     if (root.values.length > 0) {
                         root.highlighted-index = 0;
+                        root.reveal-highlight();
                     }
                     return accept;
                 }
                 if (bare && event.text == Key.End) {
                     if (root.values.length > 0) {
                         root.highlighted-index = root.values.length - 1;
+                        root.reveal-highlight();
                     }
                     return accept;
                 }
@@ -2208,6 +2235,10 @@ export component ComboPopup inherits Rectangle {
     in property <string> field-label: "";
     in-out property <bool> open: false;
     in-out property <int> highlighted-index: -1;
+    // Owning combo's navigation-key counter: reveal the
+    // highlighted row on every bump, even when a clamped key
+    // left the highlight unchanged after wheel scrolling.
+    in property <int> reveal-request: 0;
     in-out property <string> text: "";
     in-out property <int> current-index: -1;
     // Same cap as EditableCombo's `dropdown-max-height`.
@@ -2248,6 +2279,11 @@ export component ComboPopup inherits Rectangle {
     // dropdown; two-way viewport-y keeps mouse-wheel scrolling live.
     private property <length> dd-viewport-y: 0px;
     changed highlighted-index => {
+        if (root.open) {
+            root.ensure-highlight-visible();
+        }
+    }
+    changed reveal-request => {
         if (root.open) {
             root.ensure-highlight-visible();
         }
