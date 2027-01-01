@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  aa42bf45, targeted green `-j1` flock on merged head:
+  engine key_name 1/0, ui key_name + clamped_nav 2/0
+  Xvfb; both fail-first): stored hotkey keys are raw VK
+  integers but every surface names the key, so a
+  hand-edited `RecordKey: "F9"` armed the default R,
+  `AbortRecKey: "None"` armed Q, and launcher
+  `Key: "F9"` silently unbound the entry; key-name
+  spellings now load as named in settings and launcher
+  via the shared name table, unknown names keep the
+  per-field fallback, numeric strings stay numeric.
+  Combo/menu clamped-edge navigation keys (Up on first
+  row, Home/type-ahead landing on the highlighted row)
+  changed nothing after wheel scroll, leaving the
+  highlight invisible; every nav key now reveals the
+  highlighted row (no-op when visible). Residuals:
+  real AT/Wayland/Windows/macOS DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   12eedb47, targeted green `-j1` flock on merged head:
   engine modifier_name 1/0, ui space_toggle +
   modifier_name 2/0 Xvfb; both fail-first): stored
