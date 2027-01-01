@@ -823,7 +823,7 @@ fn mark_dir_hidden(_dir: &Path) {}
 fn sync_dir_best_effort(dir: &Path) {
     #[cfg(unix)]
     {
-        if let Ok(dir_file) = fs::File::open(dir) {
+        if let Ok(dir_file) = settings_store::open_directory(dir) {
             let _ = dir_file.sync_all();
         }
     }
@@ -907,7 +907,7 @@ fn tighten_trial_ancestors_owner_only(dir: &Path) {
             if mode & 0o077 == 0 {
                 continue;
             }
-            match fs::File::open(ancestor) {
+            match settings_store::open_directory(ancestor) {
                 Ok(opened) => {
                     if let Ok(current) = opened.metadata() {
                         if current.dev() == named.dev()
@@ -2383,6 +2383,41 @@ mod tests {
             .unwrap()
             .success());
         let _ = trial_days_left_in(&dir, 40, Local::now().naive_local());
+    }
+
+    /// Regression: [`sync_dir_best_effort`] (and the
+    /// trial-ancestor tightening open) used a plain blocking
+    /// `File::open` on a path judged a directory moments
+    /// earlier. A trial directory swapped for a FIFO between
+    /// that judgement and the open parked startup in `open`
+    /// forever. The sync must fail fast instead, while a real
+    /// directory still syncs.
+    #[cfg(unix)]
+    #[test]
+    fn trial_dir_sync_does_not_block_on_fifo() {
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-lic-dir-sync-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        sync_dir_best_effort(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&dir)
+            .status()
+            .unwrap()
+            .success());
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            sync_dir_best_effort(&dir);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("trial-dir sync blocked on a swapped-in FIFO");
     }
 
     fn trial_test_dir(tag: &str) -> PathBuf {
