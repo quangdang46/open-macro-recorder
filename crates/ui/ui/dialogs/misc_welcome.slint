@@ -127,6 +127,87 @@ export component WelcomeForm inherits DialogWindow {
     callback recent-picked(int);
     callback closed();
 
+    // ListBox type-ahead (incremental search), like the command
+    // list and the launcher list: printable chars typed within
+    // ~1s accumulate a case-insensitive prefix and pick the
+    // matching entry, firing recent-picked like the arrows do;
+    // repeating one character cycles its matches. Entries are
+    // full paths, so a prefix also matches at a path-component
+    // start (typing the file name's first letters jumps to it,
+    // not only the shared directory prefix).
+    private property <string> type-buffer: "";
+    type-timer := Timer {
+        interval: 1000ms;
+        running: false;
+        triggered => {
+            root.type-buffer = "";
+            type-timer.running = false;
+        }
+    }
+    function row-matches(i: int, prefix: string) -> bool {
+        let text = root.shown-files[i].to-lowercase();
+        // Slint strings have no `contains`; a replace-all that
+        // changes the text proves the needle occurred (prefix
+        // is never empty here).
+        return text.starts-with(prefix)
+            || text.replace-all("/" + prefix, "/") != text
+            || text.replace-all("\\" + prefix, "\\") != text;
+    }
+    // Slint functions have no loops, so the scan is unrolled
+    // over the at-most-5 recent entries, wrapping from `start`.
+    function find-prefix(prefix: string, start: int) -> int {
+        let n = root.shown-files.length;
+        if (root.row-matches(Math.mod(start, n), prefix)) {
+            return Math.mod(start, n);
+        }
+        if (root.row-matches(Math.mod(start + 1, n), prefix)) {
+            return Math.mod(start + 1, n);
+        }
+        if (root.row-matches(Math.mod(start + 2, n), prefix)) {
+            return Math.mod(start + 2, n);
+        }
+        if (root.row-matches(Math.mod(start + 3, n), prefix)) {
+            return Math.mod(start + 3, n);
+        }
+        if (root.row-matches(Math.mod(start + 4, n), prefix)) {
+            return Math.mod(start + 4, n);
+        }
+        return -1;
+    }
+    function type-ahead(ch: string) {
+        let lower = ch.to-lowercase();
+        let cur = root.sel-index;
+        if (root.type-buffer != ""
+            && root.type-buffer.replace-all(lower, "") == "") {
+            // Same character repeated: cycle single-char matches.
+            let found = root.find-prefix(lower, cur + 1);
+            if (found >= 0) {
+                root.sel-index = found;
+                root.recent-picked(found);
+                root.type-buffer = lower;
+            }
+        } else {
+            let prefix = root.type-buffer + lower;
+            let found = root.find-prefix(prefix, Math.max(cur, 0));
+            if (found >= 0) {
+                root.sel-index = found;
+                root.recent-picked(found);
+                root.type-buffer = prefix;
+            } else {
+                // Extended prefix matches nothing: fall back to a
+                // fresh single-character search after the pick.
+                let f2 = root.find-prefix(lower, cur + 1);
+                if (f2 >= 0) {
+                    root.sel-index = f2;
+                    root.recent-picked(f2);
+                    root.type-buffer = lower;
+                }
+            }
+        }
+        type-timer.running = false;
+        type-timer.running = true;
+    }
+
     // C# non-client X -> FormClosed -> same persist+hide path as Close.
     caption-close => { root.closed(); }
 
@@ -238,7 +319,8 @@ export component WelcomeForm inherits DialogWindow {
         // C# listRecent is a ListBox, TabIndex 1:
         // Tab stops here, Up/Down move the selection (no wraparound,
         // the desktop UI default), Home/End jump to the first/last
-        // entry and PageUp/PageDown move by a page of visible rows.
+        // entry, PageUp/PageDown move by a page of visible rows,
+        // and typed characters run incremental-search type-ahead.
         // C# closes on SelectedIndexChanged
         // — the first arrow key opens the file,
         // so these keys emit recent-picked immediately like the real
@@ -255,6 +337,14 @@ export component WelcomeForm inherits DialogWindow {
             accessible-enabled: root.has-recent;
 
             capture-key-pressed(event) => {
+                // Any navigation key ends a live type-ahead search.
+                if (event.text == Key.DownArrow
+                        || event.text == Key.UpArrow
+                        || event.text == Key.Home || event.text == Key.End
+                        || event.text == Key.PageUp
+                        || event.text == Key.PageDown) {
+                    root.type-buffer = "";
+                }
                 if (event.text == Key.DownArrow) {
                     if (root.has-recent && root.shown-files.length > 0) {
                         root.sel-index = root.sel-index < 0
@@ -292,6 +382,21 @@ export component WelcomeForm inherits DialogWindow {
                     // C# WelcomeForm has NO AcceptButton — Enter on the
                     // focused ListBox does nothing (only arrows/click
                     // fire SelectedIndexChanged). Swallow the key.
+                    accept
+                } else if (root.has-recent
+                        && !event.modifiers.control
+                        && !event.modifiers.alt
+                        && !event.modifiers.meta
+                        && event.text.character-count == 1
+                        && event.text >= " "
+                        && !(event.text >= "\u{e000}"
+                            && event.text <= "\u{f8ff}")
+                        && (event.text != " " || root.type-buffer != "")) {
+                    // Type-ahead: printable text (named keys arrive
+                    // as private-use strings, excluded above; Space
+                    // only extends a live search, since paths may
+                    // contain it but bare Space does nothing).
+                    root.type-ahead(event.text);
                     accept
                 } else {
                     reject
