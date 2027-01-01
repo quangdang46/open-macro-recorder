@@ -41,7 +41,8 @@ pub enum NavKey {
     Right,
     Enter,
     Esc,
-    /// Bare Alt press — toggles menu mode (the desktop UI `menuStrip1`).
+    /// Bare Alt release (no chord in between) — toggles menu mode
+    /// (the desktop UI `menuStrip1`).
     Alt,
     /// F10 — same menu-mode toggle as Alt in the desktop UI.
     F10,
@@ -2917,5 +2918,88 @@ mod tests {
             buf.extend_with_space((0, -1, -1), t0 + Duration::from_millis(2150)),
             None
         );
+    }
+
+    /// Alt is a modifier first and a menu-mode key second: the
+    /// desktop UI activates the menu bar when Alt is RELEASED with no
+    /// other key in between. Toggling on Alt key-DOWN left menu
+    /// mode stuck on after Alt+Tab / a configured Alt+hotkey chord
+    /// (arrows then navigated the menu instead of the command
+    /// list), and holding Alt auto-repeated the toggle. F10 has
+    /// the same repeat problem on its press-side toggle.
+    #[test]
+    fn alt_menu_mode_toggles_on_release_not_chord_or_repeat() {
+        crate::ui_test_harness::run_on_ui_thread(
+            alt_menu_mode_toggles_on_release_not_chord_or_repeat_body,
+        );
+    }
+
+    fn alt_menu_mode_toggles_on_release_not_chord_or_repeat_body() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let win = crate::MainWindow::new().unwrap();
+        let codes = std::rc::Rc::new(std::cell::RefCell::new(Vec::<i32>::new()));
+        {
+            let codes = codes.clone();
+            win.on_menu_nav_key(move |code| codes.borrow_mut().push(code));
+        }
+        win.on_chord_action(|_, _, _, _, _| "".into());
+        win.show().unwrap();
+        pump();
+        win.invoke_focus_command_list();
+        pump();
+        fn press(win: &crate::MainWindow, text: slint::SharedString) {
+            win.window()
+                .dispatch_event(WindowEvent::KeyPressed { text });
+        }
+        fn release(win: &crate::MainWindow, text: slint::SharedString) {
+            win.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+        }
+        // Alt+Tab (window switch): no menu-mode toggle may fire.
+        press(&win, Key::Alt.into());
+        press(&win, Key::Tab.into());
+        release(&win, Key::Tab.into());
+        release(&win, Key::Alt.into());
+        pump();
+        assert_eq!(
+            codes.borrow().as_slice(),
+            &[] as &[i32],
+            "Alt+Tab must not toggle menu mode"
+        );
+        // Bare Alt press+release toggles exactly once, even with
+        // auto-repeat presses while held.
+        press(&win, Key::Alt.into());
+        press(&win, Key::Alt.into());
+        release(&win, Key::Alt.into());
+        pump();
+        assert_eq!(
+            codes.borrow().as_slice(),
+            &[6],
+            "bare Alt must toggle menu mode once, on release"
+        );
+        // F10 toggles on press but auto-repeat must not re-toggle;
+        // a fresh press after release toggles again.
+        press(&win, Key::F10.into());
+        press(&win, Key::F10.into());
+        release(&win, Key::F10.into());
+        pump();
+        assert_eq!(
+            codes.borrow().as_slice(),
+            &[6, 7],
+            "held F10 must toggle menu mode once"
+        );
+        press(&win, Key::F10.into());
+        release(&win, Key::F10.into());
+        pump();
+        assert_eq!(codes.borrow().as_slice(), &[6, 7, 7]);
+        win.hide().unwrap();
     }
 }
