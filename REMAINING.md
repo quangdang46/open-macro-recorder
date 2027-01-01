@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  8b8b3cb3, targeted green `-j1` flock on merged head:
+  app frequency 3/0, ui hotkey_bind 6/0 Xvfb; both
+  fail-first): the schedule dialog's radio labels are
+  "One time"/"Every" but stored `Frequency` only
+  accepted `OneTime`/`Hourly`, so a hand editor copying
+  the label into `scheduled.json` silently got Daily —
+  a one-off or interval macro firing every day;
+  dialog-label spellings (`One time`/`One-time`/
+  `One_time`, `Every`, any case) now load as picked,
+  garbage still defaults to Daily, `.bak` preservation
+  unchanged. Wheel scrolling the HotkeyBind grid left
+  its current row far outside the viewport and the next
+  list key only nudged scroll, leaving the highlighted
+  row invisible for many presses; Down/Up/Page keys now
+  reveal the current row (no-op when already synced).
+  Residuals: synonyms not shown in the UI (`"Once"`,
+  `"Everyday"`) still default, weekday-name
+  `DayOfWeek` still fails closed by prior decision,
+  type-ahead matches only the macro-file column, real
+  launchd/schtasks/AT/Wayland/Windows/macOS DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   e594c0b8, targeted green `-j1` flock on merged head:
   app parse_time 4/0, ui hotkey_bind 5/0 Xvfb; both
   fail-first): a hand-edited compact scheduled `Time`
