@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  de659ae0, targeted green `-j1` flock on merged head:
+  engine mcr_parse 54/0, ui welcome_recent_list 1/0
+  Xvfb; both fail-first): a hand-authored `.mcr` line
+  whose command keyword differed in case or padding
+  (`goto : top`, `MOUSE : ...`, `ENDIF ` trailing space,
+  indented `\tKeyboard`) matched no parser and the whole
+  command was silently dropped on load, then a save baked
+  the loss in; keywords now match ASCII case-insensitively
+  with padding trimmed, payloads verbatim, unknown names
+  still skip. Welcome dialog recent-files list now answers
+  Home/End/PageUp/PageDown like a native ListBox instead
+  of only Up/Down. Residuals: separator spellings
+  (`GOTO:top`, tab/NBSP separators), `KeyCode<n>` escape
+  case-sensitivity, list type-ahead, pre-existing stale
+  fuzz fixture pins, real AT/Wayland/Windows/macOS
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   3a49e685, targeted green `-j1` flock on merged head:
   engine padded_flag_fields 1/0, ui parse_wait_tail 1/0
   Xvfb; both fail-first): every `.mcr` 0/1 flag field was
