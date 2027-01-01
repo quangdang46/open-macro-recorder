@@ -16577,9 +16577,18 @@ fn sh_single_quote(s: &str) -> String {
 }
 
 /// `ParseTime` — split `"HH:mm"`, default 9:00 on garbage, clamp
-/// hours to 0..=23 and minutes to 0..=59.
+/// hours to 0..=23 and minutes to 0..=59. A hand-edited 12-hour
+/// spelling (`9:30 PM`, `9:30pm`, `9:30 p.m.`, `9 PM`) converts
+/// to the 24-hour wall clock every backend fires on: without
+/// the marker handling the minute part (`30 PM`) failed to
+/// parse and defaulted to 0 and the hour was never converted,
+/// so the entry silently fired at 09:00 instead of 21:30. The
+/// marker only counts after a digit (`9:30 spam` stays
+/// garbage), and a redundant marker on a 24-hour value
+/// (`21:30 PM`) keeps the stated hour.
 pub fn parse_time(t: &str) -> (i32, i32) {
-    let parts: Vec<&str> = (if t.is_empty() { "09:00" } else { t })
+    let (body, pm) = strip_am_pm_marker(t);
+    let parts: Vec<&str> = (if body.is_empty() { "09:00" } else { body })
         .split(':')
         .collect();
     // `int.TryParse` allows surrounding whitespace — trim first.
@@ -16591,7 +16600,40 @@ pub fn parse_time(t: &str) -> (i32, i32) {
         .get(1)
         .and_then(|s| s.trim().parse::<i32>().ok())
         .unwrap_or(0);
+    let h = match pm {
+        Some(true) if (1..12).contains(&h) => h + 12,
+        Some(false) if h == 12 => 0,
+        _ => h,
+    };
     (h.clamp(0, 23), m.clamp(0, 59))
+}
+
+/// Split a trailing AM/PM marker off a stored `Time` spelling:
+/// `(body, Some(is_pm))`, or `(t, None)` when there is no
+/// marker. Plain and dotted spellings, glued or spaced, any
+/// case; the character before the marker must end a number
+/// (a digit, optionally across whitespace) so a word merely
+/// ending in the marker letters is not a time.
+fn strip_am_pm_marker(t: &str) -> (&str, Option<bool>) {
+    let trimmed = t.trim_end();
+    let lower = trimmed.to_ascii_lowercase();
+    for (suffix, is_pm) in [
+        ("a.m.", false),
+        ("p.m.", true),
+        ("a.m", false),
+        ("p.m", true),
+        ("am", false),
+        ("pm", true),
+    ] {
+        if let Some(body) = lower.strip_suffix(suffix) {
+            let body = &trimmed[..body.len()];
+            if body.trim_end().ends_with(|c: char| c.is_ascii_digit()) {
+                return (body.trim_end(), Some(is_pm));
+            }
+            return (t, None);
+        }
+    }
+    (t, None)
 }
 
 /// `FirstRunDate(m)` — parse `FirstRun` (ISO), falling back to
@@ -18853,6 +18895,31 @@ mod tests {
         assert_eq!(parse_time("garbage"), (9, 0));
         assert_eq!(parse_time("99:99"), (23, 59));
         assert_eq!(parse_time("7"), (7, 0));
+    }
+
+    #[test]
+    fn parse_time_accepts_am_pm_marker() {
+        // A hand-edited 12-hour `Time` is the time the user
+        // plainly meant: without marker handling the minute
+        // part (`30 PM`) failed to parse and defaulted to 0
+        // and the hour was never converted, so `9:30 PM`
+        // silently fired at 09:00 instead of 21:30 on every
+        // backend (all of them take hh:mm from here).
+        assert_eq!(parse_time("9:30 PM"), (21, 30));
+        assert_eq!(parse_time("9:30PM"), (21, 30));
+        assert_eq!(parse_time("9:30 pm"), (21, 30));
+        assert_eq!(parse_time("9:30 p.m."), (21, 30));
+        assert_eq!(parse_time("9:30 AM"), (9, 30));
+        assert_eq!(parse_time("12:00 AM"), (0, 0));
+        assert_eq!(parse_time("12:00 PM"), (12, 0));
+        assert_eq!(parse_time("12:15 am"), (0, 15));
+        assert_eq!(parse_time("9 PM"), (21, 0));
+        assert_eq!(parse_time("9:30:15 PM"), (21, 30));
+        // A redundant marker on a 24-hour value keeps the
+        // stated hour; a word merely ending in the marker
+        // letters is still garbage, not a time.
+        assert_eq!(parse_time("21:30 PM"), (21, 30));
+        assert_eq!(parse_time("9:30 spam"), (9, 0));
     }
 
     #[test]
