@@ -6174,7 +6174,18 @@ impl AppState {
         let mods =
             alt as i32 | ((control as i32) << 1) | ((shift as i32) << 2) | ((meta as i32) << 3);
         let s = &self.settings;
-        let hit = |key: i32, m: HotkeyModifiers| key == vk && m.0 == mods;
+        // Compare effective chords, like registration and the
+        // conflict checks: a stored alias spelling (Print 42 for
+        // the PrintScreen key a press reports as Snapshot 44)
+        // arms globally, so it must also fire here, and stray
+        // modifier bits above the four defined flags are not
+        // part of the chord.
+        let hit = |key: i32, m: HotkeyModifiers| {
+            key != 0
+                && openrecorder_engine::primitives::canonical_hotkey_vk(key)
+                    == openrecorder_engine::primitives::canonical_hotkey_vk(vk)
+                && m.canonical().0 == mods
+        };
         if hit(s.record_key, s.record_key_mod) {
             Some("actions.record")
         } else if hit(s.pause_play_key, s.pause_play_key_mod) {
@@ -15587,6 +15598,39 @@ mod tests {
         // vk=0 (unassigned) never matches.
         state.settings.record_key = 0;
         assert_eq!(state.chord_action("r", true, false, false, false), None);
+    }
+
+    #[test]
+    fn chord_action_matches_alias_vk_spelling() {
+        // A stored chord can carry the Print spelling (VK 42) of
+        // the PrintScreen key — it passes the settings load
+        // sanitize untouched and global registration arms the
+        // canonical Snapshot code (44), which is also what a
+        // PrintScreen press reports. The focused-window fallback
+        // compared VKs exactly, so this configured hotkey was
+        // dead in the main window whenever global registration
+        // had failed, even though Settings shows it bound.
+        // Stray modifier bits above the four defined flags are
+        // likewise not part of the effective chord.
+        let mut state = AppState::new();
+        state.settings.record_key = 42; // Print
+        state.settings.record_key_mod = HotkeyModifiers(0x4000 | 2); // Ctrl + stray bit
+        assert_eq!(
+            state.chord_action("\u{f731}", true, false, false, false),
+            Some("actions.record")
+        );
+        // The canonical spelling keeps matching, and a different
+        // modifier set still does not.
+        state.settings.record_key = 44; // Snapshot / PrintScreen
+        state.settings.record_key_mod = HotkeyModifiers::CONTROL;
+        assert_eq!(
+            state.chord_action("\u{f731}", true, false, false, false),
+            Some("actions.record")
+        );
+        assert_eq!(
+            state.chord_action("\u{f731}", false, false, false, false),
+            None
+        );
     }
 
     // ---------- wave-22 regressions: pending-dialog row drift ----------
