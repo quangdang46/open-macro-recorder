@@ -135,7 +135,7 @@ fn fuzz_abort_fixtures_fail_at_pinned_first_line() {
         ("80-fuzz-keywords.mcr", 26),
         ("81-fuzz-unknowns.mcr", 11),
         ("82-fuzz-huge.mcr", 4),
-        ("83-fuzz-roundtrip.mcr", 22),
+        ("83-fuzz-roundtrip.mcr", 34),
     ] {
         assert_file_aborts_at(name, line);
     }
@@ -214,13 +214,13 @@ fn fuzz71_enumparse_events_per_line() {
             Outcome::Err,
             Outcome::Ok(WHEEL), // "0522"
             Outcome::Err,
-            // VERIFY: lowercase "wheel"/"WHEEL" -> LeftButtonDown here
-            // (unknown name falls back); .NET Enum.Parse is case-SENSITIVE
-            // by default so this likely matches, but confirm.
-            Outcome::Ok(LEFT),
-            Outcome::Ok(LEFT),
-            Outcome::Ok(LEFT),
-            Outcome::Ok(LEFT),
+            // Case variants of member names load as that event (like
+            // the keyboard event parser); the bare Wheel forms still
+            // abort on the missing array[4] tail.
+            Outcome::Ok(WHEEL), // "wheel"
+            Outcome::Err,
+            Outcome::Ok(WHEEL), // "WHEEL"
+            Outcome::Err,
             // Comma lists: port keeps the FIRST resolvable event for
             // "Click, Move" but "Move, Wheel" resolves Wheel — VERIFY
             // against `GetMouseCodeByEventName`'s split/OR logic.
@@ -618,8 +618,8 @@ fn fuzz75_int_forms_per_line_spot_checks() {
 // aggregate counts + spot checks.
 // ---------------------------------------------------------------------------
 
-/// Per-line FILE-entry outcomes for the generated matrix: 208 lines
-/// produce commands, 150 abort with ParseError, 0 skip (every non-empty
+/// Per-line FILE-entry outcomes for the generated matrix: 210 lines
+/// produce commands, 148 abort with ParseError, 0 skip (every non-empty
 /// line either matches a field keyword — bare forms then fail on the
 /// first missing `array[n]` — or parses). VERIFY: several keyword ctors
 /// have try/catch tails whose C# swallow-vs-port behaviour should be
@@ -641,7 +641,7 @@ fn fuzz76_field_counts_per_line_aggregates() {
             Err(_) => abort += 1,
         }
     }
-    assert_eq!((parse, skip, abort), (208, 0, 150));
+    assert_eq!((parse, skip, abort), (210, 0, 148));
 
     // Spot checks on the generated shapes (content-based, not indices —
     // the file is generated).
@@ -666,6 +666,18 @@ fn fuzz76_field_counts_per_line_aggregates() {
     // command (e.g. `TYPE TEXT :  : ` keeps an empty-ish payload path).
     let cmds = mcr::parse_commands("TYPE TEXT :  : ").unwrap();
     assert_eq!(cmds.len(), 1);
+    // The two full-length hex-colour tails load as that colour (the
+    // dialog/list spelling); the short FIND PIXEL tails still abort
+    // on their missing rect fields.
+    for line in [
+        "FIND PIXEL : FF0000 : 0 : 1 : 1 : 2 : 3 : 4",
+        "IF PIXEL FOUND : FF0000 : 0 : 1 : 1 : 2 : 3 : 4",
+    ] {
+        assert!(ls.iter().any(|l| l == line), "missing tail {line:?}");
+        let cmds = mcr::parse_commands(line).unwrap();
+        assert!(to_lines(&cmds)[0].contains(" : 16711680 : "), "{line:?}");
+    }
+    assert!(mcr::parse_commands("FIND PIXEL : FF0000 : 0 : 1 : 1").is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -676,10 +688,11 @@ fn fuzz76_field_counts_per_line_aggregates() {
 /// sets coordinates_mode for BOTH axes and Y is then read via a BLIND
 /// `Substring(1)` — `Mouse : R10 : 20` yields Y=0 (`"20"` -> `"0"`),
 /// `Mouse : R10 : 5` yields `""` -> int.Parse error. X-only prefixes: a
-/// plain X with `R`/`C` Y fails int.Parse. `IF PIXEL COLOR EQUALS` lines
-/// ALL abort here because the fixture's `FF0000` color is hex —
-/// `uint.Parse` is decimal-only (same as C#), masking the coord-prefix
-/// behaviour for that command. VERIFY the lone-surrogate Y (`😀` ->
+/// plain X with `R`/`C` Y fails int.Parse. The fixture's `FF0000`
+/// colour loads as the dialog/list hex spelling, so the
+/// `IF PIXEL COLOR EQUALS` coord matrix is observable too: only the
+/// `R`-prefix (no `C` mode there) and plain forms with a surviving Y
+/// parse. VERIFY the lone-surrogate Y (`😀` ->
 /// U+FFFD vs C# UTF-16 lone surrogate) and non-BMP boundary.
 #[test]
 fn fuzz77_coord_prefixes_per_line_aggregates() {
@@ -695,10 +708,10 @@ fn fuzz77_coord_prefixes_per_line_aggregates() {
             Err(_) => err += 1,
         }
     }
-    // 12 Mouse lines parse; every IF PIXEL COLOR EQUALS line aborts on
-    // the hex `FF0000` color (or earlier on coords) — 70 IF lines + 58
-    // Mouse errors = 128.
-    assert_eq!((ok, err), (12, 128));
+    // 12 Mouse + 8 IF PIXEL COLOR EQUALS lines parse (hex `FF0000`
+    // loads as that colour); the other 62 IF lines abort on coords —
+    // 62 + 58 Mouse errors = 120.
+    assert_eq!((ok, err), (20, 120));
 
     // The load-bearing quirks, pinned by line content.
     let find = |needle: &str| -> usize { ls.iter().position(|l| l.contains(needle)).unwrap() + 1 };
@@ -749,13 +762,24 @@ fn fuzz77_coord_prefixes_per_line_aggregates() {
     ] {
         assert_eq!(outcome(find(needle)), vec!["<ERR>"], "{needle}");
     }
-    // IF PIXEL COLOR EQUALS: `FF0000` is not a decimal uint -> every
-    // line aborts (VERIFY: `uint.Parse("FF0000")` also throws —
-    // consistent, but the coord-prefix matrix for this command is
-    // therefore unobservable in this fixture).
-    assert!(ls
-        .iter()
-        .all(|l| { !l.starts_with("IF PIXEL COLOR EQUALS") || mcr::parse_commands(l).is_err() }));
+    // IF PIXEL COLOR EQUALS: the hex colour loads (re-saved decimal)
+    // when the coords survive; `C` has no mode here and a bare `r`
+    // has no digits, so those still abort.
+    assert_eq!(
+        outcome(find("IF PIXEL COLOR EQUALS : R10 : R5 :")),
+        vec!["IF PIXEL COLOR EQUALS : R10 : R5 : 16711680 : 0"]
+    );
+    assert_eq!(
+        outcome(find("IF PIXEL COLOR EQUALS : 10 : 20 :")),
+        vec!["IF PIXEL COLOR EQUALS : 10 : 20 : 16711680 : 0"]
+    );
+    for needle in [
+        "IF PIXEL COLOR EQUALS : C10 : 20 :",
+        "IF PIXEL COLOR EQUALS : r : 20 :",
+        "IF PIXEL COLOR EQUALS : 10 : R20 :",
+    ] {
+        assert_eq!(outcome(find(needle)), vec!["<ERR>"], "{needle}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -876,8 +900,9 @@ fn fuzz78_paste_entry_trims_and_has_no_delay_prefix() {
 /// escape asymmetries: `unescape_text` (`{#crlf#}` then ` :: `) applies
 /// to TYPE TEXT/SET CLIPBOARD/IF CLIPBOARD/IF MESSAGE payloads;
 /// `unescape_title` to window titles; `unescape_csharp` to RUN CSHARP;
-/// NONE to LABEL/COMMENT/GOTO — and `LABEL : a : b` keeps `"a : b"`
-/// while `GOTO : a : b` addresses only `"a"`.
+/// NONE to LABEL/COMMENT/GOTO — and both `LABEL : a : b` and
+/// `GOTO : a : b` keep the whole `"a : b"` (raw last field, so a
+/// label containing the separator stays addressable).
 #[test]
 fn fuzz79_escapes_command_lines() {
     openrecorder_engine::register_command_parsers();
@@ -906,10 +931,10 @@ fn fuzz79_escapes_command_lines() {
     assert!(got.contains(&"COMMENT : a{#crlf#}b :: c".to_string()));
     assert!(got.contains(&"GOTO : a{#crlf#}b".to_string()));
     assert!(got.contains(&"GOTO : a :: b".to_string()));
-    // LABEL keeps the whole `"a : b"`; GOTO takes only fields[1].
+    // LABEL and GOTO both keep the whole `"a : b"` raw tail.
     assert!(got.contains(&"LABEL : a : b".to_string()));
-    assert!(got.contains(&"GOTO : a".to_string()));
-    assert!(!got.contains(&"GOTO : a : b".to_string()));
+    assert!(got.contains(&"GOTO : a : b".to_string()));
+    assert!(!got.contains(&"GOTO : a".to_string()));
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,9 +1182,10 @@ fn fuzz82_huge_lines_parse_individually() {
     openrecorder_engine::register_command_parsers();
     let ls = lines("82-fuzz-huge.mcr");
     assert_eq!(ls.len(), 100_008);
-    // Line 1: GOTO with 10k `" : lbl"` separators — fields[1] wins.
+    // Line 1: GOTO with 10k `" : lbl"` separators — the raw last
+    // field keeps the whole tail as the label (round-trips verbatim).
     let cmds = mcr::parse_commands(&ls[0]).unwrap();
-    assert_eq!(to_lines(&cmds), ["GOTO : lbl"]);
+    assert_eq!(to_lines(&cmds), [ls[0].clone()]);
     // Line 2: Mouse with 10k extra tail fields — ignored past array[6].
     let cmds = mcr::parse_commands(&ls[1]).unwrap();
     assert_eq!(to_lines(&cmds), ["Mouse : 1 : 2 : Click : 0 : 0 : 0"]);
@@ -1196,16 +1222,17 @@ fn fuzz82_huge_lines_parse_individually() {
 // 83 — to_line -> parse round-trip battery (proposal 83).
 // ---------------------------------------------------------------------------
 
-/// File parse aborts at line 22 (`FIND PIXEL : FF0000` — hex color is
-/// not a decimal `uint.Parse`, same as C#; this also MASKS the negative-
-/// rect cases on lines 22-23). Lines 24-38 still parse individually and
+/// File parse aborts at line 34 (the `Mouse : R5 : 6` blind-substring
+/// quirk below). The `FIND PIXEL : FF0000` hex-colour lines 22-23 load
+/// as that colour (the dialog/list spelling), negative rect included.
+/// Lines 24-38 still parse individually and
 /// pin the round-trip quirks: MOVE WINDOW `StateCode` swap (-1/3/99 ->
 /// 0), REPEAT setter ordering (prompt flag zeroes the count), numeric
 /// mouse discriminants (`999`->Other, `526`->HorizontalWheel), and the
 /// `" :: "` escape round-trips.
 #[test]
-fn fuzz83_roundtrip_file_aborts_at_line_22() {
-    assert_file_aborts_at("83-fuzz-roundtrip.mcr", 22);
+fn fuzz83_roundtrip_file_aborts_at_line_34() {
+    assert_file_aborts_at("83-fuzz-roundtrip.mcr", 34);
 }
 
 #[test]
@@ -1223,9 +1250,16 @@ fn fuzz83_roundtrip_per_line_quirks() {
     for i in 1..=21 {
         assert_ne!(outcome(i), vec!["<ERR>".to_string()], "83:{i}");
     }
-    // Hex colors are not decimal uints — BOTH FIND PIXEL lines abort.
-    assert_eq!(outcome(22), vec!["<ERR>"]);
-    assert_eq!(outcome(23), vec!["<ERR>"]);
+    // Hex colours load as the dialog/list spelling, re-saved decimal;
+    // the negative / near-overflow rect fields ride along verbatim.
+    assert_eq!(
+        outcome(22),
+        vec!["FIND PIXEL : 16711680 : 0 : 1 : -10 : -20 : -5 : -1"]
+    );
+    assert_eq!(
+        outcome(23),
+        vec!["FIND PIXEL : 16711680 : 0 : 1 : 2147483640 : 0 : 2147483647 : 50"]
+    );
     // MOVE WINDOW StateCode swap: -1/3/99 all serialize as 0
     //.
     assert_eq!(
