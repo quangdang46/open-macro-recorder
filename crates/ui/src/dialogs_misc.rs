@@ -5356,6 +5356,91 @@ mod tests {
         form.hide().unwrap();
     }
 
+    /// Wheel scrolling does not move the current row (native grid
+    /// behaviour), so it can leave the current row far outside the
+    /// viewport. The next list key must reveal the row it lands on
+    /// — before this, Down/Up only nudged the wheel position by
+    /// one row, so the highlighted current row stayed invisible
+    /// for many presses and keyboard navigation was blind again.
+    #[test]
+    fn hotkey_bind_grid_nav_reveals_current_row_after_wheel() {
+        crate::ui_test_harness::run_on_ui_thread(
+            hotkey_bind_grid_nav_reveals_current_row_after_wheel_body,
+        );
+    }
+
+    fn hotkey_bind_grid_nav_reveals_current_row_after_wheel_body() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = HotkeyBindDialog::new().unwrap();
+        let entries: Vec<HotkeyBindEntry> = (0..40)
+            .map(|i| HotkeyBindEntry {
+                file: format!("/macros/m{i}.mcr"),
+                vk: 0x41,
+                modifier: MOD_CTRL,
+            })
+            .collect();
+        apply_hotkey_bind_rows(&form, &entries);
+        form.show().unwrap();
+        pump();
+        form.invoke_focus_primary();
+        pump();
+        let key = |form: &HotkeyBindDialog, k: Key| {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+            pump();
+        };
+        let wheel = |form: &HotkeyBindDialog, delta_y: f32| {
+            form.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(100.0, 100.0),
+                delta_x: 0.0,
+                delta_y,
+            });
+            pump();
+        };
+        // Wheel to the bottom: current row stays 0, off-screen.
+        wheel(&form, -2000.0);
+        assert!(
+            form.get_grid_scroll_y() > 22.0,
+            "wheel must scroll the grid, got {}",
+            form.get_grid_scroll_y()
+        );
+        assert_eq!(form.get_current_row(), 0, "wheel keeps the current row");
+        key(&form, Key::DownArrow);
+        assert_eq!(form.get_current_row(), 1);
+        assert_eq!(
+            form.get_grid_scroll_y(),
+            22.0,
+            "Down must reveal the current row it lands on"
+        );
+        // Opposite desync: End lands on the last row, wheel back to
+        // the top, then Up must reveal row 38 instead of nudging
+        // the wheel position.
+        key(&form, Key::End);
+        assert_eq!(form.get_current_row(), 39);
+        wheel(&form, 2000.0);
+        assert_eq!(form.get_grid_scroll_y(), 0.0, "wheel back to top");
+        assert_eq!(form.get_current_row(), 39, "wheel keeps the current row");
+        key(&form, Key::UpArrow);
+        assert_eq!(form.get_current_row(), 38);
+        let scroll = form.get_grid_scroll_y();
+        assert!(
+            scroll > 400.0 && scroll <= 38.0 * 22.0,
+            "Up must reveal row 38 (top {}), got scroll {scroll}",
+            38.0 * 22.0
+        );
+        form.hide().unwrap();
+    }
+
     #[test]
     fn hotkey_bind_type_ahead_target_matches() {
         let files: Vec<String> = [

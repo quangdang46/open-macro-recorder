@@ -211,14 +211,24 @@ export component HotkeyBindDialog inherits DialogWindow {
             if (bare || ctrl-home-end) {
                 // Scroll keys keep their exact scroll amounts and
                 // carry the current row along by the same rows.
+                // Each vertical key then reveals the row it lands
+                // on: wheel scrolling does not move the current
+                // row, so it can sit far outside the viewport, and
+                // nudging the wheel position alone would leave the
+                // highlighted row invisible for many presses (the
+                // native grid scrolls the new current cell into
+                // view). When the row is already visible — the
+                // synced case — select-row changes nothing.
                 if (event.text == Key.DownArrow) {
                     grid-flick.content-y = max(
                         grid-flick.content-y - 22px, -grid-kb.max-scroll-y);
                     root.sel-row = Math.min(root.current-row + 1,
                         Math.max(root.rows.length - 1, 0));
+                    root.select-row(root.current-row);
                 } else if (event.text == Key.UpArrow) {
                     grid-flick.content-y = min(grid-flick.content-y + 22px, 0px);
                     root.sel-row = Math.max(root.current-row - 1, 0);
+                    root.select-row(root.current-row);
                 } else if (event.text == Key.PageDown) {
                     grid-flick.content-y = max(
                         grid-flick.content-y - grid-kb.page-y,
@@ -226,11 +236,13 @@ export component HotkeyBindDialog inherits DialogWindow {
                     root.sel-row = Math.min(
                         root.current-row + grid-kb.page-y / 22px,
                         Math.max(root.rows.length - 1, 0));
+                    root.select-row(root.current-row);
                 } else if (event.text == Key.PageUp) {
                     grid-flick.content-y = min(
                         grid-flick.content-y + grid-kb.page-y, 0px);
                     root.sel-row = Math.max(
                         root.current-row - grid-kb.page-y / 22px, 0);
+                    root.select-row(root.current-row);
                 } else if (event.text == Key.Home) {
                     grid-flick.content-y = 0px;
                     root.sel-row = 0;
