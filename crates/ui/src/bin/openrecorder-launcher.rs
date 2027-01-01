@@ -6729,6 +6729,110 @@ mod tests {
         assert!(text.contains("tail.json"), "{text}");
     }
 
+    /// Row selection modifiers are the ones held at mouse-DOWN
+    /// (comctl32 reads MK_CONTROL/MK_SHIFT from the button-down
+    /// message), not whatever is held when the button comes back
+    /// up: releasing Ctrl a hair before the mouse button turned a
+    /// Ctrl+click toggle into a plain click that collapsed the
+    /// multi-selection, and pressing Ctrl mid-press turned a
+    /// plain click into a toggle.
+    #[test]
+    fn launcher_row_click_uses_press_time_modifiers() {
+        openrecorder_ui::ui_test_harness::run_on_ui_thread(
+            launcher_row_click_uses_press_time_modifiers_body,
+        );
+    }
+
+    fn launcher_row_click_uses_press_time_modifiers_body() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let window = super::LauncherWindow::new().unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        {
+            let seen = Rc::clone(&seen);
+            window.on_selection_changed(move |row, ctrl, shift| {
+                seen.borrow_mut().push((row, ctrl, shift));
+            });
+        }
+        let rows: Vec<super::LauncherRow> = (0..3)
+            .map(|i| super::LauncherRow {
+                hotkey: format!("F{}", i + 9).into(),
+                macro_path: format!("m{i}.mcr").into(),
+                enabled: true,
+                selected: false,
+                playing: false,
+            })
+            .collect();
+        window.set_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+        window.show().unwrap();
+        pump();
+        // The shell focuses the list on every show/restore.
+        window.invoke_focus_list();
+        pump();
+        // Rows start below the 32px caption + 28px toolbar/list
+        // offset + 21px header; row height is 17px.
+        let row_pos = |i: i32| slint::LogicalPosition::new(100.0, 81.0 + i as f32 * 17.0 + 8.0);
+        let press = |pos| {
+            window.window().dispatch_event(WindowEvent::PointerPressed {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+            pump();
+        };
+        let release = |pos| {
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerReleased {
+                    position: pos,
+                    button: PointerEventButton::Left,
+                });
+            pump();
+        };
+        let key_down = |k: Key| {
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            pump();
+        };
+        let key_up = |k: Key| {
+            window
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+            pump();
+        };
+        // Ctrl held at press, released before mouse-up: still a
+        // Ctrl+click on row 1.
+        key_down(Key::Control);
+        press(row_pos(1));
+        key_up(Key::Control);
+        release(row_pos(1));
+        // Plain press on row 0, Ctrl pressed mid-press: still a
+        // plain click.
+        press(row_pos(0));
+        key_down(Key::Control);
+        release(row_pos(0));
+        key_up(Key::Control);
+        // Shift held at press, released before mouse-up: still a
+        // Shift+click on row 2.
+        key_down(Key::Shift);
+        press(row_pos(2));
+        key_up(Key::Shift);
+        release(row_pos(2));
+        assert_eq!(
+            *seen.borrow(),
+            vec![(1, true, false), (0, false, false), (2, false, true)],
+            "selection modifiers must come from mouse-down, not mouse-up"
+        );
+        window.hide().unwrap();
+    }
+
     #[test]
     fn launcher_error_sinks_render_bounded_lines() {
         // Every argument/error this file splices into a dialog or

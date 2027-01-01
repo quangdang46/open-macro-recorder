@@ -859,6 +859,17 @@ export component LauncherWindow inherits DialogWindow {
                     y: i * listview.row-h;
                     width: listview.list-w;
                     height: listview.row-h;
+                    // Ctrl/Shift as held at left mouse-DOWN on this
+                    // row. Selection is reported on mouse-up (below),
+                    // but comctl32 reads MK_CONTROL/MK_SHIFT from the
+                    // button-down message: sampling the modifiers at
+                    // release turned a Ctrl+click into a plain click
+                    // (collapsing the multi-selection) when Ctrl came
+                    // up a hair before the mouse button, and a plain
+                    // press into a toggle when Ctrl went down
+                    // mid-press.
+                    private property <bool> press-ctrl: false;
+                    private property <bool> press-shift: false;
                     // FullRowSelect: only the selection paints — the desktop UI
                     // ListView has no hover highlight (HotTracking is a
                     // ListBox property). lstHotKeys never sets
@@ -1068,11 +1079,16 @@ export component LauncherWindow inherits DialogWindow {
                                     root.focus-changed(i);
                                 }
                             }
+                            if (ev.kind == PointerEventKind.down
+                                && ev.button == PointerEventButton.left) {
+                                row-view.press-ctrl = ev.modifiers.control;
+                                row-view.press-shift = ev.modifiers.shift;
+                            }
                             if (ev.kind == PointerEventKind.up
                                 && ev.button == PointerEventButton.left) {
                                 list-fs.focus();
-                                root.selection-changed(i, ev.modifiers.control,
-                                                       ev.modifiers.shift);
+                                root.selection-changed(i, row-view.press-ctrl,
+                                                       row-view.press-shift);
                             }
                         }
                         double-clicked => {
