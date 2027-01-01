@@ -7,6 +7,21 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  40516292, targeted green `-j1` flock on merged head:
+  engine dotnet_regex 38/0, ui move_wnd/fresh_move_window
+  14/0 Xvfb; both fail-first): .NET regex `$` now also
+  matches before a single final newline on Ready/Fancy
+  routes (Multiline+`$` routes to the evaluator), `[\b]`
+  is backspace, `a{,2}` braces are literal, `[^]` pinned
+  as already-correct; fresh MOVE WINDOW inserts prefill
+  800x600 instead of a rejected 0x0 that untouched OK
+  silently kept (playback clamped to 1x1), stored
+  non-positive sizes still survive. Residuals: `$`
+  translation consumes the final newline (`foo$\n` still
+  diverges, documented), FIND PIXEL/IF PIXEL empty
+  search-rect edges, real AT and Windows/macOS/desktop
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   5dc657f2, targeted green `-j1` flock on merged head:
   engine dotnet_regex 35/0, ui fresh-insert prefill 1/0
   Xvfb; both fail-first): a regex mixing a named group
