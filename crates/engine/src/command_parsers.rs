@@ -196,8 +196,13 @@ impl CommandParser for FlowParser {
         &[
             "BREAKPOINT",
             "ENDIF",
+            // Displayed name of `ENDIF` in the command list.
+            "END IF",
             "ELSE",
             "ENDREPEAT",
+            // Displayed name of `ENDREPEAT` in the command list
+            // and insert menu.
+            "END REPEAT",
             "EXIT LOOP",
             "PAUSE PLAYBACK",
         ]
@@ -217,9 +222,9 @@ impl CommandParser for FlowParser {
         Ok(match matched {
             MatchedLine::Bare { keyword } => match keyword {
                 "BREAKPOINT" => mcr::shared_command(BreakpointCommand),
-                "ENDIF" => mcr::shared_command(EndIfCommand),
+                "ENDIF" | "END IF" => mcr::shared_command(EndIfCommand),
                 "ELSE" => mcr::shared_command(ElseCommand),
-                "ENDREPEAT" => mcr::shared_command(EndRepeatCommand),
+                "ENDREPEAT" | "END REPEAT" => mcr::shared_command(EndRepeatCommand),
                 "EXIT LOOP" => mcr::shared_command(ExitLoopCommand),
                 "PAUSE PLAYBACK" => mcr::shared_command(PausePlaybackCommand),
                 _ => return Err(format!("no parser for bare `{keyword}`")),
@@ -547,7 +552,15 @@ impl CommandParser for WaitParser {
     }
 
     fn field_keywords(&self) -> &'static [&'static str] {
-        &["REPEAT", "WAIT FOR USER", "WAIT FOR", "WAIT FOR PROCESS"]
+        &[
+            "REPEAT",
+            "WAIT FOR USER",
+            "WAIT FOR",
+            // Displayed name of `WAIT FOR` in the command list
+            // and insert menu.
+            "WAIT FOR WINDOW",
+            "WAIT FOR PROCESS",
+        ]
     }
 
     fn build(&self, matched: MatchedLine<'_>) -> Result<SharedCommand, String> {
@@ -691,7 +704,7 @@ impl CommandParser for WaitParser {
                     }
                     mcr::shared_command(c)
                 }
-                "WAIT FOR" => {
+                "WAIT FOR" | "WAIT FOR WINDOW" => {
                     let (window_caption, exists, ms, regex) = wait_tail(&fields, 2)?;
                     mcr::shared_command(WaitForWindowCommand {
                         window_caption,
@@ -1012,6 +1025,37 @@ mod tests {
     use super::{key_code_strict, parse_mouse};
     use crate::command::MacroCommand;
     use crate::primitives::{CoordinatesMode, MouseEventCodes};
+
+    #[test]
+    fn displayed_command_names_load_as_their_file_keywords() {
+        // Five commands are shown in the command list (and insert
+        // menu) under a name that is not their file keyword:
+        // END IF/ENDIF, END REPEAT/ENDREPEAT, OPEN URL/OPEN
+        // WEBSITE, DIAL-UP/VPN/RASCONNECT, WAIT FOR WINDOW/WAIT
+        // FOR. A hand-authored line using the displayed name
+        // matched no keyword and was silently dropped on load —
+        // an END IF/END REPEAT loss broke the block structure,
+        // the rest vanished — and a save baked the loss in.
+        // They load as the same commands and re-save canonically.
+        let cases = [
+            ("END IF", "ENDIF"),
+            ("end repeat", "ENDREPEAT"),
+            (
+                "OPEN URL : https://example.com",
+                "OPEN WEBSITE : https://example.com",
+            ),
+            ("DIAL-UP/VPN : Work VPN", "RASCONNECT : Work VPN"),
+            (
+                "WAIT FOR WINDOW : Notepad : appear : 5000 : 0",
+                "WAIT FOR : Notepad : appear : 5000 : 0",
+            ),
+        ];
+        for (line, canonical) in cases {
+            let commands = crate::mcr::parse_commands(line).unwrap();
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
+        }
+    }
 
     #[test]
     fn parse_mouse_boundary_values_round_trip() {
