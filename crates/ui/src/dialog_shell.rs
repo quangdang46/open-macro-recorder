@@ -5924,8 +5924,18 @@ fn build_exception_dialog(text: &str) -> Option<ExceptionForm> {
                     return;
                 };
                 let host = openrecorder_engine::create_host();
-                dialogs_misc::exception_copy_details(&*host, &text);
-                f.set_copy_enabled(false);
+                if dialogs_misc::exception_copy_details(&*host, &text) {
+                    f.set_copy_enabled(false);
+                } else {
+                    // Write never landed (another application may be
+                    // holding the clipboard): keep btnCopy enabled so
+                    // the user can retry instead of believing the
+                    // details were copied.
+                    openrecorder_engine::err_line!(
+                        "openrecorder: could not copy exception details: \
+                         the clipboard could not be updated"
+                    );
+                }
             })
         });
     }

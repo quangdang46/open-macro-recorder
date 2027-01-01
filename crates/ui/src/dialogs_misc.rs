@@ -2180,8 +2180,14 @@ pub fn apply_bulk_draft_to_form(draft: &BulkTimeoutsDraft, form: &BulkEditTimeou
 
 /// `btnCopy_Click`: `Clipboard.SetText(txException.Text)` then disables
 /// the button (`btnCopy.Enabled = false` — hence `copy-enabled` prop).
-pub fn exception_copy_details(host: &dyn PlatformHost, text: &str) {
-    host.clipboard_set_text(text);
+/// Returns whether the write landed: `SetText` throws when another
+/// process holds the clipboard, leaving the button enabled for a
+/// retry, so a backend-known failure must not disable it either —
+/// disabling anyway told the user the crash details were copied when
+/// they were not, with no way to retry from the button (the same
+/// report-don't-swallow rule as the editor's copy/cut).
+pub fn exception_copy_details(host: &dyn PlatformHost, text: &str) -> bool {
+    host.clipboard_try_set_text(text)
 }
 
 pub fn apply_exception_to_form(form: &ExceptionForm, text: &str) {
@@ -5150,6 +5156,7 @@ mod tests {
         cursor: Option<(i32, i32)>,
         pixel: Option<u32>,
         clipboard: Mutex<Vec<String>>,
+        clipboard_write_fails: bool,
     }
 
     impl Default for TestHost {
@@ -5158,6 +5165,7 @@ mod tests {
                 cursor: Some((10, 20)),
                 pixel: Some(0xA1B2C3),
                 clipboard: Mutex::new(Vec::new()),
+                clipboard_write_fails: false,
             }
         }
     }
@@ -5172,13 +5180,36 @@ mod tests {
         fn clipboard_set_text(&self, text: &str) {
             self.clipboard.lock().unwrap().push(text.to_string());
         }
+        fn clipboard_try_set_text(&self, text: &str) -> bool {
+            if self.clipboard_write_fails {
+                return false;
+            }
+            self.clipboard_set_text(text);
+            true
+        }
     }
 
     #[test]
     fn exception_copy_details_sets_clipboard() {
         let host = TestHost::default();
-        exception_copy_details(&host, "boom\ntrace");
+        assert!(exception_copy_details(&host, "boom\ntrace"));
         assert_eq!(host.clipboard.lock().unwrap().as_slice(), ["boom\ntrace"]);
+    }
+
+    #[test]
+    fn exception_copy_details_reports_failed_clipboard_write() {
+        // The shell disables btnCopy after a click (the C#
+        // `btnCopy.Enabled = false`), so a write the backend knows
+        // never landed (another process holds the clipboard) must
+        // report failure: disabling anyway told the user the crash
+        // details were copied when they were not, and left no way
+        // to retry from the button.
+        let host = TestHost {
+            clipboard_write_fails: true,
+            ..Default::default()
+        };
+        assert!(!exception_copy_details(&host, "boom\ntrace"));
+        assert!(host.clipboard.lock().unwrap().is_empty());
     }
 
     // ---------------- HotkeyBind ----------------------------------------
