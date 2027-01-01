@@ -11496,6 +11496,27 @@ evidence from the named platform before it is marked done.
   Residuals: Separator VK 108 has no character
   spelling, DOC-20/decisions/glyph-halftone.
 
+- Two more audit slices merged 2027-01-02 (merged head
+  cb3a5af5, targeted green `-j1` flock on merged head:
+  engine displayed_command_names 1/0, ui
+  multiline_textbox_scrollbar 1/0 Xvfb serial; both
+  fail-first): five commands display under a name that
+  is not their `.mcr` keyword (`END IF`, `END REPEAT`,
+  `OPEN URL`, `DIAL-UP/VPN`, `WAIT FOR WINDOW`), so a
+  hand-authored line using the displayed name was
+  silently dropped on load — losing an `END IF` breaks
+  block structure — and a later save baked the loss in;
+  displayed names now load as aliases and re-save
+  canonical. The multiline editor scrollbar (RUN
+  CSHARP code editor) jumped on thumb press, did not
+  page on track press, and left drag unclamped past
+  either end; thumb press now only starts the drag,
+  track press pages with hold-to-repeat, drag clamps
+  to `[0, max-scroll]`. Residuals: truncated
+  `describe()` labels not aliased, scrollbar arrow
+  buttons, real mouse behaviour DOC-20;
+  decisions/glyph-halftone.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
