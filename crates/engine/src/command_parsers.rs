@@ -109,7 +109,24 @@ fn wait_tail(fields: &[&str], start: usize) -> Result<(String, bool, i64, bool),
     // `caption_and_tail_start` — instead of truncating the
     // caption and flipping appear to disappear. Extra trailing
     // fields after a positional canonical tail stay ignored.
-    let mode_like = |f: &str| matches!(f, "appear" | "disappear" | ": appear" | ": disappear");
+    // The mode word matches ASCII-case-insensitively with padding
+    // trimmed — the same hand-authored-line tolerance the mouse and
+    // keyboard event parsers apply — so `Appear` does not silently
+    // flip to disappear (the unknown-mode fallback below). The
+    // colon-merged spellings (`: appear`, caption colon returned
+    // below) get the same tolerance after the colon.
+    let mode_of = |f: &str| -> Option<bool> {
+        let f = f.trim();
+        if f.eq_ignore_ascii_case("appear") {
+            Some(true)
+        } else if f.eq_ignore_ascii_case("disappear") {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let colon_mode_of = |f: &str| f.trim().strip_prefix(':').and_then(mode_of);
+    let mode_like = |f: &str| mode_of(f).is_some() || colon_mode_of(f).is_some();
     let anchored = if fields.len() > start + 3
         && !mode_like(fields[start])
         && mode_like(fields[fields.len() - 3])
@@ -133,19 +150,19 @@ fn wait_tail(fields: &[&str], start: usize) -> Result<(String, bool, i64, bool),
     } else {
         field(fields, 1)?.to_string()
     };
-    let (caption, mode) = match field(fields, start)? {
-        ": appear" => (
+    let mode_field = field(fields, start)?;
+    let (caption, exists) = match colon_mode_of(mode_field) {
+        Some(exists) => (
             format!("{} :", mcr::unescape_title(&written_caption)),
-            "appear",
+            exists,
         ),
-        ": disappear" => (
-            format!("{} :", mcr::unescape_title(&written_caption)),
-            "disappear",
+        // Outside the specified try: a missing field here is a real
+        // parse error. An unknown mode keeps the disappear fallback.
+        None => (
+            mcr::unescape_title(&written_caption),
+            mode_of(mode_field).unwrap_or(false),
         ),
-        mode => (mcr::unescape_title(&written_caption), mode),
     };
-    // Outside the specified try: a missing field here is a real parse error.
-    let exists = mode == "appear";
     let mut ms = 0i64;
     let mut regex = false;
     // Inside the guarded step: first the ms field must index and
@@ -1016,6 +1033,59 @@ mod tests {
         assert_eq!(bad.wheel_delta, 0);
         let over = parse_mouse(&["Mouse", "1", "2", "Click", "2147483648"]).unwrap();
         assert_eq!(over.wheel_delta, 0);
+    }
+
+    #[test]
+    fn wait_mode_tolerates_case_and_padding_variants() {
+        // Hand-authored WAIT FOR / WAIT FOR PROCESS lines: the mode
+        // field was matched exactly, so `Appear`/`APPEAR`/padded
+        // spellings silently flipped an appear-wait to disappear
+        // (and re-saved that way) — the same silent-default trap
+        // the mouse/keyboard event parsers already tolerate.
+        // Canonical re-serialization proves the parsed direction.
+        let round_trip = |line: &str| -> String {
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        for (line, expected) in [
+            (
+                "WAIT FOR : Notepad : Appear : 5000 : 0",
+                "WAIT FOR : Notepad : appear : 5000 : 0",
+            ),
+            (
+                "WAIT FOR : Notepad : APPEAR : 0 : 1",
+                "WAIT FOR : Notepad : appear : 0 : 1",
+            ),
+            (
+                "WAIT FOR PROCESS : notepad :  appear  : 100 : 0",
+                "WAIT FOR PROCESS : notepad : appear : 100 : 0",
+            ),
+            (
+                "WAIT FOR : Notepad : Disappear : 5000 : 0",
+                "WAIT FOR : Notepad : disappear : 5000 : 0",
+            ),
+            // Caption ending in " :" merges its colon into the mode
+            // field; the merged spelling gets the same tolerance.
+            (
+                "WAIT FOR : Notepad : : Appear : 5000 : 0",
+                "WAIT FOR : Notepad : : appear : 5000 : 0",
+            ),
+            // Overlapping-separator caption anchoring on the tail.
+            (
+                "WAIT FOR : a :: : b : Appear : 5000 : 0",
+                "WAIT FOR : a :: : b : appear : 5000 : 0",
+            ),
+            // Genuinely unknown modes keep the disappear fallback.
+            (
+                "WAIT FOR : Notepad : vanish : 5000 : 0",
+                "WAIT FOR : Notepad : disappear : 5000 : 0",
+            ),
+        ] {
+            assert_eq!(round_trip(line), expected, "`{line}`");
+        }
     }
 
     /// `KeyboardCommand.GetCodeByKey` boundary pins (audit w4 §4.8 / T9).
