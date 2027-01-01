@@ -4838,12 +4838,21 @@ mod tests {
                 .as_deref(),
             Some("É")
         );
-        // Space / named keys still fall through.
-        assert_eq!(b.push(" ", (2, -1), t0 + Duration::from_millis(500)), None);
+        // Space extends a live search through a label blank
+        // (the extend-with-space rule); named keys fall through.
+        assert_eq!(
+            b.push(" ", (2, -1), t0 + Duration::from_millis(500))
+                .as_deref(),
+            Some("É ")
+        );
         assert_eq!(
             b.push("\u{f700}", (2, -1), t0 + Duration::from_millis(500)),
             None
         );
+        // With no live search a standalone Space falls through
+        // to activation instead of starting a blank prefix.
+        b.reset();
+        assert_eq!(b.push(" ", (2, -1), t0 + Duration::from_millis(600)), None);
     }
 
     #[test]

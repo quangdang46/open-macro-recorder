@@ -10927,6 +10927,15 @@ mod tests {
             base.contains("root.is-space-separator(ch) ? \" \""),
             "combo type-ahead must fold separators to a plain Space"
         );
+        // Navigation moves end a live search (move-by covers
+        // arrows/Page keys/wheel; Home/End in both the open and
+        // closed branches clear directly), plus the 1s timer:
+        // six buffer clears in the combo primitive.
+        assert_eq!(
+            base.matches("root.type-buffer = \"\";").count(),
+            6,
+            "combo nav keys must reset the type-ahead buffer"
+        );
     }
 
     /// Combo keyboard contract: with the dropdown open, only Esc
