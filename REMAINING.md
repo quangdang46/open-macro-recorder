@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  3c933727, targeted green `-j1` flock on merged head:
+  engine describe_detail 3/0, ui
+  launcher_row_click_uses_press_time_modifiers 1/0 Xvfb;
+  both fail-first): the last describe() detail forms —
+  FIND/IF PIXEL hex-only colour, MOVE WINDOW caption+rect,
+  WAIT FOR PROCESS name-only — aborted the whole macro
+  load when copied into a `.mcr`; they now load with
+  defaults for unshown fields and re-save canonical,
+  canonical lines and garbage handling unchanged.
+  Launcher row selection sampled Ctrl/Shift at mouse-up,
+  so releasing Ctrl a hair before the button collapsed a
+  multi-selection; modifiers are now captured at press
+  like comctl32 and the command list. Residuals: colours
+  wider than 6 hex digits, caption/name containing
+  `" : "` in describe copies, launcher anchor focus rect,
+  strip pressed visual; real AT/Wayland/Windows/macOS
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   01413fc7, targeted green `-j1` flock on merged head:
   engine describe_detail_columns_of_wait_for_user 1/0,
   ui hold_to_repeat 2/0 Xvfb serial; both fail-first):
