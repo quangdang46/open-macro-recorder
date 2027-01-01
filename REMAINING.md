@@ -7,6 +7,22 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  032e11c5, targeted green `-j1` flock on merged head:
+  app decimal_string_numeric_spellings_load 1/0, ui
+  newline 4/0 Xvfb; both fail-first): scheduled.json
+  numeric fields written as decimal strings (`"15.0"`,
+  `"+2.00"`, past-i64 digit strings) were silently
+  unparsed so the schedule never fired; they now load
+  through the shared decimal-string grammar settings
+  and launcher already use. Ctrl+Enter did nothing in
+  the AcceptsReturn=false multiline fields (IF CLIPBOARD
+  compared value, PromptForm), the only keyboard way to
+  insert a newline there, while Alt/Win+Enter wrongly
+  inserted one; Ctrl+Enter now inserts at the caret and
+  Alt/Win+Enter is swallowed. Residuals: real
+  AT/Wayland/Windows/macOS DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   6a7e2df9, targeted green `-j1` flock on merged head:
   engine describe_detail_columns_of_pixel_move_and_wait_process_load
   1/0, ui launcher_focus_rect_tracks_focused_row 1/0 Xvfb;
