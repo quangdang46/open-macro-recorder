@@ -2799,8 +2799,10 @@ fn decimal_string_parts(text: &str) -> Option<(bool, &str, &str)> {
 /// bound like an oversize JSON number, so the field's own
 /// range rule (clamp, mask, drop-to-unbound) applies instead
 /// of the field default. `None` for a non-integral or
-/// non-decimal spelling.
-fn decimal_string_i32(text: &str) -> Option<i32> {
+/// non-decimal spelling. `pub` so the scheduler store coerces
+/// the same spellings (`"DayOfMonth":"15.0"` is 15 there too,
+/// not an unparseable entry that never runs).
+pub fn decimal_string_i32(text: &str) -> Option<i32> {
     let (negative, int_digits, frac_digits) = decimal_string_parts(text)?;
     if !frac_digits.bytes().all(|b| b == b'0') {
         return None;
@@ -3312,7 +3314,7 @@ pub fn scheduled_document_is_lossy(text: &str) -> bool {
                     !(exact_integral_i32(value).is_some()
                         || value
                             .as_str()
-                            .and_then(|s| s.trim().parse::<i64>().ok())
+                            .and_then(decimal_string_i64)
                             .is_some_and(in_range))
                 }
                 // A case-variant of a known key heals on save; a
