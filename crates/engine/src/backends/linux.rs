@@ -7650,6 +7650,15 @@ impl PlatformHost for LinuxHost {
         .then_some(cap.image)
     }
     fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
+        // Geometric check before any side effect, like the X11 /
+        // macOS / Windows captures: an empty or inverted rect can
+        // never capture, so it must not connect X11 (spurious
+        // capture-unavailable warning) or establish the portal
+        // session (consent dialog + PipeWire stream, with a
+        // denial cached) on its way to the crop that rejects it.
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return None;
+        }
         if portal_enabled() {
             return self.portal_capture(rect);
         }
@@ -13247,6 +13256,34 @@ mod tests {
         )
         .unwrap();
         conn.flush().unwrap();
+    }
+
+    #[test]
+    fn degenerate_capture_rect_never_connects_or_establishes() {
+        // Empty/inverted/overflow-inverted rects can never capture
+        // (the X11, macOS and Windows captures all reject them
+        // geometrically before any side effect). The Linux entry
+        // point must do the same BEFORE connecting X11 (spurious
+        // "capture unavailable" warning when headless) or
+        // establishing the Wayland portal session (consent dialog
+        // + PipeWire stream for a FIND/IF IMAGE region that can
+        // never match; a denial there is cached).
+        let host = LinuxHost::new();
+        for rect in [
+            Rect::new(10, 10, 10, 50),
+            Rect::new(10, 10, 50, 10),
+            Rect::new(50, 10, 10, 50),
+            Rect::new(2_147_483_000, 0, -2_147_483_296, 50),
+        ] {
+            assert!(host.capture_screen_rgb24_located(rect).is_none(), "{rect:?}");
+            assert!(host.capture_screen_rgb24(rect).is_none(), "{rect:?}");
+        }
+        assert!(host.x11.lock().unwrap().is_none(), "connected X11");
+        assert!(host.portal.lock().unwrap().is_none(), "established portal");
+        assert!(
+            host.backend_warnings.lock().unwrap().is_empty(),
+            "queued a capture warning"
+        );
     }
 
     #[test]

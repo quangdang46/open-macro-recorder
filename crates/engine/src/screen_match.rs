@@ -21628,6 +21628,34 @@ pub fn find_pixel_stoppable(
     if playback_stopped(playback) {
         return None;
     }
+    // An inverted explicit rect (right/bottom are the inclusive
+    // last-scanned pixel, so right < left or bottom < top) can
+    // never match — reject it before establishing the screen
+    // bounds, whose lazy-backend probe capture pops the Wayland
+    // portal consent dialog (a denial there is cached against
+    // later, legitimate searches).
+    if !foreground_window_only
+        && search_in_rect
+        && (search_rect.right < search_rect.left || search_rect.bottom < search_rect.top)
+    {
+        return None;
+    }
+    // Resolve the foreground window before establishing the
+    // bounds for the same reason: no foreground window (or an
+    // inverted one) never matches, and the establishing probe's
+    // consent dialog could itself become the foreground window.
+    // `if (!fg.HasValue) return null` — the specified unchecked
+    // `GetWindowRect` scanned pixel (0,0) instead; the reference
+    // fixed it.
+    let foreground = if foreground_window_only {
+        let fg = host.get_foreground_window_rect()?;
+        if fg.right < fg.left || fg.bottom < fg.top {
+            return None;
+        }
+        Some(fg)
+    } else {
+        None
+    };
     // `screen_bounds` is the C6 union rect: `right`/`bottom` are the
     // same absolute edges `screen_width`/`screen_height` report, but
     // `left`/`top` carry the true (possibly negative) origin the old
@@ -21642,11 +21670,7 @@ pub fn find_pixel_stoppable(
 
     // Inclusive edge semantics exactly like the specified (x1/y1 are the last
     // scanned pixel; the capture rect is x1+1/y1+1).
-    let (mut x0, mut y0, mut x1, mut y1) = if foreground_window_only {
-        // `if (!fg.HasValue) return null` — no foreground window means
-        // the command never matches (the specified unchecked
-        // `GetWindowRect` scanned pixel (0,0) instead; the reference fixed it).
-        let fg = host.get_foreground_window_rect()?;
+    let (mut x0, mut y0, mut x1, mut y1) = if let Some(fg) = foreground {
         (fg.left, fg.top, fg.right, fg.bottom)
     } else if search_in_rect {
         (
@@ -22229,6 +22253,19 @@ pub fn capture_with_cursor_park_located_stoppable(
     playback: Option<&dyn crate::host::PlaybackHost>,
 ) -> Option<ScreenCapture> {
     if playback_stopped(playback) {
+        return None;
+    }
+    // Geometric check, like every backend's capture: an empty or
+    // inverted region (zero width/height from a `L;T;0;H` search
+    // region, or overflow-inverted edges whose wrapping width
+    // looks positive) can never capture. Reject it before the
+    // cursor query/park (a zero-width region's edge line still
+    // "contains" the cursor, so it would park + pause + restore)
+    // and before the capture attempt itself (on Wayland-native
+    // the first capture establishes the portal session — consent
+    // dialog plus PipeWire stream start — for a search that
+    // cannot match, and a denial is cached).
+    if region.right <= region.left || region.bottom <= region.top {
         return None;
     }
     let cursor = host.get_cursor_pos();
@@ -23186,6 +23223,71 @@ mod tests {
             find_pixel(0x123456, false, true, Rect::new(0, 0, 3, 2), &host),
             Some((2, 1))
         );
+    }
+
+    #[test]
+    fn degenerate_search_rects_never_establish_or_park() {
+        // An inverted explicit FIND PIXEL rect (right/bottom are the
+        // inclusive last-scanned pixel, so right < left can never
+        // match) must not run the lazy-backend establishing probe:
+        // on Wayland-native that probe pops the portal consent
+        // dialog, and a denial there is cached against later,
+        // legitimate searches.
+        let host = LazyBoundsHost {
+            established: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert_eq!(
+            find_pixel(0x123456, false, true, Rect::new(3, 0, 1, 2), &host),
+            None
+        );
+        assert!(
+            !host
+                .established
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "inverted rect established the lazy capture backend"
+        );
+
+        // Foreground-window-only with no foreground window (the
+        // lazy host reports none) likewise never matches and must
+        // not establish first — the consent dialog could even
+        // become the foreground window being measured.
+        assert_eq!(
+            find_pixel(0x123456, true, false, Rect::EMPTY, &host),
+            None
+        );
+        assert!(
+            !host
+                .established
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "missing foreground window established the lazy capture backend"
+        );
+
+        // FIND/IF IMAGE regions are exclusive-edge: zero width or
+        // height, inverted, and overflow-inverted (wrapping width
+        // looks positive) can never capture — every backend
+        // rejects them geometrically. The cursor-park wrapper must
+        // not park the cursor (a zero-width region's edge line
+        // still "contains" the cursor), pause, or attempt a
+        // capture (portal consent + PipeWire stream start) first.
+        for region in [
+            Rect::new(10, 10, 10, 50),
+            Rect::new(10, 10, 50, 10),
+            Rect::new(50, 10, 10, 50),
+            Rect::new(10, 50, 50, 10),
+            Rect::new(2_147_483_000, 0, -2_147_483_296, 50),
+        ] {
+            let host = MockHost::new(100, 100, 0);
+            *host.cursor.lock().unwrap() = Some((10, 20));
+            assert!(
+                capture_with_cursor_park_located_stoppable(region, &host, None).is_none(),
+                "{region:?}"
+            );
+            assert!(
+                host.events.lock().unwrap().is_empty(),
+                "{region:?} parked/captured/restored"
+            );
+            assert_eq!(*host.cursor.lock().unwrap(), Some((10, 20)));
+        }
     }
 
     #[test]
