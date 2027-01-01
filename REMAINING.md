@@ -11516,6 +11516,24 @@ evidence from the named platform before it is marked done.
   `describe()` labels not aliased, scrollbar arrow
   buttons, real mouse behaviour DOC-20;
   decisions/glyph-halftone.
+- Two more audit slices merged 2027-01-02 (merged head
+  bc53e58d, targeted green `-j1` flock on merged head:
+  engine describe_labels 1/0, ui scrollbar 6/0; both
+  fail-first): the three truncated `describe()` labels
+  (`IF CLIPBOARD`, `IF ITERATION`, `IF PIXEL COLOR`)
+  were silently dropped when hand-authored in a `.mcr`;
+  they now load as their `... EQUALS` file keywords and
+  re-save canonical. The multiline editor scrollbar
+  (RUN CSHARP code editor) had no arrow buttons, so
+  pressing either end paged instead of stepping one
+  line; it now has 17px Win32-style arrows with
+  line-step, hold-to-repeat, greyed glyph while content
+  fits, and thumb/track geometry between the arrows.
+  Residuals: describe detail-column formats not loadable
+  as field spellings, Welcome list arrows lack
+  hold-to-repeat, command-list/launcher/combo repeat not
+  cleared on pointer cancel, real mouse/AT/Wayland/
+  Windows/macOS DOC-20; decisions/glyph-halftone.
 
 ## Hard platform limits (documented, not bugs)
 
