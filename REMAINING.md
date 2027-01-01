@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  dde9674a, targeted green `-j1` flock on merged head:
+  engine trailing_colon 5/0 + no_panicking_stdio 1/0,
+  ui modified_chords 2/0 Xvfb serial; both fail-first):
+  the 3 pre-existing engine failures are triaged — a
+  lone-colon `MESSAGE BOX : :` / `IF MESSAGE : :` line
+  now loads as the `:` text it always spelled (rescue
+  recovering older writers' macros) instead of vanishing,
+  stale assertions updated; the stdio-guard failure was
+  a raw `println!` in a csharp_runner child test, now
+  `out_line!`. Welcome recent-list and text-field
+  context-menu bare keys (arrows/Home/End/Page/Return/
+  Space/Escape/Tab) no longer fire on Ctrl/Alt/Shift/
+  Win chords — Alt+Down no longer opens a recent macro;
+  DlgEdit/combo classic edit shortcuts gained the
+  missing Meta guard. Residuals: real AT/Wayland/
+  Windows/macOS DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   78d5eac6, targeted green `-j1` flock on merged head:
   engine enum_name_spellings 1/0, ui modified_bare_key
   1/0 Xvfb; both fail-first): SHUTDOWN / MOVE WINDOW
