@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  12eedb47, targeted green `-j1` flock on merged head:
+  engine modifier_name 1/0, ui space_toggle +
+  modifier_name 2/0 Xvfb; both fail-first): stored
+  hotkey modifiers are raw flag integers but every
+  surface names them, so a hand editor writing
+  `StepByStepPlayKeyMod: "Ctrl"` armed Ctrl+Alt (the
+  default), `RecordKeyMod: "Shift"` armed Ctrl, and
+  launcher `Modifier: "Ctrl"` armed the bare key;
+  name spellings (Alt/Ctrl/Control/Shift/Win/Windows/
+  None, `+,-| ` separators, any case) now load as
+  named in settings and launcher, unknown tokens keep
+  the per-field fallback, never a partial chord.
+  Launcher Space toggled the focused row's checkbox
+  with no reveal, so after wheel-scrolling away it
+  flipped an invisible checkbox; Space now reveals
+  the focused row first (no-op when visible).
+  Residuals: hotkey key-name strings (`"F9"`) still
+  fall back fail-safe, combo/menu clamped-edge keys
+  leave an unchanged highlight unrevealed after wheel
+  scroll, real AT/Wayland/Windows/macOS DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   8b8b3cb3, targeted green `-j1` flock on merged head:
   app frequency 3/0, ui hotkey_bind 6/0 Xvfb; both
   fail-first): the schedule dialog's radio labels are
