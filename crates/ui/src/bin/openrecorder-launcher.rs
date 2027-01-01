@@ -2472,12 +2472,22 @@ fn type_ahead_active(buf: &str, at: std::time::Instant) -> bool {
 fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
     // The toggle is an intervening action: it ends any live search.
     state.borrow_mut().reset_type_ahead();
-    let idx = {
+    let (pos, idx) = {
         let st = state.borrow();
         let pos = focus_position(&st.view_order, &st.selection, st.focus.or(st.anchor));
-        pos.and_then(|p| st.view_order.get(p).copied())
+        let idx = pos.and_then(|p| st.view_order.get(p).copied());
+        (pos, idx)
     };
-    let Some(idx) = idx else { return };
+    let (Some(pos), Some(idx)) = (pos, idx) else {
+        return;
+    };
+    // Reveal the row being toggled, like arrow/type-ahead nav and
+    // the recorder's command-list Space (comctl32
+    // `LISTVIEW_KeySelection` EnsureVisible): wheel scrolling does
+    // not move the focused row, so without this Space flipped a
+    // checkbox far outside the viewport with no visible feedback.
+    // Minimum-scroll, so a visible row does not move.
+    window.set_scroll_request(pos as i32);
     // Read the enabled state from whichever table owns the row id —
     // live rows index the store, ghost rows index `ghosts` (the old
     // `entries().get(ghost_id)` always missed and read `true`).
@@ -4269,6 +4279,53 @@ mod tests {
         // A space inside a multi-char key event likewise never
         // enters the buffer (no Hotkey text contains one).
         assert_eq!(type_ahead_chars(" 1", "f"), ['1']);
+    }
+
+    /// Wheel scrolling does not move the focused row, so Space can
+    /// toggle a checkbox the user cannot see. Like the recorder's
+    /// command list (comctl32 `LISTVIEW_KeySelection` calls
+    /// EnsureVisible after the key selection), Space must reveal
+    /// the focused row it toggles — arrow/type-ahead already do
+    /// via `scroll-request`, the toggle did not.
+    #[test]
+    fn space_toggle_reveals_focused_row_after_wheel() {
+        openrecorder_ui::ui_test_harness::run_on_ui_thread(
+            space_toggle_reveals_focused_row_after_wheel_body,
+        );
+    }
+
+    fn space_toggle_reveals_focused_row_after_wheel_body() {
+        use openrecorder_engine::backends::MockHost;
+        use openrecorder_engine::settings::Settings;
+        use openrecorder_ui::launcher::LauncherStore;
+        let runtime = LauncherRuntime::with_hosts(
+            LauncherStore {
+                entries: (0..40)
+                    .map(|i| entry(0x41 + i, &format!("m{i}.mcr")))
+                    .collect(),
+                start_minimized: true,
+            },
+            Arc::new(MockHost::new()),
+            Box::new(MockHost::new()),
+            Settings::default(),
+        );
+        let state = Rc::new(RefCell::new(LauncherState::new(runtime)));
+        let window = super::LauncherWindow::new().unwrap();
+        state.borrow_mut().refresh_rows(&window);
+        // Focus row 1, then simulate the wheel having scrolled it
+        // out of view: no reveal is pending.
+        super::selection_changed(&state, &window, 1, false, false);
+        window.set_scroll_request(-1);
+        super::key_toggle(&state, &window);
+        assert!(
+            !state.borrow().runtime.entries()[1].enabled,
+            "Space must toggle the focused row"
+        );
+        assert_eq!(
+            window.get_scroll_request(),
+            1,
+            "Space must reveal the focused row it toggles"
+        );
     }
 
     #[test]
