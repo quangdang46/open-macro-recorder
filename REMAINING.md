@@ -6,6 +6,23 @@ verified on the target platform.
 
 ## Snapshot (2026-12-17)
 
+- Two more audit slices merged 2027-01-02 (merged head
+  01413fc7, targeted green `-j1` flock on merged head:
+  engine describe_detail_columns_of_wait_for_user 1/0,
+  ui hold_to_repeat 2/0 Xvfb serial; both fail-first):
+  WAIT FOR USER displayed columns (`Ctrl+Alt+X`/`any`
+  plus timeout) copied into a `.mcr` aborted the whole
+  macro load; displayed chord/`any` forms now load and
+  re-save canonical, numeric first field never
+  intercepted, garbage still errors. Welcome recent-list
+  scrollbar was the last hand-rolled bar with click-only
+  arrows/track; it now has sibling hold-to-repeat
+  (200ms/50ms, zone pause, page-stop, pointer-cancel
+  clear) — coherence fix, repeat clamps at today's
+  5-recents cap. Residuals: FIND/IF PIXEL hex-only,
+  MOVE WINDOW rect, WAIT FOR PROCESS name-only describe
+  forms; real AT/Wayland/Windows/macOS DOC-20;
+  maintainer decisions, glyph/halftone oracle.
 - Two more audit slices merged 2027-01-01 (merged head
   dde9674a, targeted green `-j1` flock on merged head:
   engine trailing_colon 5/0 + no_panicking_stdio 1/0,
