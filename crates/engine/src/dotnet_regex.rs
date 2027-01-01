@@ -27,7 +27,21 @@
 //!    ([`unicode_blocks`], Unicode 15.1.0) — inside a character class the
 //!    ranges splice in directly, outside it they become a class of their
 //!    own. Translated patterns compile and match exactly as .NET would
-//!    (modulo the surrogate cut-out: see `unicode_blocks`).
+//!    (modulo the surrogate cut-out: see `unicode_blocks`). The same
+//!    layer rewrites three spellings both engines read differently
+//!    from .NET: a non-multiline `$` becomes `(?:\n?\z)` (.NET `$`
+//!    also matches before a single final newline; both engines'
+//!    `$` is end-of-haystack only — the translation consumes that
+//!    newline, so `foo$\n` remains a bounded residual, and a
+//!    pattern enabling Multiline anywhere routes to layer 3
+//!    instead, where both `$` meanings are exact), `[\b]` becomes
+//!    `[\u{8}]` (backspace inside a class in .NET; the `regex`
+//!    crate rejects the spelling), and a literal `{,m}` brace
+//!    sequence is escaped to `\{,m}` (not a quantifier in .NET;
+//!    the `regex` crate rejects it). `[^]` needs no translation:
+//!    .NET has no empty class, a `]` right after `[` / `[^` is a
+//!    literal member in all three engines, so `[^]` alone is
+//!    unterminated everywhere.
 //! 2. **Evaluate** lookahead/lookbehind, backreferences (`\1`, `\k<name>`),
 //!    atomic groups and conditionals for real with the `fancy-regex`
 //!    backtracking engine (DOC-4, 2026-12-11): those are valid .NET and now
@@ -220,6 +234,12 @@ pub enum UserRegex {
 ///   `\A`: exact for every call site here (all single-shot `is_match`
 ///   from position 0 — see the module docs); inside a character class
 ///   `\G` is passed through unchanged, as before.
+/// * A non-multiline `$` outside a class is rewritten to
+///   `(?:\n?\z)`, `[\b]` to `[\u{8}]`, and a literal `{,m}` /
+///   `{,}` brace sequence is escaped (see the module docs). A
+///   pattern enabling Multiline anywhere and containing a `$`
+///   routes to the balancing evaluator instead (see
+///   [`contains_multiline_flag_and_dollar`]).
 /// * Digit escapes inside a character class are rewritten: `\0`–`\7`
 ///   plus up to two more octal digits become `\u{…}` (`[\16]` →
 ///   `[\u{E}]`, `[\0-\7]` → `[\u{0}-\u{7}]`) and `\8` / `\9`
@@ -236,7 +256,8 @@ pub enum UserRegex {
 /// included; `(?<0>…)` is invalid, as in .NET). Character-class
 /// subtraction routes the
 /// same way. Patterns with none of the routed constructs keep their
-/// existing `regex` / `fancy-regex` routing bit-for-bit.
+/// existing `regex` / `fancy-regex` routing (the `$` / `[\b]` /
+/// `{,m}` rewrites above stay on that route).
 pub fn translate_dotnet_pattern(pattern: &str) -> TranslatedPattern {
     translate_dotnet_pattern_depth(pattern, 0)
 }
@@ -252,6 +273,7 @@ fn translate_dotnet_pattern_depth(pattern: &str, depth: usize) -> TranslatedPatt
         || contains_multi_digit_digit_escape(pattern)
         || contains_evaluator_only_construct(pattern)
         || contains_nested_class_or_intersection(pattern)
+        || contains_multiline_flag_and_dollar(pattern)
     {
         return TranslatedPattern::Balancing(pattern.to_string());
     }
@@ -287,6 +309,18 @@ fn translate_dotnet_pattern_depth(pattern: &str, depth: usize) -> TranslatedPatt
                     i = end;
                     continue;
                 }
+            }
+            if in_class && n == 'b' {
+                // Inside a character class `\b` is the backspace
+                // character U+0008 in .NET (Microsoft Learn,
+                // "Character Classes"), not a word boundary. The
+                // `regex` crate rejects the spelling in a class,
+                // so rewrite it in place, like the class digit
+                // escapes below; a range endpoint keeps working
+                // (`[\b-\t]`).
+                out.push_str("\\u{8}");
+                i += 2;
+                continue;
             }
             if in_class && n.is_ascii_digit() {
                 // .NET class digit escapes are never backreferences:
@@ -355,6 +389,41 @@ fn translate_dotnet_pattern_depth(pattern: &str, depth: usize) -> TranslatedPatt
             continue;
         }
         match c {
+            '$' => {
+                // Without Multiline, .NET `$` matches at the end
+                // of the string or before a single final `\n`
+                // (Microsoft Learn, "Anchors"); both engines'
+                // `$` is end-of-haystack only, so a title ending
+                // in a newline silently missed. Translate to
+                // `(?:\n?\z)`, which keeps the pattern on its
+                // existing Ready/Fancy route (routing every `$`
+                // pattern to a backtracking engine would give
+                // the common `^title$` shape a step limit it
+                // never had). The translation consumes the final
+                // newline where .NET's anchor is zero-width, so
+                // a following token that must match that same
+                // newline (`foo$\n`) still diverges — a bounded
+                // residual, like `\G`'s call-site restriction.
+                // Patterns that enable Multiline anywhere route
+                // to the evaluator instead (see
+                // `contains_multiline_flag_and_dollar`), where
+                // `$` before any `\n` is exact.
+                out.push_str("(?:\\n?\\z)");
+                i += 1;
+            }
+            '{' if is_open_minimum_brace(&chars, i) => {
+                // `{,m}` / `{,}` is not a quantifier in .NET
+                // (Microsoft Learn, "Quantifiers": only `{n}`,
+                // `{n,}` and `{n,m}` are), so the braces are
+                // literal text. The `regex` crate rejects the
+                // spelling outright, sending a valid .NET
+                // pattern down the invalid-pattern path; escape
+                // the brace and let the rest copy through as
+                // literals (a following `?` then quantifies the
+                // literal `}`, as in .NET).
+                out.push_str("\\{");
+                i += 1;
+            }
             '[' => {
                 in_class = true;
                 class_first = true;
@@ -1338,6 +1407,102 @@ fn contains_nested_class_or_intersection(pattern: &str) -> bool {
     false
 }
 
+/// True when the `{` at `chars[start]` opens a `{,m}` / `{,}`
+/// literal brace sequence (see the translator's `{` arm): a comma
+/// immediately after the brace, then only digits, then `}`.
+fn is_open_minimum_brace(chars: &[char], start: usize) -> bool {
+    if chars.get(start + 1) != Some(&',') {
+        return false;
+    }
+    let mut j = start + 2;
+    while j < chars.len() && chars[j].is_ascii_digit() {
+        j += 1;
+    }
+    j < chars.len() && chars[j] == '}'
+}
+
+/// True when the pattern both enables the Multiline option
+/// somewhere (`(?m)`, `(?im:…)`, `(?m-i)` — an `m` before any
+/// `-` in a flag directive or scoped group) and contains an
+/// unescaped `$` outside a character class, ignoring escapes,
+/// classes and `(?#…)` comments. The translator rewrites a
+/// non-multiline `$` to `(?:\n?\z)` (end of text, or one final
+/// newline), which is wrong for a multiline `$` (before any
+/// `\n`), and it does not track flag scope — so the combination
+/// routes whole to the balancing evaluator, which implements
+/// both anchor meanings exactly. Either half alone keeps its
+/// existing routing: a multiline pattern with no `$` stays
+/// Ready/Fancy, and a `$` with no multiline flag translates.
+fn contains_multiline_flag_and_dollar(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut in_class = false;
+    // `]` right after `[` or `[^` is a literal, not the class close.
+    let mut class_first = false;
+    let mut multiline = false;
+    let mut dollar = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            if in_class {
+                class_first = false;
+            }
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if c == ']' && !class_first {
+                in_class = false;
+            }
+            if c != '^' || !class_first {
+                class_first = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '[' => {
+                in_class = true;
+                class_first = true;
+                i += 1;
+            }
+            '$' => {
+                dollar = true;
+                i += 1;
+            }
+            '(' if i + 2 < chars.len() && chars[i + 1] == '?' && chars[i + 2] == '#' => {
+                match chars[i + 3..].iter().position(|&x| x == ')') {
+                    Some(rel) => i += 3 + rel + 1,
+                    None => return false,
+                }
+            }
+            '(' if i + 1 < chars.len() && chars[i + 1] == '?' => {
+                // Flag directive / scoped group: `(?[imnsx-]*[):]`
+                // with an `m` among the flags before any `-`
+                // enables Multiline. Anything else after `(?`
+                // (a name, a conditional, an invalid flag letter)
+                // is not this construct.
+                let mut j = i + 2;
+                while j < chars.len() && matches!(chars[j], 'i' | 'm' | 'n' | 's' | 'x' | '-') {
+                    j += 1;
+                }
+                if j > i + 2 && j < chars.len() && (chars[j] == ')' || chars[j] == ':') {
+                    let enabling = chars[i + 2..j]
+                        .iter()
+                        .take_while(|&&f| f != '-')
+                        .any(|&f| f == 'm');
+                    if enabling {
+                        multiline = true;
+                    }
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    multiline && dollar
+}
+
 /// True when the pattern contains a valid .NET construct only the
 /// balancing evaluator implements, ignoring escapes, character
 /// classes (except where noted) and `(?#…)` comments:
@@ -2125,11 +2290,11 @@ mod tests {
         // an escaped backslash before the digits, comment text,
         // single-digit backreferences, named references and
         // conditional group references.
-        assert_eq!(ready(r"^[\16]$"), r"^[\u{E}]$");
-        assert_eq!(ready(r"^\\16$"), r"^\\16$");
+        assert_eq!(ready(r"^[\16]$"), r"^[\u{E}](?:\n?\z)");
+        assert_eq!(ready(r"^\\16$"), r"^\\16(?:\n?\z)");
         assert_eq!(ready(r"(?#\16)x"), "x");
-        assert_eq!(fancy(r"^(\w)\1$"), r"^(\w)\1$");
-        assert_eq!(fancy(r"^(?<w>a)\k<w>$"), r"^(?P<w>a)\k<w>$");
+        assert_eq!(fancy(r"^(\w)\1$"), r"^(\w)\1(?:\n?\z)");
+        assert_eq!(fancy(r"^(?<w>a)\k<w>$"), r"^(?P<w>a)\k<w>(?:\n?\z)");
         assert_eq!(fancy("(a)?(?(1)b|c)"), "(a)?(?(1)b|c)");
     }
 
@@ -2191,28 +2356,24 @@ mod tests {
         // digits, `\8` / `\9` are the literal digits. Both
         // engines reject the spelling as a backreference, so the
         // translator rewrites it and routing stays Ready/Fancy.
-        assert_eq!(ready(r"^[\0]$"), r"^[\u{0}]$");
-        assert_eq!(ready(r"^[\1]$"), r"^[\u{1}]$");
-        assert_eq!(ready(r"^[\7]$"), r"^[\u{7}]$");
-        assert_eq!(ready(r"^[\16]$"), r"^[\u{E}]$");
-        assert_eq!(ready(r"^[\101]$"), r"^[\u{41}]$");
-        assert_eq!(ready(r"^[\040]$"), r"^[\u{20}]$");
-        assert_eq!(ready(r"^[\8]$"), r"^[8]$");
-        assert_eq!(ready(r"^[\9]$"), r"^[9]$");
-        // Digits the escape does not consume stay literal members:
-        // only three octal digits, and `8`/`9` end an octal escape.
-        assert_eq!(ready(r"^[\1011]$"), r"^[\u{41}1]$");
-        assert_eq!(ready(r"^[\18]$"), r"^[\u{1}8]$");
-        assert_eq!(ready(r"^[\80]$"), r"^[80]$");
-        // Range endpoints rewrite the same way.
-        assert_eq!(ready(r"^[\0-\7]$"), r"^[\u{0}-\u{7}]$");
-        assert_eq!(ready(r"^[\101-\132]$"), r"^[\u{41}-\u{5A}]$");
-        assert_eq!(ready(r"^[\8-\9]$"), r"^[8-9]$");
-        // An escaped backslash before the digits is not an escape.
-        assert_eq!(ready(r"^[\\16]$"), r"^[\\16]$");
-        // A fancy-routed pattern rewrites in place too. (The class
-        // scan must close a class whose first element is an escape,
-        // or the lookahead after it is never seen.)
+        assert_eq!(ready(r"^[\0]$"), r"^[\u{0}](?:\n?\z)");
+        assert_eq!(ready(r"^[\1]$"), r"^[\u{1}](?:\n?\z)");
+        assert_eq!(ready(r"^[\7]$"), r"^[\u{7}](?:\n?\z)");
+        assert_eq!(ready(r"^[\16]$"), r"^[\u{E}](?:\n?\z)");
+        assert_eq!(ready(r"^[\101]$"), r"^[\u{41}](?:\n?\z)");
+        assert_eq!(ready(r"^[\040]$"), r"^[\u{20}](?:\n?\z)");
+        assert_eq!(ready(r"^[\8]$"), r"^[8](?:\n?\z)");
+        assert_eq!(ready(r"^[\9]$"), r"^[9](?:\n?\z)"); // Digits the escape does not consume stay literal members:
+                                                        // only three octal digits, and `8`/`9` end an octal escape.
+        assert_eq!(ready(r"^[\1011]$"), r"^[\u{41}1](?:\n?\z)");
+        assert_eq!(ready(r"^[\18]$"), r"^[\u{1}8](?:\n?\z)");
+        assert_eq!(ready(r"^[\80]$"), r"^[80](?:\n?\z)"); // Range endpoints rewrite the same way.
+        assert_eq!(ready(r"^[\0-\7]$"), r"^[\u{0}-\u{7}](?:\n?\z)");
+        assert_eq!(ready(r"^[\101-\132]$"), r"^[\u{41}-\u{5A}](?:\n?\z)");
+        assert_eq!(ready(r"^[\8-\9]$"), r"^[8-9](?:\n?\z)"); // An escaped backslash before the digits is not an escape.
+        assert_eq!(ready(r"^[\\16]$"), r"^[\\16](?:\n?\z)"); // A fancy-routed pattern rewrites in place too. (The class
+                                                             // scan must close a class whose first element is an escape,
+                                                             // or the lookahead after it is never seen.)
         assert_eq!(fancy(r"^[\d](?=x)"), r"^[\d](?=x)");
         assert_eq!(fancy(r"^[\16](?=x)"), r"^[\u{E}](?=x)");
         assert_eq!(fancy(r"^[\8](?=x)"), r"^[8](?=x)");
@@ -2772,6 +2933,111 @@ mod tests {
         assert_eq!(ready(r"[\[a]"), r"[\[a]");
         assert_eq!(ready(r"[a\&\&b]"), r"[a\&\&b]");
         assert_eq!(ready(r"\[a&&b]"), r"\[a&&b]");
+    }
+
+    #[test]
+    fn compile_user_regex_dollar_matches_like_dotnet() {
+        fn eval_matches(pattern: &str, text: &str) -> bool {
+            match compile_user_regex(pattern, true) {
+                UserRegex::Ready(re) => re.is_match(text),
+                UserRegex::Fancy(re) => fancy_is_match(&re, text),
+                UserRegex::Balancing(re) => re.is_match(text),
+                other => panic!("{pattern:?} unexpectedly compiled as {}", describe(&other)),
+            }
+        }
+        // Microsoft Learn, "Anchors": without Multiline, `$`
+        // matches at the end of the string OR before a `\n` at
+        // the end of the string (only one final newline). The
+        // `regex` crate's `$` is end-of-haystack only, so the
+        // Ready route missed a title/process name ending in a
+        // newline; the fancy route (backreference here) too.
+        assert!(eval_matches(r"^foo$", "foo"));
+        assert!(eval_matches(r"^foo$", "foo\n"));
+        assert!(!eval_matches(r"^foo$", "foo\n\n"));
+        assert!(!eval_matches(r"^foo$", "foo\nbar"));
+        assert!(eval_matches(r"^(foo)\1$", "foofoo\n"));
+        assert!(!eval_matches(r"^(foo)\1$", "foofoo\n\n"));
+        // The translation keeps the pattern on its existing
+        // route — Ready stays linear, fancy stays fancy — so
+        // the common anchored shape gains no step limit.
+        assert_eq!(ready(r"^foo$"), r"^foo(?:\n?\z)");
+        assert_eq!(fancy(r"^(foo)\1$"), r"^(foo)\1(?:\n?\z)");
+        // Multiline `$` matches before any `\n` in .NET; that
+        // combination routes to the evaluator, which is exact
+        // for both anchor meanings, instead of translating.
+        assert!(balancing_matches(r"(?m)^foo$", "foo\nbar"));
+        assert!(balancing_matches(r"(?m)^foo$", "foo\n"));
+        assert!(!balancing_matches(r"(?m)^foo$", "foobar"));
+        // A multiline flag with no `$`, and a `$` lookalike in a
+        // class, keep their existing routing.
+        assert_eq!(ready(r"(?m)^foo"), r"(?m)^foo");
+        assert_eq!(ready(r"^a[$]b$"), r"^a[$]b(?:\n?\z)");
+        // A `$` inside a class or escaped is a literal, not an
+        // anchor, and keeps matching only itself.
+        assert!(eval_matches(r"^a[$]b$", "a$b"));
+        assert!(eval_matches(r"^a\$b$", "a$b"));
+        assert!(!eval_matches(r"^a[$]b$", "ab\n"));
+    }
+
+    #[test]
+    fn compile_user_regex_class_backspace_and_empty_class_match_like_dotnet() {
+        fn eval_matches(pattern: &str, text: &str) -> bool {
+            match compile_user_regex(pattern, true) {
+                UserRegex::Ready(re) => re.is_match(text),
+                UserRegex::Fancy(re) => fancy_is_match(&re, text),
+                UserRegex::Balancing(re) => re.is_match(text),
+                other => panic!("{pattern:?} unexpectedly compiled as {}", describe(&other)),
+            }
+        }
+        // Microsoft Learn, "Character Classes": inside a class
+        // `\b` is the backspace character U+0008, not a word
+        // boundary.
+        assert!(eval_matches(r"^[\b]$", "\u{8}"));
+        assert!(!eval_matches(r"^[\b]$", "b"));
+        assert!(eval_matches(r"^([\b])\1$", "\u{8}\u{8}"));
+        // A range endpoint, and the in-place rewrite that keeps
+        // the pattern on its existing route.
+        assert!(eval_matches(r"^[\b-\t]$", "\u{8}"));
+        assert!(eval_matches(r"^[\b-\t]$", "\t"));
+        assert!(!eval_matches(r"^[\b-\t]$", "\n"));
+        assert_eq!(ready(r"^[\b]$"), r"^[\u{8}](?:\n?\z)");
+        // .NET has no empty character class: a `]` right after
+        // `[` or `[^` is a literal member, so `[^]` alone is
+        // unterminated (invalid, as in .NET) while `[^]a]` is
+        // the negated set {']', 'a'} and `[]a]` is {']', 'a'}.
+        assert!(matches!(
+            compile_user_regex(r"[^]", true),
+            UserRegex::Invalid(_)
+        ));
+        assert!(eval_matches(r"^[^]a]$", "b"));
+        assert!(!eval_matches(r"^[^]a]$", "]"));
+        assert!(!eval_matches(r"^[^]a]$", "a"));
+        assert!(eval_matches(r"^[]a]$", "]"));
+        assert!(eval_matches(r"^[]a]$", "a"));
+        assert!(!eval_matches(r"^[]a]$", "b"));
+    }
+
+    #[test]
+    fn compile_user_regex_open_minimum_brace_is_literal_like_dotnet() {
+        fn eval_matches(pattern: &str, text: &str) -> bool {
+            match compile_user_regex(pattern, true) {
+                UserRegex::Ready(re) => re.is_match(text),
+                UserRegex::Fancy(re) => fancy_is_match(&re, text),
+                UserRegex::Balancing(re) => re.is_match(text),
+                other => panic!("{pattern:?} unexpectedly compiled as {}", describe(&other)),
+            }
+        }
+        // Microsoft Learn, "Quantifiers": only `{n}`, `{n,}` and
+        // `{n,m}` are quantifiers; `{,m}` has no minimum count,
+        // so .NET reads the braces as literal text.
+        assert!(eval_matches(r"^a{,2}$", "a{,2}"));
+        assert!(!eval_matches(r"^a{,2}$", ""));
+        assert!(!eval_matches(r"^a{,2}$", "a"));
+        assert!(!eval_matches(r"^a{,2}$", "aa"));
+        assert_eq!(ready(r"^a{,2}$"), r"^a\{,2}(?:\n?\z)");
+        // A real quantifier keeps quantifying.
+        assert!(eval_matches(r"^a{0,2}$", "aa"));
+        assert!(!eval_matches(r"^a{0,2}$", "aaa"));
     }
 
     #[test]
