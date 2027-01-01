@@ -1728,11 +1728,15 @@ impl CommandParser for MiscCommandParser {
         &[
             "MESSAGE BOX",
             "OPEN WEBSITE",
+            // Displayed name of `OPEN WEBSITE` in the command list.
+            "OPEN URL",
             "OPEN FILE",
             "DELETE FILE",
             "COPY FILE",
             "SHUTDOWN",
             "RASCONNECT",
+            // Displayed name of `RASCONNECT` in the command list.
+            "DIAL-UP/VPN",
             "CLOSE WINDOW",
             "SWITCH TO WINDOW",
             "MOVE WINDOW",
@@ -1762,7 +1766,7 @@ impl CommandParser for MiscCommandParser {
             // MESSAGE BOX above) so a value containing the raw
             // `" : "` separator is not truncated at `fields[1]`
             // on reload.
-            "OPEN WEBSITE" => {
+            "OPEN WEBSITE" | "OPEN URL" => {
                 field(&fields, 1)?;
                 mcr::shared_command(UrlCommand {
                     url: fields[1..].join(" : "),
@@ -1845,7 +1849,7 @@ impl CommandParser for MiscCommandParser {
             }),
             // Single raw text field: re-join the tail like OPEN
             // WEBSITE.
-            "RASCONNECT" => {
+            "RASCONNECT" | "DIAL-UP/VPN" => {
                 field(&fields, 1)?;
                 mcr::shared_command(RasCommand {
                     connection_name: fields[1..].join(" : "),
