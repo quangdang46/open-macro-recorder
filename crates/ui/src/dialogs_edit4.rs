@@ -6415,6 +6415,118 @@ mod tests {
         form.hide().unwrap();
     }
 
+    /// The text-field context menu is a native menu like the main /
+    /// context / popup menus, whose keyboard contract includes
+    /// Home/End (first/last selectable row) and PageUp/PageDown
+    /// (a page of selectable rows, clamped; from no highlight
+    /// PageDown lands on the first row, PageUp on the last — see
+    /// `popup_nav`). This menu only answered Up/Down, so a
+    /// keyboard-only user could not jump to Select All with End.
+    #[test]
+    fn text_field_context_menu_home_end_page_keys() {
+        crate::ui_test_harness::run_on_ui_thread(text_field_context_menu_home_end_page_keys_body);
+    }
+
+    fn text_field_context_menu_home_end_page_keys_body() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = EditLabelForm::new().unwrap();
+        form.set_label_name("hello".into());
+        form.show().unwrap();
+        pump();
+        let key = |form: &EditLabelForm, text: slint::SharedString| {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+            pump();
+        };
+        let open_menu = |form: &EditLabelForm| {
+            // Label field at client (156,147) + 32px caption, as in
+            // `text_field_context_menu_closes_on_tab_away`.
+            let pos = slint::LogicalPosition::new(170.0, 189.0);
+            form.window().dispatch_event(WindowEvent::PointerPressed {
+                position: pos,
+                button: PointerEventButton::Right,
+            });
+            form.window().dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button: PointerEventButton::Right,
+            });
+            pump();
+        };
+        // End -> Select All: collapse the selection first so the
+        // typed replacement only empties the field if Select All
+        // really ran.
+        form.invoke_focus_primary();
+        pump();
+        key(&form, Key::End.into());
+        open_menu(&form);
+        key(&form, Key::End.into());
+        key(&form, Key::Return.into());
+        key(&form, "x".into());
+        assert_eq!(
+            form.get_label_name().as_str(),
+            "x",
+            "End in the text context menu must highlight Select All"
+        );
+        // Home -> first row (Undo): End then Home then Down,Down
+        // lands on Copy (text untouched); without Home the Downs
+        // wrap from Select All through Undo to Cut (text emptied).
+        form.set_label_name("hello".into());
+        form.invoke_focus_primary();
+        pump();
+        open_menu(&form);
+        key(&form, Key::End.into());
+        key(&form, Key::Home.into());
+        key(&form, Key::DownArrow.into());
+        key(&form, Key::DownArrow.into());
+        key(&form, Key::Return.into());
+        assert_eq!(
+            form.get_label_name().as_str(),
+            "hello",
+            "Home in the text context menu must highlight the first row"
+        );
+        // PageDown from a highlighted row pages to the last
+        // selectable row (fewer rows than a page): Down highlights
+        // Undo, PageDown must reach Select All.
+        form.invoke_focus_primary();
+        pump();
+        key(&form, Key::End.into());
+        open_menu(&form);
+        key(&form, Key::DownArrow.into());
+        key(&form, Key::PageDown.into());
+        key(&form, Key::Return.into());
+        key(&form, "y".into());
+        assert_eq!(
+            form.get_label_name().as_str(),
+            "y",
+            "PageDown in the text context menu must page to Select All"
+        );
+        // PageUp from no highlight lands on the last row.
+        form.set_label_name("hello".into());
+        form.invoke_focus_primary();
+        pump();
+        key(&form, Key::End.into());
+        open_menu(&form);
+        key(&form, Key::PageUp.into());
+        key(&form, Key::Return.into());
+        key(&form, "z".into());
+        assert_eq!(
+            form.get_label_name().as_str(),
+            "z",
+            "PageUp with no highlight must land on Select All"
+        );
+        form.hide().unwrap();
+    }
+
     #[test]
     fn label_and_message_box_trim_and_reject_blank() {
         let label = shared(LabelCommand {

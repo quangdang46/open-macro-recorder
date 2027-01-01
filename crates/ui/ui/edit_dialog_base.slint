@@ -382,6 +382,42 @@ export component TextEditContextMenu inherits Rectangle {
         return root.has-text;
     }
 
+    // Home/End: first/last enabled row, like the main/context/popup
+    // menus (`menu_nav`/`context_nav`/`popup_nav` edge keys) — this
+    // menu answered only Up/Down, so End could not jump to Select
+    // All. Unrolled like `move-highlight` (no loops in Slint).
+    function edge-highlight(first: bool) {
+        if (first) {
+            if (root.row-enabled(0)) { root.highlighted = 0; return; }
+            if (root.row-enabled(1)) { root.highlighted = 1; return; }
+            if (root.row-enabled(2)) { root.highlighted = 2; return; }
+            if (root.row-enabled(3)) { root.highlighted = 3; return; }
+            if (root.row-enabled(4)) { root.highlighted = 4; return; }
+        } else {
+            if (root.row-enabled(4)) { root.highlighted = 4; return; }
+            if (root.row-enabled(3)) { root.highlighted = 3; return; }
+            if (root.row-enabled(2)) { root.highlighted = 2; return; }
+            if (root.row-enabled(1)) { root.highlighted = 1; return; }
+            if (root.row-enabled(0)) { root.highlighted = 0; return; }
+        }
+        root.highlighted = -1;
+    }
+
+    // PageUp/PageDown: a page (PAGE_ROWS = 10 selectable rows in
+    // `menu_nav`) in `dir`, clamped at the ends. This menu has only
+    // five rows, so from any highlighted row a page always reaches
+    // the edge row; from no highlight (or a stale highlight on a
+    // now-disabled row) PageDown lands on the first enabled row
+    // and PageUp on the last, like `popup_nav::page`.
+    function page-highlight(dir: int) {
+        if (root.highlighted < 0
+                || !root.row-enabled(root.highlighted)) {
+            root.edge-highlight(dir > 0);
+        } else {
+            root.edge-highlight(dir < 0);
+        }
+    }
+
     function activate(i: int) {
         if (!root.row-enabled(i)) { return; }
         popup.close();
@@ -471,6 +507,24 @@ export component TextEditContextMenu inherits Rectangle {
                 }
                 if (event.text == Key.UpArrow) {
                     root.move-highlight(-1);
+                    return accept;
+                }
+                // Home/End/PageUp/PageDown, with the main menus'
+                // modifier rule: no Ctrl/Alt/Meta (Shift may be
+                // held, e.g. straight after Shift+F10 opened us).
+                if (!event.modifiers.control && !event.modifiers.alt
+                    && !event.modifiers.meta
+                    && (event.text == Key.Home || event.text == Key.End
+                        || event.text == Key.PageUp
+                        || event.text == Key.PageDown)) {
+                    if (event.text == Key.Home) {
+                        root.edge-highlight(true);
+                    } else if (event.text == Key.End) {
+                        root.edge-highlight(false);
+                    } else {
+                        root.page-highlight(
+                            event.text == Key.PageDown ? 1 : -1);
+                    }
                     return accept;
                 }
                 if (event.text == Key.Return || event.text == Key.Space) {
