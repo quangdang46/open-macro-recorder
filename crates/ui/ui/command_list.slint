@@ -47,6 +47,8 @@
 // right-click on an already-selected row keeps the multi-selection.
 // Escape reports `escape-request` so the parent can dismiss an open menu.
 
+import { WinFocusRect } from "edit_dialog_base.slint";
+
 export struct CommandRow {
     name: string,        // column 0 — CommandName (NOT describe()[0])
     col2: string,        // describe()[1] or ""
@@ -548,6 +550,21 @@ export component CommandList inherits Rectangle {
                 color: row.selected && fs.has-focus ? (root.high-contrast ? root.hc-highlight-text : white) : (root.high-contrast ? root.hc-window-text : row.detail-color);
                 font-size: 11px;
                 overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
+            }
+
+            // Dotted focus rectangle on the FocusedItem
+            // (`current-index`, comctl32 LVIS_FOCUSED) while the
+            // list holds keyboard focus — same shape as the
+            // launcher list: Ctrl+arrow and right-click on a
+            // selected row move the focus without a selection
+            // change, and Space/Enter act on that row, so the
+            // move must be visible. White dots on the selection
+            // blue, black on an unselected row.
+            if i == root.current-index && fs.has-focus : WinFocusRect {
+                line-color: root.high-contrast
+                    ? (row.selected ? root.hc-highlight-text
+                        : root.hc-window-text)
+                    : (row.selected ? white : black);
             }
         }
 

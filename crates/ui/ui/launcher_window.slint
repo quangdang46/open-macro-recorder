@@ -195,6 +195,17 @@ export component LauncherWindow inherits DialogWindow {
 
     in property <[LauncherRow]> rows;
 
+    /// VIEW row of the ListView `FocusedItem`, or -1. Rust owns it
+    /// (its `focus` entry id mapped through `view_order`) and pushes
+    /// it on every refresh; row clicks also set it here so the focus
+    /// rectangle moves on mouse-down, before Rust repaints.
+    in-out property <int> focused-index: -1;
+    /// Row the dotted focus rectangle paints on: the focused item
+    /// while the list holds keyboard focus, else none (comctl32
+    /// draws no focus rect on an unfocused ListView).
+    out property <int> focus-rect-row:
+        list-fs.has-focus ? root.focused-index : -1;
+
     // "<hotkey>, playing" while a macro replays, "" when idle —
     // pushed by Rust in refresh_rows. Feeds the polite live region
     // below; not painted (the green row tint is the visual mark).
@@ -774,6 +785,7 @@ export component LauncherWindow inherits DialogWindow {
                                 listview.marquee-additive;
                             root.marquee-started();
                             if (!ev.modifiers.control && !ev.modifiers.shift) {
+                                root.focused-index = -1;
                                 root.selection-changed(-1, false, false);
                             }
                         } else if (ev.kind == PointerEventKind.move
@@ -894,6 +906,7 @@ export component LauncherWindow inherits DialogWindow {
                     accessible-item-selectable: true;
                     accessible-item-selected: row.selected;
                     accessible-action-default => {
+                        root.focused-index = i;
                         list-fs.focus();
                         root.selection-changed(i, false, false);
                     }
@@ -988,6 +1001,23 @@ export component LauncherWindow inherits DialogWindow {
                         background: root.chrome-high-contrast ? root.chrome-client-hc-border : #f3f3f3;
                     }
 
+                    // Dotted focus rectangle on the FocusedItem
+                    // (comctl32 LVIS_FOCUSED): Ctrl+arrow moves the
+                    // focus without touching the selection, and a
+                    // right-click on a selected row moves it without
+                    // a selection change — without this rect neither
+                    // move is visible, yet Space/Shift+arrow act on
+                    // that row. White dots on the selection blue,
+                    // black on an unselected row (DrawFocusRect's
+                    // XOR dots read as the contrasting colour).
+                    if i == root.focus-rect-row : WinFocusRect {
+                        line-color: root.chrome-high-contrast
+                            ? (row.selected
+                                ? root.chrome-client-hc-highlight-text
+                                : root.chrome-client-hc-window-text)
+                            : (row.selected ? white : black);
+                    }
+
                     // Checkbox hit-area: ItemChecked -> IsEnabled setter.
                     // Declared before row-ta so it wins the click.
                     // 16px = the drawn checkbox's right edge (x:3 w:13) —
@@ -1003,7 +1033,10 @@ export component LauncherWindow inherits DialogWindow {
                         height: parent.height;
                         pointer-event(ev) => {
                             // any-button down focuses; middle/extra
-                            // neither toggle nor select.
+                            // neither toggle nor select. The focused
+                            // item does not move on a state-image
+                            // press (Rust `focus` is untouched there),
+                            // so the focus rect stays put too.
                             if (ev.kind == PointerEventKind.down) {
                                 list-fs.focus();
                             }
@@ -1016,6 +1049,7 @@ export component LauncherWindow inherits DialogWindow {
                                 // An already-selected row keeps the
                                 // multi-selection; only the focused
                                 // item (anchor) follows the click.
+                                root.focused-index = i;
                                 list-fs.focus();
                                 if (!row.selected) {
                                     root.selection-changed(i,
@@ -1055,6 +1089,11 @@ export component LauncherWindow inherits DialogWindow {
                             // leave the selection untouched.
                             if (ev.kind == PointerEventKind.down) {
                                 list-fs.focus();
+                            }
+                            if (ev.kind == PointerEventKind.down
+                                && (ev.button == PointerEventButton.left
+                                    || ev.button == PointerEventButton.right)) {
+                                root.focused-index = i;
                             }
                             if (ev.kind == PointerEventKind.down
                                 && ev.button == PointerEventButton.right) {
