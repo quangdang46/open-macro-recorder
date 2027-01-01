@@ -75,10 +75,57 @@ export component WinSpinInt inherits Rectangle {
     // text) or that are malformed either way (a leading group
     // separator, more than one sign), so stepping/syncing such
     // text keeps the last valid value instead of silently
-    // converting or discarding what the user typed.
+    // converting or discarding what the user typed. Internal
+    // whitespace ("1 50", "- 5", "250 -") and a group
+    // separator after the decimal point ("150.5,0") are
+    // rejected by the OK parser too — only surrounding
+    // whitespace trims, and commas are consumed only before
+    // the point — so they must not be joined/dropped into an
+    // accepted number here either.
+    function contains(s: string, pat: string) -> bool {
+        return s.replace-all(pat, "").character-count != s.character-count;
+    }
     function parseable-text() -> string {
-        let no-ws = root.text.replace-all(" ", "").replace-all("\u{9}", "")
-            .replace-all("\u{d}", "").replace-all("\u{a}", "");
+        // .NET whitespace (space + \t..\r) normalised to plain
+        // spaces, so internal-whitespace detection below sees
+        // every spelling the OK parser's trim recognises.
+        let norm = root.text.replace-all("\u{9}", " ")
+            .replace-all("\u{a}", " ").replace-all("\u{b}", " ")
+            .replace-all("\u{c}", " ").replace-all("\u{d}", " ");
+        let no-ws = norm.replace-all(" ", "");
+        // Internal whitespace: a space flanked by number
+        // characters on both sides. Map every number character
+        // to "x" (letters already fail `is-float` after
+        // cleaning, so they need no pattern), collapse space
+        // runs by repeated halving (16 passes collapse any run
+        // up to 65536; a longer pasted run between digits is
+        // the residual), then look for "x x". Surrounding
+        // whitespace has a flank on one side only and passes.
+        let cls = norm.replace-all("0", "x").replace-all("1", "x")
+            .replace-all("2", "x").replace-all("3", "x")
+            .replace-all("4", "x").replace-all("5", "x")
+            .replace-all("6", "x").replace-all("7", "x")
+            .replace-all("8", "x").replace-all("9", "x")
+            .replace-all("+", "x").replace-all("-", "x")
+            .replace-all(",", "x").replace-all(".", "x")
+            .replace-all("  ", " ").replace-all("  ", " ")
+            .replace-all("  ", " ").replace-all("  ", " ")
+            .replace-all("  ", " ").replace-all("  ", " ")
+            .replace-all("  ", " ").replace-all("  ", " ")
+            .replace-all("  ", " ").replace-all("  ", " ")
+            .replace-all("  ", " ").replace-all("  ", " ")
+            .replace-all("  ", " ").replace-all("  ", " ")
+            .replace-all("  ", " ").replace-all("  ", " ");
+        let internal-ws = root.contains(cls, "x x");
+        // Group separator after the decimal point: strip the
+        // digits and the point/comma skeleton shows ".,"
+        // exactly when a comma follows the point.
+        let skeleton = no-ws.replace-all("0", "").replace-all("1", "")
+            .replace-all("2", "").replace-all("3", "")
+            .replace-all("4", "").replace-all("5", "")
+            .replace-all("6", "").replace-all("7", "")
+            .replace-all("8", "").replace-all("9", "");
+        let comma-after-dot = root.contains(skeleton, ".,");
         let leading-sign = no-ws.starts-with("-") || no-ws.starts-with("+");
         let trailing-sign = no-ws.ends-with("-") || no-ws.ends-with("+");
         let sign-count = (no-ws.character-count
@@ -91,7 +138,8 @@ export component WinSpinInt inherits Rectangle {
                 != no-ws.character-count
             || no-ws.replace-all("E", "").character-count
                 != no-ws.character-count;
-        if (sign-count > 1 || comma-lead || has-exponent) {
+        if (sign-count > 1 || comma-lead || has-exponent
+                || internal-ws || comma-after-dot) {
             return "";
         }
         let trailing-neg = trailing-sign && !leading-sign

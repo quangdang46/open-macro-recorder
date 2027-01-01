@@ -2754,6 +2754,23 @@ mod tests {
         assert_eq!(form.get_number_of_playbacks_text().as_str(), "1e3");
         let draft = settings_draft_from_form(&form);
         assert!(draft.commit(&mut Settings::default()).is_err());
+        // Internal whitespace is not a number the OK parser
+        // accepts either: the buffer stays verbatim, the
+        // widget value must not sync to the joined halves
+        // (150), and OK rejects instead of applying it.
+        form.set_number_of_playbacks_text("1".into());
+        form.set_ui_scale_percent(100);
+        pump();
+        form.set_ui_scale_percent_text("1 50".into());
+        pump();
+        assert_eq!(form.get_ui_scale_percent_text().as_str(), "1 50");
+        assert_eq!(
+            form.get_ui_scale_percent(),
+            100,
+            "internal-whitespace text must not sync the widget value"
+        );
+        let draft = settings_draft_from_form(&form);
+        assert!(draft.commit(&mut Settings::default()).is_err());
         // A programmatic/spinner value write still mirrors into
         // the buffer (clamped), so stepping shows the new number.
         form.set_ui_scale_percent(125);
@@ -2857,6 +2874,24 @@ mod tests {
         // converted into an accepted value by stepping either.
         step_click(100, "2e2", true, "101");
         step_click(100, ",150", true, "101");
+        // Internal whitespace is likewise rejected by the OK
+        // parser (only surrounding whitespace trims), so
+        // stepping must not silently join the halves into a
+        // number the user never entered ("1 50" -> 151), and a
+        // group separator after the decimal point ("150.5,0")
+        // must not be dropped into an accepted 150.5 either.
+        // Both step from the last valid value like other
+        // garbage text.
+        step_click(100, "1 50", true, "101");
+        step_click(100, "1  50", true, "101");
+        step_click(100, "1\t50", true, "101");
+        step_click(100, "- 5", true, "101");
+        step_click(100, "250 -", true, "101");
+        step_click(100, "150.5,0", true, "101");
+        // Surrounding tab whitespace and a group separator
+        // before the decimal point stay accepted spellings.
+        step_click(100, "\t150\t", true, "151");
+        step_click(100, "1,50.5", true, "151");
         // Not a finite number: step from the last valid value.
         step_click(100, "abc", true, "101");
         step_click(100, "", false, "99");
