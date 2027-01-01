@@ -7,6 +7,28 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  1eff57f9, targeted green `-j1` flock on merged head:
+  engine degenerate/find_pixel/cursor_park 30/0, ui
+  fresh_if_clipboard/if_clip/fresh-insert 8/0 Xvfb; both
+  fail-first): degenerate FIND/IF PIXEL and FIND/IF IMAGE
+  search rects (inverted, zero-size, overflow-inverted,
+  missing/inverted foreground window) no longer establish
+  the lazy capture backend / Wayland portal (a consent
+  denial was cached and poisoned later searches), park
+  the cursor, or connect X11 before geometric rejection;
+  verdicts unchanged, well-formed fully-off-screen image
+  regions keep pinned park+capture parity. Fresh
+  IF CLIPBOARD inserts prefill EMPTY mode instead of
+  blank Equals, which untouched OK silently stored via
+  the stored-empty exemption though typed blank is
+  rejected; stored legacy empty Equals/Contains still
+  survives, and a full fresh-insert-default audit found
+  no other silent-store trap. Residuals: fresh
+  IF CLIPBOARD EMPTY radio visible (typed text ignored
+  until mode switch), real Wayland portal/AT and
+  Windows/macOS/desktop DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   40516292, targeted green `-j1` flock on merged head:
   engine dotnet_regex 38/0, ui move_wnd/fresh_move_window
   14/0 Xvfb; both fail-first): .NET regex `$` now also
