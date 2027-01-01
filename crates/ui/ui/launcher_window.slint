@@ -909,7 +909,13 @@ export component LauncherWindow inherits DialogWindow {
                                 ? #3e89f3 : white));
 
                         accessible-role: checkbox;
-                        accessible-label: "Enable " + row.hotkey;
+                        // Carry the macro path: unbound entries all
+                        // read "None" (disabled chord duplicates
+                        // likewise), so the hotkey alone left every
+                        // such checkbox announcing the identical
+                        // "Enable None" with no sign which macro
+                        // the toggle arms.
+                        accessible-label: "Enable " + row.hotkey + " for " + row.macro-path;
                         accessible-checkable: true;
                         accessible-checked: row.enabled;
                         accessible-action-default => {

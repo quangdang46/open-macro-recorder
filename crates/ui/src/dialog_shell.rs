@@ -11690,6 +11690,28 @@ mod tests {
         );
     }
 
+    /// Launcher row enable checkbox: its accessible name was just
+    /// `"Enable " + row.hotkey`, so every unbound entry announced
+    /// the identical "Enable None" (and disabled duplicates of one
+    /// chord likewise) with no sign which macro the toggle arms —
+    /// the row's macro-path description does not ride on the
+    /// checkbox. The macro path must ride in the checkbox name,
+    /// like the row description carries it for the list item.
+    #[test]
+    fn launcher_row_checkbox_accessible_name_carries_macro_path() {
+        let launcher = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("ui/launcher_window.slint"),
+        )
+        .unwrap();
+        assert!(
+            launcher.contains(
+                "accessible-label: \"Enable \" + row.hotkey + \" for \" + row.macro-path;"
+            ),
+            "launcher row checkbox accessible name must carry the macro path"
+        );
+    }
+
     /// Color picker: the sampled colour is conveyed only by the
     /// swatch background, but its accessible value was just the
     /// cursor coordinates — a screen reader user pressing F2 could
