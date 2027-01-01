@@ -106,6 +106,71 @@ export component WelcomeForm inherits DialogWindow {
         root.scroll-row = Math.min(
             Math.max(root.eff-scroll-row + rows, 0), root.max-scroll-row);
     }
+    // Hold-to-repeat for the scrollbar arrows / track page zones
+    // (Win32 scrollbar, same as the command list): the line/page
+    // step fires on mouse-down, the first repeat after 200ms, then
+    // every 50ms while held. Moving the pointer out of the pressed
+    // zone pauses the repeat (capture retained); paging also stops
+    // once the thumb reaches the press point. Action: -2 page-up,
+    // -1 line-up, 1 line-down, 2 page-down, 0 = not held.
+    private property <int> sb-repeat-action: 0;
+    private property <bool> sb-inside: false;
+    private property <bool> sb-repeat-live: false;
+    private property <length> sb-press-y: 0px;
+    // Thumb geometry in scrollbar coords (arrows included), shared
+    // by the painted thumb and the page-repeat stop condition.
+    private property <length> sb-track-h:
+        root.client-height - 81px - 34px;
+    private property <length> sb-thumb-h: Math.max(
+        root.sb-track-h * root.visible-rows / root.shown-files.length,
+        12px);
+    private property <length> sb-thumb-range:
+        Math.max(root.sb-track-h - root.sb-thumb-h, 0px);
+    private property <length> sb-thumb-y: 17px
+        + (root.max-scroll-row == 0
+            ? 0px
+            : root.sb-thumb-range * root.eff-scroll-row
+                / root.max-scroll-row);
+    function sb-step() {
+        if (!root.scroll-visible) { return; }
+        if (root.sb-repeat-action == -1) {
+            root.scroll-by(-1);
+        } else if (root.sb-repeat-action == 1) {
+            root.scroll-by(1);
+        } else if (root.sb-repeat-action == -2) {
+            // Stop paging once the thumb reaches the pointer.
+            if (root.sb-press-y < root.sb-thumb-y) {
+                root.scroll-by(-root.visible-rows);
+            }
+        } else if (root.sb-repeat-action == 2) {
+            if (root.sb-press-y > root.sb-thumb-y + root.sb-thumb-h) {
+                root.scroll-by(root.visible-rows);
+            }
+        }
+    }
+    function sb-arm(action: int, press-y: length) {
+        root.sb-repeat-action = action;
+        root.sb-inside = true;
+        root.sb-repeat-live = false;
+        root.sb-press-y = press-y;
+        root.sb-step();
+    }
+    sb-repeat-delay := Timer {
+        interval: 200ms;
+        running: root.sb-repeat-action != 0 && root.sb-inside
+            && !root.sb-repeat-live;
+        triggered => {
+            root.sb-repeat-live = true;
+            root.sb-step();
+        }
+    }
+    sb-repeat-timer := Timer {
+        interval: 50ms;
+        running: root.sb-repeat-action != 0 && root.sb-inside
+            && root.sb-repeat-live;
+        triggered => { root.sb-step(); }
+    }
+
     function wheel-scroll(delta-y: length) -> bool {
         if (!root.scroll-visible || delta-y == 0px) {
             return false;
@@ -516,27 +581,27 @@ export component WelcomeForm inherits DialogWindow {
             background: root.chrome-high-contrast ? root.chrome-client-hc-face : #fefefe;
             Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: root.chrome-high-contrast ? root.chrome-client-hc-border : #a4a4a4; }
 
-            private property <length> track-h: self.height - 34px;
-            private property <length> thumb-h: Math.max(
-                track-h * root.visible-rows / root.shown-files.length,
-                12px);
-            private property <length> thumb-range:
-                Math.max(track-h - thumb-h, 0px);
-            private property <length> thumb-y: 17px + (root.max-scroll-row == 0
-                ? 0px
-                : thumb-range * root.eff-scroll-row / root.max-scroll-row);
-
             // Track page zones (thumb painted over them).
             TouchArea {
                 x: 0px;
                 y: 17px;
                 width: parent.width;
-                height: Math.max(parent.thumb-y - 17px, 0px);
+                height: Math.max(root.sb-thumb-y - 17px, 0px);
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down
                             && ev.button == PointerEventButton.left) {
                         list-kb.focus();
-                        root.scroll-by(-root.visible-rows);
+                        root.sb-arm(-2, 17px + self.mouse-y);
+                    } else if (ev.kind == PointerEventKind.move
+                            && root.sb-repeat-action == -2) {
+                        root.sb-inside = self.mouse-x >= 0px
+                            && self.mouse-x < self.width
+                            && self.mouse-y >= 0px
+                            && self.mouse-y < self.height;
+                    } else if ((ev.kind == PointerEventKind.up
+                                && ev.button == PointerEventButton.left)
+                                || ev.kind == PointerEventKind.cancel) {
+                        root.sb-repeat-action = 0;
                     }
                 }
                 scroll-event(event) => {
@@ -545,16 +610,28 @@ export component WelcomeForm inherits DialogWindow {
             }
             TouchArea {
                 x: 0px;
-                y: parent.thumb-y + parent.thumb-h;
+                y: root.sb-thumb-y + root.sb-thumb-h;
                 width: parent.width;
                 height: Math.max(
-                    parent.height - 17px - parent.thumb-y - parent.thumb-h,
+                    parent.height - 17px - root.sb-thumb-y
+                        - root.sb-thumb-h,
                     0px);
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down
                             && ev.button == PointerEventButton.left) {
                         list-kb.focus();
-                        root.scroll-by(root.visible-rows);
+                        root.sb-arm(2, root.sb-thumb-y + root.sb-thumb-h
+                            + self.mouse-y);
+                    } else if (ev.kind == PointerEventKind.move
+                            && root.sb-repeat-action == 2) {
+                        root.sb-inside = self.mouse-x >= 0px
+                            && self.mouse-x < self.width
+                            && self.mouse-y >= 0px
+                            && self.mouse-y < self.height;
+                    } else if ((ev.kind == PointerEventKind.up
+                                && ev.button == PointerEventButton.left)
+                                || ev.kind == PointerEventKind.cancel) {
+                        root.sb-repeat-action = 0;
                     }
                 }
                 scroll-event(event) => {
@@ -564,9 +641,9 @@ export component WelcomeForm inherits DialogWindow {
 
             thumb := Rectangle {
                 x: 1px;
-                y: parent.thumb-y;
+                y: root.sb-thumb-y;
                 width: parent.width - 1px;
-                height: parent.thumb-h;
+                height: root.sb-thumb-h;
                 background: root.chrome-high-contrast ? (thumb-ta.pressed || thumb-ta.has-hover
                         ? root.chrome-client-hc-highlight : root.chrome-client-hc-face)
                     : (thumb-ta.pressed ? #dcdcdc
@@ -589,12 +666,12 @@ export component WelcomeForm inherits DialogWindow {
                             root.drag-start-row = root.eff-scroll-row;
                         } else if (ev.kind == PointerEventKind.move
                                    && thumb-ta.pressed
-                                   && scrollbar.thumb-range > 0px) {
+                                   && root.sb-thumb-range > 0px) {
                             let dy = thumb-ta.mouse-y + parent.y
                                 - root.drag-start-y;
                             root.scroll-row = Math.min(Math.max(
                                 root.drag-start-row + Math.round(
-                                    dy / scrollbar.thumb-range
+                                    dy / root.sb-thumb-range
                                         * root.max-scroll-row),
                                 0), root.max-scroll-row);
                         }
@@ -605,7 +682,8 @@ export component WelcomeForm inherits DialogWindow {
                 }
             }
 
-            // Arrow buttons — line scroll, one row per click.
+            // Arrow buttons — line scroll, one row per step,
+            // hold-to-repeat while held inside the button.
             Rectangle {
                 x: 0px;
                 y: 0px;
@@ -632,7 +710,17 @@ export component WelcomeForm inherits DialogWindow {
                         if (ev.kind == PointerEventKind.down
                                 && ev.button == PointerEventButton.left) {
                             list-kb.focus();
-                            root.scroll-by(-1);
+                            root.sb-arm(-1, self.mouse-y);
+                        } else if (ev.kind == PointerEventKind.move
+                                && root.sb-repeat-action == -1) {
+                            root.sb-inside = self.mouse-x >= 0px
+                                && self.mouse-x < self.width
+                                && self.mouse-y >= 0px
+                                && self.mouse-y < self.height;
+                        } else if ((ev.kind == PointerEventKind.up
+                                    && ev.button == PointerEventButton.left)
+                                    || ev.kind == PointerEventKind.cancel) {
+                            root.sb-repeat-action = 0;
                         }
                     }
                     scroll-event(event) => {
@@ -666,7 +754,17 @@ export component WelcomeForm inherits DialogWindow {
                         if (ev.kind == PointerEventKind.down
                                 && ev.button == PointerEventButton.left) {
                             list-kb.focus();
-                            root.scroll-by(1);
+                            root.sb-arm(1, self.mouse-y);
+                        } else if (ev.kind == PointerEventKind.move
+                                && root.sb-repeat-action == 1) {
+                            root.sb-inside = self.mouse-x >= 0px
+                                && self.mouse-x < self.width
+                                && self.mouse-y >= 0px
+                                && self.mouse-y < self.height;
+                        } else if ((ev.kind == PointerEventKind.up
+                                    && ev.button == PointerEventButton.left)
+                                    || ev.kind == PointerEventKind.cancel) {
+                            root.sb-repeat-action = 0;
                         }
                     }
                     scroll-event(event) => {
