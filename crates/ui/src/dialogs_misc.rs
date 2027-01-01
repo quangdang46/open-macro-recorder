@@ -5364,6 +5364,99 @@ mod tests {
         form.hide().unwrap();
     }
 
+    /// The recent-files ListBox keys are bare keys, like the
+    /// settings-tab / radio-group / spin / track-bar keys: a
+    /// modified chord is not the bare key. Ctrl/Alt/Shift/Win +
+    /// Up/Down/Home/End/PageUp/PageDown used to move the pick —
+    /// and because selection opens the file and closes the
+    /// dialog, e.g. Alt+Down or Win+Down opened a recent macro
+    /// instead of falling through. (Single-select list: there is
+    /// no Shift/Ctrl selection to extend, unlike the command
+    /// list.) Type-ahead already required no Ctrl/Alt/Meta.
+    #[test]
+    fn welcome_recent_list_modified_chords_do_not_pick() {
+        crate::ui_test_harness::run_on_ui_thread(
+            welcome_recent_list_modified_chords_do_not_pick_body,
+        );
+    }
+
+    fn welcome_recent_list_modified_chords_do_not_pick_body() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = WelcomeForm::new().unwrap();
+        let picked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        {
+            let picked = picked.clone();
+            form.on_recent_picked(move |i| picked.borrow_mut().push(i));
+        }
+        let files: Vec<PathBuf> = (0..5)
+            .map(|i| PathBuf::from(format!("f{i}.mcr")))
+            .collect();
+        apply_welcome_draft_to_form(&WelcomeDraft::from_recent_files(&files), &form);
+        form.show().unwrap();
+        pump();
+        form.invoke_focus_primary();
+        pump();
+        fn press(form: &WelcomeForm, k: Key) {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+        }
+        fn release(form: &WelcomeForm, k: Key) {
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+        }
+        let key = |form: &WelcomeForm, k: Key| {
+            press(form, k);
+            release(form, k);
+            pump();
+        };
+        let chord = |form: &WelcomeForm, modifier: Key, k: Key| {
+            press(form, modifier);
+            key(form, k);
+            release(form, modifier);
+            pump();
+        };
+        // Tab from the Record button into the recent list.
+        key(&form, Key::Tab);
+        for modifier in [Key::Control, Key::Alt, Key::Shift, Key::Meta] {
+            for k in [
+                Key::DownArrow,
+                Key::UpArrow,
+                Key::Home,
+                Key::End,
+                Key::PageDown,
+                Key::PageUp,
+            ] {
+                chord(&form, modifier, k);
+                assert!(
+                    picked.borrow().is_empty(),
+                    "modified {k:?} must not pick a recent file"
+                );
+            }
+        }
+        // Bare keys still pick.
+        key(&form, Key::DownArrow);
+        assert_eq!(
+            picked.borrow().as_slice(),
+            [0],
+            "bare Down must pick the first recent file"
+        );
+        key(&form, Key::End);
+        assert_eq!(
+            picked.borrow().as_slice(),
+            [0, 4],
+            "bare End must pick the last recent file"
+        );
+        form.hide().unwrap();
+    }
+
     #[test]
     fn welcome_disable_startup_commits_on_any_close() {
         let mut s = Settings::default();

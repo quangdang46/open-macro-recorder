@@ -6527,6 +6527,129 @@ mod tests {
         form.hide().unwrap();
     }
 
+    /// The text-field context menu's keys are bare keys, like the
+    /// main context menu's (Ctrl/Alt/Meta reject, Shift only
+    /// reaches type-ahead): Ctrl/Alt/Shift/Win + Up/Down/
+    /// Home/End/PageUp/PageDown must not move the highlight,
+    /// modified Return/Space must not activate the highlighted
+    /// row (Ctrl+Return used to Cut/Paste), and modified Escape
+    /// must not dismiss the menu. Mnemonics keep allowing Shift
+    /// (uppercase letter), as before.
+    #[test]
+    fn text_field_context_menu_modified_chords_do_not_act() {
+        crate::ui_test_harness::run_on_ui_thread(
+            text_field_context_menu_modified_chords_do_not_act_body,
+        );
+    }
+
+    fn text_field_context_menu_modified_chords_do_not_act_body() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = EditLabelForm::new().unwrap();
+        form.set_label_name("hello".into());
+        form.show().unwrap();
+        pump();
+        fn press(form: &EditLabelForm, text: slint::SharedString) {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text });
+        }
+        fn release(form: &EditLabelForm, text: slint::SharedString) {
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+        }
+        let key = |form: &EditLabelForm, text: slint::SharedString| {
+            press(form, text.clone());
+            release(form, text);
+            pump();
+        };
+        let chord = |form: &EditLabelForm, modifier: Key, k: Key| {
+            press(form, modifier.into());
+            key(form, k.into());
+            release(form, modifier.into());
+            pump();
+        };
+        let open_menu = |form: &EditLabelForm| {
+            // Label field at client (156,147) + 32px caption, as in
+            // `text_field_context_menu_closes_on_tab_away`. The
+            // whole text is selected, so Cut empties the field.
+            form.set_label_name("hello".into());
+            form.invoke_focus_primary();
+            pump();
+            let pos = slint::LogicalPosition::new(170.0, 189.0);
+            form.window().dispatch_event(WindowEvent::PointerPressed {
+                position: pos,
+                button: PointerEventButton::Right,
+            });
+            form.window().dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button: PointerEventButton::Right,
+            });
+            pump();
+        };
+
+        // Modified navigation must not move the highlight: bare
+        // Down,Down afterwards still lands on Cut.
+        open_menu(&form);
+        for modifier in [Key::Control, Key::Alt, Key::Shift, Key::Meta] {
+            chord(&form, modifier, Key::DownArrow);
+            chord(&form, modifier, Key::UpArrow);
+            chord(&form, modifier, Key::End);
+            chord(&form, modifier, Key::Home);
+            chord(&form, modifier, Key::PageDown);
+            chord(&form, modifier, Key::PageUp);
+        }
+        key(&form, Key::DownArrow.into());
+        key(&form, Key::DownArrow.into());
+        key(&form, Key::Return.into());
+        assert_eq!(
+            form.get_label_name().as_str(),
+            "",
+            "modified nav keys must not move the menu highlight"
+        );
+
+        // Modified Return/Space must not activate Cut; bare
+        // Return still does.
+        open_menu(&form);
+        key(&form, Key::DownArrow.into());
+        key(&form, Key::DownArrow.into());
+        for modifier in [Key::Control, Key::Alt, Key::Shift, Key::Meta] {
+            chord(&form, modifier, Key::Return);
+            chord(&form, modifier, Key::Space);
+            assert_eq!(
+                form.get_label_name().as_str(),
+                "hello",
+                "modified Return/Space must not activate the menu row"
+            );
+        }
+        key(&form, Key::Return.into());
+        assert_eq!(
+            form.get_label_name().as_str(),
+            "",
+            "bare Return must still activate the highlighted row"
+        );
+
+        // Modified Escape must not dismiss the menu: the Cut
+        // mnemonic still reaches it afterwards.
+        open_menu(&form);
+        for modifier in [Key::Control, Key::Alt, Key::Shift, Key::Meta] {
+            chord(&form, modifier, Key::Escape);
+        }
+        key(&form, "t".into());
+        assert_eq!(
+            form.get_label_name().as_str(),
+            "",
+            "modified Escape must not close the text context menu"
+        );
+        form.hide().unwrap();
+    }
+
     #[test]
     fn label_and_message_box_trim_and_reject_blank() {
         let label = shared(LabelCommand {

@@ -489,31 +489,47 @@ export component TextEditContextMenu inherits Rectangle {
                 }
             }
             key-pressed(event) => {
+                // Bare keys only, like the main context menu
+                // (Ctrl/Alt/Meta reject, Shift only reaches
+                // type-ahead/mnemonics below): modified chords
+                // must not navigate, activate, or dismiss.
+                let bare = !event.modifiers.control
+                    && !event.modifiers.alt && !event.modifiers.shift
+                    && !event.modifiers.meta;
                 // Tab / Shift+Tab dismiss the menu like Escape:
                 // traversal alone moved focus on without closing
                 // the popup, leaving it open over the next control.
-                if (event.text == Key.Tab
-                    || event.text == Key.Backtab) {
+                // (Backtab carries Shift itself; Ctrl/Alt/Win+Tab
+                // are not traversal.)
+                if ((event.text == Key.Tab
+                        || event.text == Key.Backtab)
+                    && !event.modifiers.control
+                    && !event.modifiers.alt
+                    && !event.modifiers.meta) {
                     popup.close();
                     return accept;
                 }
                 if (event.text == Key.Escape) {
-                    popup.close();
+                    // Only bare Escape dismisses, but modified
+                    // Escape is still swallowed: rejecting it
+                    // would let the popup layer close the menu
+                    // on any Escape it sees unaccepted.
+                    if (bare) {
+                        popup.close();
+                    }
                     return accept;
                 }
-                if (event.text == Key.DownArrow) {
+                if (bare && event.text == Key.DownArrow) {
                     root.move-highlight(1);
                     return accept;
                 }
-                if (event.text == Key.UpArrow) {
+                if (bare && event.text == Key.UpArrow) {
                     root.move-highlight(-1);
                     return accept;
                 }
-                // Home/End/PageUp/PageDown, with the main menus'
-                // modifier rule: no Ctrl/Alt/Meta (Shift may be
-                // held, e.g. straight after Shift+F10 opened us).
-                if (!event.modifiers.control && !event.modifiers.alt
-                    && !event.modifiers.meta
+                // Home/End/PageUp/PageDown: bare, like the arrows
+                // above and the main context menu's edge keys.
+                if (bare
                     && (event.text == Key.Home || event.text == Key.End
                         || event.text == Key.PageUp
                         || event.text == Key.PageDown)) {
@@ -527,7 +543,8 @@ export component TextEditContextMenu inherits Rectangle {
                     }
                     return accept;
                 }
-                if (event.text == Key.Return || event.text == Key.Space) {
+                if (bare && (event.text == Key.Return
+                        || event.text == Key.Space)) {
                     if (root.highlighted >= 0) {
                         root.activate(root.highlighted);
                     }
@@ -755,9 +772,12 @@ export component DlgEdit inherits Rectangle {
         // and Alt+Backspace would delete a character instead of
         // undoing.
         key-pressed(event) => {
-            if (event.text == Key.Menu
+            if ((event.text == Key.Menu
+                    && !event.modifiers.control && !event.modifiers.alt
+                    && !event.modifiers.meta)
                 || (event.text == Key.F10 && event.modifiers.shift
-                    && !event.modifiers.control && !event.modifiers.alt)) {
+                    && !event.modifiers.control && !event.modifiers.alt
+                    && !event.modifiers.meta)) {
                 ctx-menu.open-at(root.caret-x, root.caret-y + 14px);
                 return accept;
             }
@@ -767,17 +787,20 @@ export component DlgEdit inherits Rectangle {
                 return accept;
             }
             if (event.text == Key.Insert && event.modifiers.control
-                && !event.modifiers.shift && !event.modifiers.alt) {
+                && !event.modifiers.shift && !event.modifiers.alt
+                && !event.modifiers.meta) {
                 ti.copy();
                 return accept;
             }
             if (event.text == Key.Insert && event.modifiers.shift
-                && !event.modifiers.control && !event.modifiers.alt) {
+                && !event.modifiers.control && !event.modifiers.alt
+                && !event.modifiers.meta) {
                 if (!root.read-only) { ti.paste(); }
                 return accept;
             }
             if (event.text == Key.Delete && event.modifiers.shift
-                && !event.modifiers.control && !event.modifiers.alt) {
+                && !event.modifiers.control && !event.modifiers.alt
+                && !event.modifiers.meta) {
                 if (!root.read-only) { ti.cut(); }
                 return accept;
             }
@@ -1992,10 +2015,14 @@ export component EditableCombo inherits Rectangle {
             // owns the keyboard.
             key-pressed(event) => {
                 if (root.read-only || root.open) { return reject; }
-                if (event.text == Key.Menu
+                if ((event.text == Key.Menu
+                        && !event.modifiers.control
+                        && !event.modifiers.alt
+                        && !event.modifiers.meta)
                     || (event.text == Key.F10 && event.modifiers.shift
                         && !event.modifiers.control
-                        && !event.modifiers.alt)) {
+                        && !event.modifiers.alt
+                        && !event.modifiers.meta)) {
                     ctx-menu.open-at(3px, root.height);
                     return accept;
                 }
@@ -2005,17 +2032,20 @@ export component EditableCombo inherits Rectangle {
                     return accept;
                 }
                 if (event.text == Key.Insert && event.modifiers.control
-                    && !event.modifiers.shift && !event.modifiers.alt) {
+                    && !event.modifiers.shift && !event.modifiers.alt
+                    && !event.modifiers.meta) {
                     ti.copy();
                     return accept;
                 }
                 if (event.text == Key.Insert && event.modifiers.shift
-                    && !event.modifiers.control && !event.modifiers.alt) {
+                    && !event.modifiers.control && !event.modifiers.alt
+                    && !event.modifiers.meta) {
                     ti.paste();
                     return accept;
                 }
                 if (event.text == Key.Delete && event.modifiers.shift
-                    && !event.modifiers.control && !event.modifiers.alt) {
+                    && !event.modifiers.control && !event.modifiers.alt
+                    && !event.modifiers.meta) {
                     ti.cut();
                     return accept;
                 }
