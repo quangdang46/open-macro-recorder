@@ -7,6 +7,27 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  5b8010c2, targeted green `-j1` flock on merged head:
+  engine fifo 11/0, ui exception_copy_details 2/0
+  Xvfb; both fail-first): directory opens on the
+  settings/recent/license save and trial paths were
+  plain blocking `File::open` after a metadata
+  judgement, so a FIFO swapped in for the config/
+  parent/trial directory parked save/startup forever
+  (for parent-dir sync, after the rename had landed);
+  all five sites now open `O_NONBLOCK|O_DIRECTORY`
+  via a shared helper and fail fast into the existing
+  best-effort handling. Exception dialog Copy disabled
+  itself unconditionally after a fire-and-forget
+  clipboard write, claiming success when another
+  process held the clipboard; it now uses the
+  fallible write and stays enabled for retry on
+  failure. Residuals: `single_instance.rs`
+  heal_preexisting_lock_dir_mode has the same
+  directory-open shape, real clipboard contention and
+  AT/Wayland/Windows/macOS DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   aa42bf45, targeted green `-j1` flock on merged head:
   engine key_name 1/0, ui key_name + clamped_nav 2/0
   Xvfb; both fail-first): stored hotkey keys are raw VK
