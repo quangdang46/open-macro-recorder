@@ -377,7 +377,7 @@ impl SingleInstanceGuard {
         heal_preexisting_lock_dir_mode(&lock_dir);
         create_lock_dir(&lock_dir)?;
         for _ in 0..10 {
-            let file = OpenOptions::new().read(true).open(&lock_dir)?;
+            let file = crate::settings_store::open_directory(&lock_dir)?;
             match flock_exclusive(file) {
                 Ok(guard) => {
                     if locked_file_is_current(&guard, &lock_dir) {
@@ -542,7 +542,7 @@ fn heal_preexisting_lock_dir_mode(lock_dir: &Path) {
     if !broken(named.permissions().mode() & 0o777) {
         return;
     }
-    match std::fs::File::open(lock_dir) {
+    match crate::settings_store::open_directory(lock_dir) {
         Ok(opened) => {
             let Ok(current) = opened.metadata() else {
                 return;
@@ -656,6 +656,15 @@ fn create_lock_dir(lock_dir: &Path) -> io::Result<()> {
 /// dangling symlink's target is created exclusively at its
 /// resolved path so it heals the same way; a longer dangling
 /// chain keeps the old create-through-the-link behaviour.
+///
+/// Every unix open here is non-blocking: a FIFO squatting the
+/// lock path (or swapped in behind a symlink) whose mode lets
+/// the read-only fallback in but not the read/write open —
+/// `0400` for a non-root owner — parked that fallback in
+/// `open` forever, before the caller's non-regular rejection
+/// could run, and the launch hung instead of degrading.
+/// `O_NONBLOCK` is inert on the regular files (and
+/// directories) the caller accepts/rejects by fd metadata.
 fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(unix)]
     {
@@ -677,6 +686,7 @@ fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
+                .custom_flags(libc::O_NONBLOCK)
                 .open(target)
         };
         // Bounded retries for the entry vanishing between the
@@ -697,7 +707,10 @@ fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
                     // loop): keep the old read-only fallback
                     // for whatever is there, else surface the
                     // creation error as the old open did.
-                    if let Ok(file) = OpenOptions::new().read(true).open(path) {
+                    if let Ok(file) = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(path) {
                         return Ok(file);
                     }
                     return Err(e);
@@ -744,6 +757,7 @@ fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
                 .create(create_through)
                 .truncate(false)
                 .mode(0o600)
+                .custom_flags(libc::O_NONBLOCK)
                 .open(path)
             {
                 Ok(file) => return Ok(file),
@@ -756,7 +770,10 @@ fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
                     last_err = Some(e);
                 }
                 Err(e) => {
-                    if let Ok(file) = OpenOptions::new().read(true).open(path) {
+                    if let Ok(file) = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(path) {
                         return Ok(file);
                     }
                     return Err(e);
@@ -3534,6 +3551,42 @@ mod tests {
             Err(AcquireError::AlreadyRunning) => {}
             other => panic!("expected AlreadyRunning, got {:?}", other.map(|_| ())),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A FIFO squatting the lock-file path must be rejected
+    /// promptly as non-regular, never parked on: with mode
+    /// `0400` a non-root owner's read/write open fails and the
+    /// read-only fallback's plain blocking `open` waited for a
+    /// writer forever, before the non-regular check could run,
+    /// so the launch hung instead of degrading to the caller's
+    /// `Io` path. (The directory opens beside it —
+    /// `heal_preexisting_lock_dir_mode` and the lock-directory
+    /// flock open — route through `settings_store::open_directory`
+    /// for the same swapped-in-FIFO shape.)
+    #[cfg(unix)]
+    #[test]
+    fn guard_rejects_fifo_squatting_lock_file_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("lock-file-fifo");
+        let path = dir.join("recorder.instance.lock");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o400) }, 0);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let (tx, rx) = mpsc::channel::<bool>();
+        let acquire_dir = dir.clone();
+        std::thread::spawn(move || {
+            let rejected = matches!(
+                SingleInstanceGuard::try_acquire_in(InstanceKind::Recorder, &acquire_dir),
+                Err(AcquireError::Io(_))
+            );
+            let _ = tx.send(rejected);
+        });
+        let rejected = rx
+            .recv_timeout(StdDuration::from_secs(5))
+            .expect("lock acquire blocked on a FIFO squatting the lock file");
+        assert!(rejected, "FIFO lock file must degrade as Io");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

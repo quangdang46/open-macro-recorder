@@ -1225,7 +1225,7 @@ fn acquire_mimeapps_lock(path: &Path, timeout: std::time::Duration) -> Option<st
     // Bounded retries for the directory being replaced under
     // us (below); contention waits on the deadline instead.
     for _ in 0..4 {
-        let dir = std::fs::File::open(parent).ok()?;
+        let dir = crate::open_directory_without_blocking(parent).ok()?;
         if !dir.metadata().ok()?.is_dir() {
             return None;
         }
