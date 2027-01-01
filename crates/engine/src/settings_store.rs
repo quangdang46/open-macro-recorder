@@ -52,6 +52,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::primitives::{is_unbound_key_name, keycode_escape_tail, vk_by_key_name};
 use crate::settings::Settings;
 use crate::HotkeyModifiers;
 
@@ -2966,6 +2967,40 @@ pub fn hotkey_modifiers_from_name(text: &str) -> Option<i32> {
     named.then_some(flags)
 }
 
+/// The VK code a hand-edited key-name spelling denotes, or
+/// `None` when the name is unknown. The stored form is the raw
+/// VK integer, but every surface the user sees names the key
+/// instead — the chord label is `Ctrl+F9` / `Space` / `PageUp`
+/// (`keys_representation`) — so a hand editor copying what they
+/// saw writes `"F9"` into a `*Key` field or a launcher `Key`.
+/// Those previously failed the integer coercion and fell back:
+/// `RecordKey: "F9"` armed the default R, and a launcher
+/// `Key: "F9"` silently unbound the entry. Resolution reuses
+/// the one name table every other entry point shares
+/// ([`vk_by_key_name`]: both displayed-name tables, aliases,
+/// case-insensitive, padded); `"None"` is the unbound label and
+/// denotes 0, as does the `KeyCode0` escape, while an unknown
+/// name (`"Banana"`, `"F25"`) yields `None` so the field keeps
+/// its fallback. Callers try the numeric coercion first, so a
+/// numeric string keeps denoting that VK (`"5"` is VK 5, not
+/// the D5 row the bare digit displays as).
+pub fn hotkey_key_from_name(text: &str) -> Option<i32> {
+    if is_unbound_key_name(text) {
+        return Some(0);
+    }
+    let vk = vk_by_key_name(text);
+    if vk != 0 {
+        return Some(vk);
+    }
+    // `vk_by_key_name` returns 0 for the recognised `KeyCode0`
+    // escape exactly as for an unknown name; tell them apart
+    // through the lookup's own escape tail.
+    if keycode_escape_tail(text).is_some_and(|tail| tail.trim().parse::<i32>() == Ok(0)) {
+        return Some(0);
+    }
+    None
+}
+
 /// Whether a launcher entry `Path` value decodes on this
 /// platform: the plain string form, or this platform's tagged
 /// unit array (`{"unix": [<bytes>]}` / `{"windows": [<UTF-16
@@ -3295,11 +3330,12 @@ pub fn scheduled_document_is_lossy(text: &str) -> bool {
 /// Anything ambiguous passes through untouched
 /// and keeps the per-field fallback: non-integral floats,
 /// non-decimal strings (`"700px"`, `"yes"`), booleans in
-/// numeric fields, and unknown keys. The one named spelling
-/// that does coerce is a hotkey-modifier field's
-/// (`*KeyMod: "Ctrl"`, see [`hotkey_modifiers_from_name`]):
-/// the modifier names are what the UI shows, so they denote
-/// the flags exactly, unlike a unit-suffixed number.
+/// numeric fields, and unknown keys. The named spellings
+/// that do coerce are a hotkey field's (`*KeyMod: "Ctrl"`,
+/// see [`hotkey_modifiers_from_name`]; `*Key: "F9"`, see
+/// [`hotkey_key_from_name`]): the modifier and key names are
+/// what the UI shows, so they denote the flags/VK exactly,
+/// unlike a unit-suffixed number.
 fn coerce_stored_spelling(
     key: &str,
     value: serde_json::Value,
@@ -3330,6 +3366,10 @@ fn coerce_stored_spelling(
         if key.ends_with("KeyMod") {
             if let Some(flags) = value.as_str().and_then(hotkey_modifiers_from_name) {
                 return serde_json::json!(flags);
+            }
+        } else if key.ends_with("Key") {
+            if let Some(vk) = value.as_str().and_then(hotkey_key_from_name) {
+                return serde_json::json!(vk);
             }
         }
         // Same rounding rule as the boolean arm: onto a
@@ -13268,6 +13308,42 @@ mod tests {
             HotkeyModifiers::CONTROL | HotkeyModifiers::ALT
         );
         assert_eq!(s.record_key_mod, HotkeyModifiers::CONTROL);
+    }
+
+    /// The key names the UI itself shows (`Ctrl+F9`, `Space`,
+    /// `PageUp` — `keys_representation`) load as the VK they name
+    /// instead of falling back to the field default: a hand-edited
+    /// `RecordKey: "F9"` used to arm the default R, and
+    /// `AbortRecKey: "None"` (the unbound label) armed Q. Unknown
+    /// names keep the per-field fallback, and a numeric string
+    /// stays the numeric VK it already denoted (`"5"` is VK 5,
+    /// not the D5 row the bare digit displays as).
+    #[test]
+    fn key_name_spellings_load_as_named() {
+        let path = temp_file("lenient-key-names");
+        fs::write(
+            &path,
+            br#"{"RecordKey":"F9","AbortPlayKey":"space","PausePlayKey":"PageUp","StepByStepPlayKey":"q","AbortRecKey":"None"}"#,
+        )
+        .unwrap();
+        let s = load_settings_from(&path);
+        assert_eq!(s.record_key, 120);
+        assert_eq!(s.abort_play_key, 32);
+        assert_eq!(s.pause_play_key, 33);
+        assert_eq!(s.step_by_step_play_key, 81);
+        assert_eq!(s.abort_rec_key, 0);
+
+        // Unknown names keep the fallback; numeric strings are
+        // unchanged.
+        fs::write(
+            &path,
+            br#"{"RecordKey":"Banana","AbortPlayKey":"F25","PausePlayKey":"5"}"#,
+        )
+        .unwrap();
+        let s = load_settings_from(&path);
+        assert_eq!(s.record_key, 82);
+        assert_eq!(s.abort_play_key, 81);
+        assert_eq!(s.pause_play_key, 5);
     }
 
     /// W4-M8: `null` and wrong-typed bools/modifiers are per-field too;
