@@ -4722,6 +4722,114 @@ mod tests {
     /// protects typed text) — so a pick that only writes the
     /// y/m/d value properties leaves the buffer holding the
     /// previous date, and OK (which validates the buffer
+    /// The calendar toggle keys are exact chords, like the combo
+    /// dropdown's: bare F4 and Alt+Down toggle, but Alt+F4 (close
+    /// window), Ctrl+F4 and Ctrl/Shift+Alt+Down are not the
+    /// picker's keys and must fall through. The picker matched
+    /// F4 with any modifiers and Alt+Down with any extra
+    /// modifiers, so Alt+F4 with the first-run field focused
+    /// opened the calendar instead of closing the dialog, and
+    /// Ctrl+Alt+Down toggled it too.
+    #[test]
+    fn schedule_calendar_modified_f4_does_not_toggle() {
+        crate::ui_test_harness::run_on_ui_thread(
+            schedule_calendar_modified_f4_does_not_toggle_body,
+        );
+    }
+
+    fn schedule_calendar_modified_f4_does_not_toggle_body() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = ScheduleForm::new().unwrap();
+        let cancel = std::rc::Rc::new(std::cell::Cell::new(0));
+        {
+            let cancel = cancel.clone();
+            form.on_cancel(move || cancel.set(cancel.get() + 1));
+        }
+        let draft = ScheduleDraft::from_spec(&spec_for(ScheduleFrequency::OneTime), "/tmp/x.mcr");
+        apply_schedule_draft_to_form(&draft, &form);
+        form.show().unwrap();
+        pump();
+        form.invoke_focus_primary();
+        pump();
+        // Open the calendar from the dropdown button (picker at
+        // client 242,74 149x20, button is its rightmost 20px;
+        // +32px caption) so the field owns focus, then close it
+        // with Escape; the field keeps focus throughout.
+        let pos = slint::LogicalPosition::new(381.0, 116.0);
+        form.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        form.window().dispatch_event(WindowEvent::PointerReleased {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        pump();
+        let press = |form: &ScheduleForm, k: Key| {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            pump();
+        };
+        let release = |form: &ScheduleForm, k: Key| {
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+            pump();
+        };
+        let key = |form: &ScheduleForm, k: Key| {
+            press(form, k);
+            release(form, k);
+        };
+        key(&form, Key::Escape);
+        assert_eq!(cancel.get(), 0, "Escape closes the open calendar only");
+        // Bare F4 still opens; Escape closes it again.
+        key(&form, Key::F4);
+        key(&form, Key::Escape);
+        assert_eq!(cancel.get(), 0, "bare F4 must open the calendar");
+        // Alt+Down still opens; Escape closes it again.
+        press(&form, Key::Alt);
+        key(&form, Key::DownArrow);
+        release(&form, Key::Alt);
+        key(&form, Key::Escape);
+        assert_eq!(cancel.get(), 0, "Alt+Down must open the calendar");
+        // Ctrl+Alt+Down must not open: the following bare F4 is
+        // then the opener, so Escape closes the calendar instead
+        // of cancelling. (If Ctrl+Alt+Down had opened it, F4
+        // would have closed it and Escape would cancel.)
+        press(&form, Key::Control);
+        press(&form, Key::Alt);
+        key(&form, Key::DownArrow);
+        release(&form, Key::Alt);
+        release(&form, Key::Control);
+        key(&form, Key::F4);
+        key(&form, Key::Escape);
+        assert_eq!(
+            cancel.get(),
+            0,
+            "Ctrl+Alt+Down must not toggle the calendar"
+        );
+        // Alt+F4 must not open either: it falls through (the OS
+        // closes the window on a real desktop), so Escape reaches
+        // the dialog scope and cancels.
+        press(&form, Key::Alt);
+        key(&form, Key::F4);
+        release(&form, Key::Alt);
+        key(&form, Key::Escape);
+        assert_eq!(
+            cancel.get(),
+            1,
+            "Alt+F4 must not open the calendar instead of closing"
+        );
+        form.hide().unwrap();
+    }
+
     /// verbatim) silently schedules that previous date instead
     /// of the picked one. Both commit paths are pinned:
     /// keyboard (arrows + Enter) and a day-cell click.

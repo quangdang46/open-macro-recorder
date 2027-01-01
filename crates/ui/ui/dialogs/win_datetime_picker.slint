@@ -360,12 +360,21 @@ export component WinDateTimePicker inherits Rectangle {
         // desktop UI DateTimePicker keyboard contract. While open,
         // MonthCalendar keys move the focus day and Enter commits
         // it. Rejecting leaves normal text editing untouched.
+        // Exact chords only, like the combo dropdown: Alt+F4
+        // (close window), Ctrl+F4 and Ctrl/Shift+Alt+Down are not
+        // the picker's keys and must fall through — matching F4
+        // with any modifiers opened the calendar on Alt+F4
+        // instead of closing the dialog.
         key-pressed(event) => {
             if (!root.enabled) {
                 return reject;
             }
-            if ((event.text == Key.DownArrow && event.modifiers.alt)
-                || event.text == Key.F4) {
+            if ((event.text == Key.DownArrow && event.modifiers.alt
+                    && !event.modifiers.control && !event.modifiers.shift
+                    && !event.modifiers.meta)
+                || (event.text == Key.F4 && !event.modifiers.control
+                    && !event.modifiers.alt && !event.modifiers.shift
+                    && !event.modifiers.meta)) {
                 root.popup-open = !root.popup-open;
                 return accept;
             }
