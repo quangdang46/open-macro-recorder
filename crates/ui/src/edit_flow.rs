@@ -6180,21 +6180,59 @@ impl AppState {
         // arms globally, so it must also fire here, and stray
         // modifier bits above the four defined flags are not
         // part of the chord.
-        let hit = |key: i32, m: HotkeyModifiers| {
+        let hit = |key: i32, m: HotkeyModifiers, target: i32| {
             key != 0
                 && openrecorder_engine::primitives::canonical_hotkey_vk(key)
-                    == openrecorder_engine::primitives::canonical_hotkey_vk(vk)
+                    == openrecorder_engine::primitives::canonical_hotkey_vk(target)
                 && m.canonical().0 == mods
         };
-        if hit(s.record_key, s.record_key_mod) {
-            Some("actions.record")
-        } else if hit(s.pause_play_key, s.pause_play_key_mod) {
-            Some("actions.play")
-        } else if hit(s.step_by_step_play_key, s.step_by_step_play_key_mod) {
-            Some("actions.play.step")
-        } else {
-            None
+        let chords = [
+            (s.record_key, s.record_key_mod, "actions.record"),
+            (s.pause_play_key, s.pause_play_key_mod, "actions.play"),
+            (
+                s.step_by_step_play_key,
+                s.step_by_step_play_key_mod,
+                "actions.play.step",
+            ),
+        ];
+        if let Some((_, _, action)) = chords.iter().find(|(key, m, _)| hit(*key, *m, vk)) {
+            return Some(action);
         }
+        // Numpad spellings: a stored NumPad0-9 / Multiply / Add /
+        // Subtract / Decimal / Divide chord (VK 96-111) arms
+        // globally, but `event.text` carries no numpad identity —
+        // a numpad press delivers the same character as its
+        // top-row counterpart, which `vk_for_text` mapped to the
+        // top-row VK above, so the exact pass can never hit it
+        // and the binding was dead here. Retry against the
+        // numpad VK the pressed character also spells. Exact
+        // matches already won above, so when both the top-row
+        // and numpad chords are bound (distinct chords globally)
+        // the press keeps firing the exact one; the alias only
+        // fires when no exact chord claims the press. Separator
+        // (108) has no character spelling and stays unmatched.
+        let numpad_vk = match text {
+            "0" => 96,
+            "1" => 97,
+            "2" => 98,
+            "3" => 99,
+            "4" => 100,
+            "5" => 101,
+            "6" => 102,
+            "7" => 103,
+            "8" => 104,
+            "9" => 105,
+            "*" => 106, // Multiply
+            "+" => 107, // Add
+            "-" => 109, // Subtract
+            "." => 110, // Decimal
+            "/" => 111, // Divide
+            _ => return None,
+        };
+        chords
+            .iter()
+            .find(|(key, m, _)| hit(*key, *m, numpad_vk))
+            .map(|(_, _, action)| *action)
     }
 
     /// `Settings` property setters write the registry on every
@@ -15630,6 +15668,53 @@ mod tests {
         assert_eq!(
             state.chord_action("\u{f731}", false, false, false, false),
             None
+        );
+    }
+
+    #[test]
+    fn chord_action_matches_numpad_vk_spellings() {
+        // A stored chord can carry a numpad VK (96-111): it passes
+        // the settings load sanitize untouched and global
+        // registration arms the numpad key, but the focused-window
+        // fallback only sees `event.text`, and a numpad press
+        // delivers the same character as its top-row counterpart
+        // ('1', '*', '+', ...), which `vk_for_text` maps to the
+        // top-row VK. The configured hotkey was therefore dead in
+        // the main window whenever global registration had failed,
+        // even though Settings shows it bound.
+        let mut state = AppState::new();
+        state.settings.record_key_mod = HotkeyModifiers::CONTROL;
+        for (stored, text) in [
+            (96, "0"),  // NumPad0
+            (97, "1"),  // NumPad1
+            (105, "9"), // NumPad9
+            (106, "*"), // Multiply (no Shift: only the numpad sends this)
+            (107, "+"), // Add
+            (109, "-"), // Subtract
+            (110, "."), // Decimal
+            (111, "/"), // Divide
+        ] {
+            state.settings.record_key = stored;
+            assert_eq!(
+                state.chord_action(text, true, false, false, false),
+                Some("actions.record"),
+                "stored VK {stored} press {text:?}"
+            );
+            // A different modifier set still does not match.
+            assert_eq!(state.chord_action(text, false, false, false, false), None);
+        }
+        // A different digit does not match.
+        state.settings.record_key = 97; // NumPad1
+        assert_eq!(state.chord_action("2", true, false, false, false), None);
+        // Exact top-row binding wins over a numpad alias on an
+        // earlier action: the two are distinct chords globally, so
+        // when both are bound the press must keep firing the
+        // exact one it fired before alias matching existed.
+        state.settings.pause_play_key = 49; // D1
+        state.settings.pause_play_key_mod = HotkeyModifiers::CONTROL;
+        assert_eq!(
+            state.chord_action("1", true, false, false, false),
+            Some("actions.play")
         );
     }
 
