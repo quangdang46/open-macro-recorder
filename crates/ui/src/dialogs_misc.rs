@@ -2488,6 +2488,88 @@ mod tests {
         form.hide().unwrap();
     }
 
+    /// Tab-strip arrows are exact bare chords, like the radio-group
+    /// arrows: Ctrl/Alt/Shift+arrow (and Win+arrow, a window-
+    /// management chord) are not tab keys and must fall through.
+    /// The tab scope matched arrows with any modifiers, so e.g.
+    /// Win+Right switched tabs instead of snapping the window and
+    /// Ctrl+Right was swallowed as a tab switch.
+    #[test]
+    fn settings_tab_modified_arrows_do_not_switch_tabs() {
+        crate::ui_test_harness::run_on_ui_thread(
+            settings_tab_modified_arrows_do_not_switch_tabs_body,
+        );
+    }
+
+    fn settings_tab_modified_arrows_do_not_switch_tabs_body() {
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = SettingsForm::new().unwrap();
+        apply_settings_draft_to_form(&SettingsDraft::from_settings(&Settings::default()), &form);
+        form.show().unwrap();
+        pump();
+        form.invoke_focus_primary();
+        pump();
+        // Click the "Recording settings" header so the tab strip
+        // owns focus (same setup as the header-click test above).
+        let pos = slint::LogicalPosition::new(110.0, 55.0);
+        form.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        form.window().dispatch_event(WindowEvent::PointerReleased {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        pump();
+        assert_eq!(form.get_current_tab(), 1);
+        let press = |form: &SettingsForm, k: Key| {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            pump();
+        };
+        let release = |form: &SettingsForm, k: Key| {
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+            pump();
+        };
+        let key = |form: &SettingsForm, k: Key| {
+            press(form, k);
+            release(form, k);
+        };
+        for modifier in [Key::Control, Key::Alt, Key::Shift] {
+            press(&form, modifier);
+            key(&form, Key::RightArrow);
+            release(&form, modifier);
+            assert_eq!(
+                form.get_current_tab(),
+                1,
+                "modified Right must not switch tabs"
+            );
+            press(&form, modifier);
+            key(&form, Key::LeftArrow);
+            release(&form, modifier);
+            assert_eq!(
+                form.get_current_tab(),
+                1,
+                "modified Left must not switch tabs"
+            );
+        }
+        // Bare arrows still switch, both ways.
+        key(&form, Key::RightArrow);
+        assert_eq!(form.get_current_tab(), 2, "bare Right must switch tabs");
+        key(&form, Key::LeftArrow);
+        assert_eq!(form.get_current_tab(), 1, "bare Left must switch tabs");
+        form.hide().unwrap();
+    }
+
     #[test]
     fn settings_round_trip_preserves_all_fields() {
         let s = Settings {
