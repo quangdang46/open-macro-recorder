@@ -4810,6 +4810,90 @@ mod tests {
         form.hide().unwrap();
     }
 
+    /// The recent-files ListBox must answer native type-ahead:
+    /// printable chars typed in quick succession accumulate a
+    /// case-insensitive prefix and pick the matching entry
+    /// (firing SelectedIndexChanged like the arrows), repeating
+    /// one character cycles its matches, and the buffer resets
+    /// after a pause. Without it typed letters fall through dead
+    /// while the list owns focus, unlike the command list and
+    /// the launcher list.
+    #[test]
+    fn welcome_recent_list_type_ahead_picks() {
+        crate::ui_test_harness::run_on_ui_thread(welcome_recent_list_type_ahead_picks_body);
+    }
+
+    fn welcome_recent_list_type_ahead_picks_body() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = WelcomeForm::new().unwrap();
+        let picked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        {
+            let picked = picked.clone();
+            form.on_recent_picked(move |i| picked.borrow_mut().push(i));
+        }
+        let files: Vec<PathBuf> = ["alpine.mcr", "alpha.mcr", "Beta.mcr", "gamma.mcr"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        apply_welcome_draft_to_form(&WelcomeDraft::from_recent_files(&files), &form);
+        form.show().unwrap();
+        pump();
+        form.invoke_focus_primary();
+        pump();
+        let key = |form: &WelcomeForm, text: &str| {
+            form.window().dispatch_event(WindowEvent::KeyPressed {
+                text: text.into(),
+            });
+            form.window().dispatch_event(WindowEvent::KeyReleased {
+                text: text.into(),
+            });
+            pump();
+        };
+        // Tab from the Record button into the recent list.
+        key(&form, slint::SharedString::from(Key::Tab).as_str());
+        // Prefix accumulates: a -> alpine, al/alp stay, alph
+        // narrows to alpha.
+        key(&form, "a");
+        key(&form, "l");
+        key(&form, "p");
+        key(&form, "h");
+        assert_eq!(
+            picked.borrow().as_slice(),
+            [0, 0, 0, 1],
+            "typed prefix must accumulate and narrow the pick"
+        );
+        // "alphb" matches nothing: fall back to a fresh
+        // case-insensitive single-char search after the pick.
+        key(&form, "B");
+        assert_eq!(
+            picked.borrow().as_slice(),
+            [0, 0, 0, 1, 2],
+            "unmatched extension must fall back to the typed char"
+        );
+        // After the ~1s pause the buffer is gone: "a" searches
+        // fresh (wrapping to alpine), and repeating it cycles
+        // through the a-entries instead of extending to "aa".
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        pump();
+        key(&form, "a");
+        key(&form, "a");
+        key(&form, "a");
+        assert_eq!(
+            picked.borrow().as_slice(),
+            [0, 0, 0, 1, 2, 0, 1, 0],
+            "buffer must reset after a pause and repeated char must cycle"
+        );
+        form.hide().unwrap();
+    }
+
     #[test]
     fn welcome_disable_startup_commits_on_any_close() {
         let mut s = Settings::default();
