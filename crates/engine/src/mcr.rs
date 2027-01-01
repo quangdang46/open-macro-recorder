@@ -49,6 +49,14 @@
 //!   and the whole command was silently dropped on load. The
 //!   factory always sees the canonical spelling; unknown names
 //!   still parse to null.
+//! * Field separators likewise tolerate hand-authored spellings
+//!   (`GOTO:top`, tab/NBSP padding around the colon, a bare-colon
+//!   `Mouse:1:2:Click`, `100:GOTO:top`): the canonical `" : "`
+//!   split always runs first and its payloads are never
+//!   reinterpreted — the flexible re-split only rescues a line
+//!   the canonical split dropped or could not build, payload
+//!   colons (`12:30`, `https://…`) stay verbatim, and unknown
+//!   lines still parse to null. Saving always writes `" : "`.
 //!
 //! # What factories must do themselves
 //!
@@ -333,6 +341,39 @@ fn delay_prefix(text: &str) -> Option<(usize, i32)> {
     Some((end, ms))
 }
 
+/// The hand-authored delay-prefix spellings (`100:GOTO : top`,
+/// `100\t:\tGOTO:top`): an integer, then `ws* : ws*`. Only a
+/// candidate — [`parse_raw_line`] keeps it only when the remainder
+/// actually parses as a command, so a stray `12:30` line does not
+/// gain a delay the canonical form would not have given it.
+/// Returns `(byte_end_of_prefix, value)` like [`delay_prefix`].
+fn flexible_delay_prefix(text: &str) -> Option<(usize, i32)> {
+    // Leading padding is space/tab only: an NBSP before the
+    // integer is not `.NET` integer padding, and that pinned
+    // grammar (`\u{A0}100 : DELAY` is not a delay) must not be
+    // rescued by the separator tolerance.
+    let s = text.trim_start_matches([' ', '\t']);
+    let mut i = usize::from(s.starts_with(['+', '-']));
+    let digits_start = i;
+    while s[i..].starts_with(|c: char| c.is_ascii_digit()) {
+        i += 1;
+    }
+    if i == digits_start {
+        return None;
+    }
+    let ms = parse_integer(&s[..i])? as i32;
+    let after = s[i..].trim_start_matches(is_separator_whitespace);
+    let rest = after.strip_prefix(':')?;
+    let rest = rest.trim_start_matches(is_separator_whitespace);
+    // A canonical `" : "` separator that reached here already
+    // failed the canonical grammar (overflow, NBSP padding, …);
+    // only genuinely non-canonical separators are rescued.
+    if &s[i..s.len() - rest.len()] == " : " {
+        return None;
+    }
+    Some((text.len() - rest.len(), ms))
+}
+
 /// `Substring(start)` counting UTF-16 code units, like the specified
 /// `Substring(8)`/`Substring(10)` used for `LABEL`/`COMMENT` — non-BMP
 /// chars count as 2 units. Returns `None` when the line has fewer than
@@ -420,6 +461,230 @@ fn keyword_matches(candidate: &str, keyword: &str) -> bool {
     chars.all(|c| c.is_whitespace())
 }
 
+/// Whitespace that may pad a hand-authored field separator: space,
+/// tab, NBSP and the other Unicode spaces, but never a line break
+/// (a `\r`/`\n` inside a payload is payload, not padding).
+fn is_separator_whitespace(c: char) -> bool {
+    c.is_whitespace() && c != '\n' && c != '\r'
+}
+
+/// Byte end of `keyword` spelled at the start of `text` up to ASCII
+/// case and whitespace runs between its words (the prefix form of
+/// [`keyword_matches`]), or `None` when the line does not start
+/// with that keyword.
+fn keyword_prefix_end(text: &str, keyword: &str) -> Option<usize> {
+    let mut pos = 0;
+    for expected in keyword.chars() {
+        if expected == ' ' {
+            let start = pos;
+            while let Some(c) = text[pos..].chars().next() {
+                if !is_separator_whitespace(c) {
+                    break;
+                }
+                pos += c.len_utf8();
+            }
+            if pos == start {
+                return None;
+            }
+        } else {
+            let c = text[pos..].chars().next()?;
+            if !c.eq_ignore_ascii_case(&expected) {
+                return None;
+            }
+            pos += c.len_utf8();
+        }
+    }
+    Some(pos)
+}
+
+/// Split the part of a hand-authored line after `keyword <sep>` into
+/// fields. With `bare_colons` off, a separator is a colon padded by
+/// separator whitespace on at least one side (`\t:\t`, ` :`, `: `) —
+/// a bare colon inside the payload (`12:30`, `https://…`, a label
+/// `a:b`) stays verbatim, and the escaped ` :: ` spelling is never
+/// a separator. With `bare_colons` on, every colon separates; that
+/// form is only tried after the padded form fails to build, so a
+/// payload colon is only ever split when the line could not load
+/// any other way (`Mouse:1:2:Click`).
+fn split_flexible_rest(rest: &str, bare_colons: bool) -> Vec<&str> {
+    if bare_colons {
+        return rest.split(':').collect();
+    }
+    let mut fields = Vec::new();
+    let mut field_start = 0;
+    let mut i = 0;
+    while i < rest.len() {
+        let c = rest[i..].chars().next().unwrap();
+        if is_separator_whitespace(c) {
+            // Whitespace run, then a colon that is not half of the
+            // escaped ` :: ` spelling: `ws+ : ws*` separates.
+            let mut j = i;
+            while j < rest.len() {
+                let w = rest[j..].chars().next().unwrap();
+                if !is_separator_whitespace(w) {
+                    break;
+                }
+                j += w.len_utf8();
+            }
+            if rest[j..].starts_with(':') && !rest[j + 1..].starts_with(':') {
+                let mut k = j + 1;
+                while k < rest.len() {
+                    let w = rest[k..].chars().next().unwrap();
+                    if !is_separator_whitespace(w) {
+                        break;
+                    }
+                    k += w.len_utf8();
+                }
+                fields.push(&rest[field_start..i]);
+                field_start = k;
+                i = k;
+                continue;
+            }
+            i = j;
+            continue;
+        }
+        if c == ':' && !rest[..i].ends_with(':') {
+            // `: ws+` separates, unless the whitespace leads into
+            // another colon (the escaped/empty-field spelling).
+            let mut k = i + 1;
+            while k < rest.len() {
+                let w = rest[k..].chars().next().unwrap();
+                if !is_separator_whitespace(w) {
+                    break;
+                }
+                k += w.len_utf8();
+            }
+            if k > i + 1 && !rest[k..].starts_with(':') {
+                fields.push(&rest[field_start..i]);
+                field_start = k;
+                i = k;
+                continue;
+            }
+        }
+        i += c.len_utf8();
+    }
+    fields.push(&rest[field_start..]);
+    fields
+}
+
+/// A hand-authored field line whose separators are not the
+/// canonical `" : "`: the keyword (ASCII case/padding tolerant,
+/// longest match wins so `WAIT FOR PROCESS` beats `WAIT FOR`),
+/// then `ws* : ws*` — including the bare `GOTO:top` form — then
+/// the remaining fields per [`split_flexible_rest`]. A trailing
+/// `ws+ :` is the sacrificial separator the canonical trailing
+/// strip consumes, so it is dropped here too. Returns the factory
+/// index, canonical keyword and fields (`fields[0]` canonical), or
+/// `None` when no known keyword starts the line — unknown lines
+/// still skip. Only consulted when the canonical split matched
+/// nothing or failed to build, so canonical payloads are never
+/// reinterpreted.
+fn flexible_fields<'a>(
+    text: &'a str,
+    factories: &[Box<dyn CommandParser>],
+    bare_colons: bool,
+) -> Option<(usize, &'static str, Vec<&'a str>)> {
+    let lead = text.trim_start();
+    // (factory, keyword, rest, whitespace before the colon)
+    let mut best: Option<(usize, &'static str, &'a str, bool)> = None;
+    for (factory, f) in factories.iter().enumerate() {
+        for &keyword in f.field_keywords() {
+            let Some(end) = keyword_prefix_end(lead, keyword) else {
+                continue;
+            };
+            let after = lead[end..].trim_start_matches(is_separator_whitespace);
+            let Some(rest) = after.strip_prefix(':') else {
+                continue;
+            };
+            // `DELAY :: 5` is the escaped-separator spelling, not a
+            // separator: it stays unknown instead of aborting.
+            if rest.starts_with(':') {
+                continue;
+            }
+            let rest = rest.trim_start_matches(is_separator_whitespace);
+            if best.is_none_or(|(_, k, _, _)| keyword.len() > k.len()) {
+                best = Some((factory, keyword, rest, after.len() != lead[end..].len()));
+            }
+        }
+    }
+    let (factory, keyword, mut rest, ws_before_colon) = best?;
+    // `GOTO :` is the canonical sacrificial form with its payload
+    // field missing — a parse error, not an empty label. Only the
+    // bare `GOTO:` spelling carries an empty payload.
+    if rest.is_empty() && ws_before_colon {
+        return None;
+    }
+    let trimmed = rest.trim_end_matches(is_separator_whitespace);
+    if let Some(before_colon) = trimmed.strip_suffix(':') {
+        if before_colon.ends_with(is_separator_whitespace) {
+            rest = before_colon.trim_end_matches(is_separator_whitespace);
+        }
+    }
+    let mut fields = vec![keyword];
+    fields.extend(split_flexible_rest(rest, bare_colons));
+    Some((factory, keyword, fields))
+}
+
+/// Build one field line through its factory, reading the
+/// `PLAY MACRO` inlining marker from the same fields first.
+fn build_fields(
+    factories: &[Box<dyn CommandParser>],
+    factory: usize,
+    keyword: &'static str,
+    fields: Vec<&str>,
+    ctx: &LineCtx<'_>,
+) -> Result<ParsedCommand, ParseError> {
+    let f = &factories[factory];
+    let play_macro_file = f.play_macro_filename(&fields);
+    let parsed = build_matched(&**f, MatchedLine::Fields { keyword, fields }, ctx)?;
+    Ok(ParsedCommand {
+        play_macro_file,
+        ..parsed
+    })
+}
+
+/// Rescue a line the canonical `" : "` split could not load (no
+/// keyword matched, or the build failed — e.g. a tab separator
+/// between later fields) by re-splitting it with the hand-authored
+/// separator spellings, padded form first and bare-colon form
+/// second. `already_tried` is the field list that just failed: an
+/// identical re-split is not retried, and the bare-colon form —
+/// which splits payload colons too — only runs when the padded
+/// form produced a genuinely different split and still failed
+/// (`padded_failed` when the caller already tried it), never to
+/// reinterpret a canonical line that errored for another reason.
+/// A canonical line's rescue must also reveal MORE fields than
+/// the canonical split found (`Mouse : 1\t: 2 : Click`): a
+/// same-count re-split only reinterprets payload (a spaces-only
+/// base64 field becoming empty), so its error stands. `None`
+/// when no spelling builds, so the caller keeps its original
+/// outcome (skip, or the original parse error).
+fn rescue_flexible(
+    text: &str,
+    factories: &[Box<dyn CommandParser>],
+    ctx: &LineCtx<'_>,
+    already_tried: &[&str],
+    padded_failed: bool,
+) -> Option<ParsedCommand> {
+    let mut bare_ok = padded_failed;
+    for bare_colons in [false, true] {
+        if bare_colons && !bare_ok {
+            break;
+        }
+        if let Some((factory, keyword, fields)) = flexible_fields(text, factories, bare_colons) {
+            if fields != already_tried
+                && (padded_failed || fields.len() > already_tried.len())
+            {
+                if let Ok(parsed) = build_fields(factories, factory, keyword, fields, ctx) {
+                    return Some(parsed);
+                }
+                bare_ok = true;
+            }
+        }
+    }
+    None
+}
+
 /// Port of `CreateFromCommandString`: bare keywords -> `LABEL`/`COMMENT`
 /// prefixes -> trailing-`" :"` strip -> `" : "` split -> `fields[0]` dispatch.
 /// Returns `Ok(None)` for unknown commands (the specified `default: return null`).
@@ -499,22 +764,43 @@ fn command_from_string(
     // `fields[0]` verbatim) sees the canonical keyword in both
     // places, payload fields verbatim.
     let keyword_candidate = fields[0].trim();
-    for f in factories {
+    for (factory, f) in factories.iter().enumerate() {
         if let Some(&keyword) = f
             .field_keywords()
             .iter()
             .find(|&&keyword| keyword_matches(keyword_candidate, keyword))
         {
             fields[0] = keyword;
-            // PLAY MACRO marker must be read before `fields` moves into the match.
-            let play_macro_file = f.play_macro_filename(&fields);
-            let matched = MatchedLine::Fields { keyword, fields };
-            let parsed = build_matched(&**f, matched, ctx)?;
-            return Ok(Some(ParsedCommand {
-                play_macro_file,
-                ..parsed
-            }));
+            let tried = fields.clone();
+            return match build_fields(factories, factory, keyword, fields, ctx) {
+                Ok(parsed) => Ok(Some(parsed)),
+                // A hand-authored separator between later fields
+                // (`Mouse : 1\t:\t2 : Click`) leaves the canonical
+                // fields unbuildable and used to abort the whole
+                // file; rescue it if a flexible re-split builds,
+                // otherwise keep the original error.
+                Err(e) => match rescue_flexible(text, factories, ctx, &tried, false) {
+                    Some(parsed) => Ok(Some(parsed)),
+                    None => Err(e),
+                },
+            };
         }
+    }
+    // No canonical keyword matched: a hand-authored separator
+    // spelling (`GOTO:top`, `GOTO\t:\ttop`, NBSP padding) used to
+    // drop the whole command silently. Rescue it when a known
+    // keyword starts the line; unknown lines still skip, and a
+    // known keyword with malformed fields still errors (the
+    // padded-form build error, as the canonical path would).
+    if let Some((factory, keyword, fields)) = flexible_fields(text, factories, false) {
+        let tried = fields.clone();
+        return match build_fields(factories, factory, keyword, fields, ctx) {
+            Ok(parsed) => Ok(Some(parsed)),
+            Err(e) => match rescue_flexible(text, factories, ctx, &tried, true) {
+                Some(parsed) => Ok(Some(parsed)),
+                None => Err(e),
+            },
+        };
     }
     Ok(None)
 }
@@ -550,6 +836,33 @@ fn parse_raw_line(
         // (`100 : delay` is consumed like `100 : DELAY`, not an
         // abort on the field-less DELAY parser).
         if keyword_matches(rest.trim(), "DELAY") {
+            return Ok(out);
+        }
+    } else if let Some((end, ms)) = flexible_delay_prefix(text) {
+        // Hand-authored delay prefix (`100:GOTO:top`): keep it
+        // only when the remainder is a real command (or the
+        // consumed `DELAY`); an unknown remainder falls through
+        // to the whole-line parse below, which skips the line
+        // without inventing a delay. A malformed known command
+        // errors, as it does after a canonical prefix.
+        let rest = &text[end..];
+        if keyword_matches(rest.trim(), "DELAY") {
+            if ms > 0 {
+                out.push(ParsedCommand {
+                    command: build_delay(ms, factories, ctx)?,
+                    play_macro_file: None,
+                });
+            }
+            return Ok(out);
+        }
+        if let Some(parsed) = command_from_string(rest, factories, ctx)? {
+            if ms > 0 {
+                out.push(ParsedCommand {
+                    command: build_delay(ms, factories, ctx)?,
+                    play_macro_file: None,
+                });
+            }
+            out.push(parsed);
             return Ok(out);
         }
     }
@@ -1848,10 +2161,16 @@ mod tests {
     fn goto_is_not_a_prefix_match() {
         let log = new_log();
         let f = std_factories(&log);
-        // `GOTO:no_space` has no `" : "` separator -> single unknown field.
-        let cmds = parse_commands_with("GOTO:no_space\nGOTO : ok\n", &f).unwrap();
-        assert_eq!(cmds.len(), 1);
-        assert_eq!(dump(&log), vec!["fields:GOTO:GOTO|ok"]);
+        // `GOTO:no_space` is not a LABEL-style prefix match (the
+        // payload is not eaten into) — the bare colon is the field
+        // separator, so the label survives whole. A keyword glued
+        // to more letters (`GOTOX:`) still matches nothing.
+        let cmds = parse_commands_with("GOTO:no_space\nGOTO : ok\nGOTOX:no\n", &f).unwrap();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            dump(&log),
+            vec!["fields:GOTO:GOTO|no_space", "fields:GOTO:GOTO|ok"]
+        );
     }
 
     // -- errors -------------------------------------------------------------

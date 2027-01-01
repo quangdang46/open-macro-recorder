@@ -1998,6 +1998,7 @@ mod tests {
             "0",
             "-0",
             "KeyCode0",
+            "keycode0",
             "KeyCode-0",
             "KeyCode+0",
             "KeyCode00",
@@ -2020,13 +2021,11 @@ mod tests {
             );
             assert_eq!(a.settings.pause_play_key, 0, "--pausekey {spelling:?}");
         }
-        // A typo still bails instead of silently unbinding — the
-        // `KeyCode` escape stays case-sensitive — and the error
-        // names the flag that was actually typed.
+        // A typo still bails instead of silently unbinding, and
+        // the error names the flag that was actually typed.
         for (flag, bad) in [
             ("--abortkey", "Bogus"),
             ("--pausekey", "Bogus"),
-            ("--abortkey", "keycode0"),
             ("--abortkey", "KeyCode"),
             ("--abortkey", "KeyCode5x"),
         ] {

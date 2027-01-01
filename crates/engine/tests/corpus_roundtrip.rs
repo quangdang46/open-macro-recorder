@@ -433,11 +433,13 @@ fn documented_serialization_normalizations() {
 
     // `10-labels-goto.mcr`: `LABEL`/`COMMENT` are StartsWith+Substring
     // prefix matches — the boundary characters are eaten — while
-    // `GOTO :no_space...` lacks the `" : "` separator and parses to nothing.
+    // `GOTO :no_space...` is a field line whose separator merely
+    // lacks the trailing space, so it loads as a GOTO to
+    // `no_space_after_keyword` (it used to parse to nothing and a
+    // save baked the loss in).
     // `LABEL :no_space...` (space before the colon) -> Substring(8) lands
     // on 'o' -> label `o_space_after_keyword`; `COMMENT:no_space...` ->
     // Substring(10) lands on '_' -> comment text `_space_after_keyword`.
-    // `GOTO :no_space...` has no `" : "` separator and parses to nothing.
     let cmds = parse_fixture("10-labels-goto.mcr");
     let labels: Vec<String> = cmds
         .iter()
@@ -464,7 +466,7 @@ fn documented_serialization_normalizations() {
         comments.contains(&"_space_after_keyword".to_string()),
         "{comments:?}"
     );
-    // Only the three well-formed GOTO lines survived.
+    // All four GOTO lines survived, including the separator variant.
     let gotos: Vec<String> = cmds
         .iter()
         .filter(|c| c.lock().unwrap().command_name() == "GOTO")
@@ -475,7 +477,8 @@ fn documented_serialization_normalizations() {
         vec![
             "start".to_string(),
             "done".to_string(),
-            "loop_begin".to_string()
+            "loop_begin".to_string(),
+            "no_space_after_keyword".to_string()
         ]
     );
 
@@ -546,7 +549,7 @@ fn every_fixture_command_count_is_pinned() {
         ("07-windows-processes.mcr", 19),
         ("08-wait-for-user.mcr", 6),
         ("09-control-flow.mcr", 33),
-        ("10-labels-goto.mcr", 15),
+        ("10-labels-goto.mcr", 16),
         ("11-pixel-screen.mcr", 8),
         ("12-image-screen.mcr", 5),
         ("13-run-csharp.mcr", 3),
@@ -618,8 +621,8 @@ fn every_fixture_command_count_is_pinned() {
         ("37-realworld-login-form.mcr", 29),
         ("37-realworld-notepad-note.mcr", 33),
         ("38-case-keywords.mcr", 24),
-        ("39-label-comment-collisions.mcr", 8),
-        ("40-bare-keyword-suffixes.mcr", 10),
+        ("39-label-comment-collisions.mcr", 9),
+        ("40-bare-keyword-suffixes.mcr", 11),
         ("41-repeat-minimal.mcr", 17),
         ("42-empty-middle-payloads.mcr", 17),
         ("43-wait-for-user-flags.mcr", 5),

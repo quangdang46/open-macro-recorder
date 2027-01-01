@@ -148,8 +148,9 @@ removed 2026-11-29.
   `LABEL:no_space` / `COMMENT:no_space` still parse (the char at the
   substring boundary is eaten — e.g. `LABEL :x` -> label `x`,
   `LABEL:x` -> label loses its first character). `GOTO` is **not** a
-  prefix match: `GOTO:no_space` contains no `" : "` separator so it parses
-  to null; only `GOTO : name` works.
+  prefix match, but its field separator tolerates hand-authored
+  spellings: `GOTO:no_space` / `GOTO :no_space` load as a GOTO to
+  `no_space` instead of parsing to null.
 - `COMMENT` text is NOT unescaped (`{#crlf#}`/` :: ` stay literal).
 
 ### `11-pixel-screen.mcr` — pixel commands
@@ -309,8 +310,8 @@ count is now derived from the directory rather than hardcoded).
 | `36-field-edge-*` | Empty-middle, numeric, trailing, and value edge fields across commands. |
 | `37-realworld-*` | Realistic end-to-end macro flows (daily report, file backup, game macro, login form, notepad note). |
 | `38-case-keywords` | Keyword case sweep — lowercase/mixed-case keyword variants parse to the canonical commands (24 commands; only `wait for cursor : 1`, a bare keyword with fields, is skipped). |
-| `39-label-comment-collisions` | `LABEL`/`COMMENT` `StartsWith` prefix collisions (`LABELS`/`LABELED`/`COMMENTED`/`COMMENTS`, missing-separator `LABEL:`) and lowercase `label`/`comment` parsing as `LABEL`/`COMMENT`. |
-| `40-bare-keyword-suffixes` | Bare keywords with ` :` suffixes/colons parse to nothing (bare match precedes the `" :"` strip); valid bare and field forms alongside. |
+| `39-label-comment-collisions` | `LABEL`/`COMMENT` `StartsWith` prefix collisions (`LABELS`/`LABELED`/`COMMENTED`/`COMMENTS`, missing-separator `LABEL:`), lowercase `label`/`comment` parsing as `LABEL`/`COMMENT`, and `GOTO:ok` loading via the hand-authored separator spelling. |
+| `40-bare-keyword-suffixes` | Bare keywords with ` :` suffixes/colons parse to nothing (bare match precedes the `" :"` strip); valid bare and field forms alongside, including `TYPE TEXT:x` via the hand-authored separator spelling. |
 | `41-repeat-minimal` | `REPEAT` short field forms — prompt/clipboard flags zero the count in the setters; `IF ITERATION EQUALS` mod-flag field. |
 | `42-empty-middle-payloads` | `X :  : y` empty-middle fields store `""` across file/window/clipboard/flow commands (`SHUTDOWN` excluded — empty int field is a parse error). |
 | `43-wait-for-user-flags` | `WAIT FOR USER` non-`"1"` `anything` values (`yes`/`true`/empty/`0`) fall through to key/modifier parsing; timeout `-1` is `Math.Abs`'d at parse. |
