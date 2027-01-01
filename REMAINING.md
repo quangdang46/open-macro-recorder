@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  37581754, targeted green `-j1` flock on merged head:
+  engine guard_rejects_fifo 1/0, app compile_parent_dir_sync
+  1/0, ui schedule_calendar 4/0 Xvfb serial; both
+  fail-first): remaining lock/directory opens
+  (single_instance heal/flock/lock-file fallbacks, compile
+  parent-dir sync + CompileLanding, scheduler/mimeapps
+  parent flock, config-dir heal/tighten) were plain
+  blocking opens a FIFO swap could park forever (compile
+  sync after the rename landed); all now open
+  `O_NONBLOCK` (directories also `O_DIRECTORY`) and fail
+  fast into existing best-effort handling. Schedule
+  dialog's first-run date picker toggled its calendar on
+  F4/Alt+Down with any modifiers, swallowing Alt+F4
+  instead of letting it close the dialog; exact chords
+  only now (bare F4 / Alt+Down), mirroring the combo.
+  Residuals: app O_NONBLOCK constants lack mips/sparc
+  Linux exceptions (consistent with neighbouring code),
+  real Alt+F4 close + AT/Wayland/Windows/macOS DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   5b8010c2, targeted green `-j1` flock on merged head:
   engine fifo 11/0, ui exception_copy_details 2/0
   Xvfb; both fail-first): directory opens on the
