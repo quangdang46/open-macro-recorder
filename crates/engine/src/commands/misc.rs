@@ -2265,17 +2265,25 @@ mod tests {
             // Re-saving the reloaded command is a fixed point.
             assert_eq!(cmds[0].lock().unwrap().to_line(), line, "text {text:?}");
         }
-        // Lines written before the sacrificial suffix existed load
-        // exactly as they did: the strip still eats one trailing
-        // " :", and a lone ":" line still produces no command.
+        // A line written before the sacrificial suffix existed
+        // still has one trailing " :" eaten by the strip. The
+        // lone-":" line that spelling produced used to vanish
+        // entirely; the hand-authored-separator rescue now loads
+        // it as the ":" message it always spelled (recovering
+        // macros saved by older writers) and re-saves it in the
+        // canonical sacrificial form, a fixed point.
         let cmds = crate::mcr::parse_commands("MESSAGE BOX : abc :").unwrap();
         assert_eq!(
             cmds[0].lock().unwrap().describe(),
             vec!["MESSAGE BOX".to_string(), "abc".to_string()]
         );
-        assert!(crate::mcr::parse_commands("MESSAGE BOX : :")
-            .unwrap()
-            .is_empty());
+        let cmds = crate::mcr::parse_commands("MESSAGE BOX : :").unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(
+            cmds[0].lock().unwrap().describe(),
+            vec!["MESSAGE BOX".to_string(), ":".to_string()]
+        );
+        assert_eq!(cmds[0].lock().unwrap().to_line(), "MESSAGE BOX : : :");
     }
 
     #[test]
