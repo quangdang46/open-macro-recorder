@@ -32,7 +32,7 @@ use crate::commands_wait::{
 };
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{
-    culture_contains, culture_starts_with, keycode_tail, vk_by_key_name, ClipboardCompareType,
+    culture_starts_with, keycode_escape_tail, vk_by_key_name, ClipboardCompareType,
     CoordinatesMode, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
 };
 
@@ -57,12 +57,12 @@ fn joined_tail(fields: &[&str]) -> Result<String, String> {
 /// `int.Parse(key.Substring(7))` — contains-check anywhere, unconditional
 /// 7-char skip, `int.Parse` allows surrounding whitespace and throws on
 /// malformed/overflow input. Otherwise the key-name table, unknown → 0.
+/// Recognition goes through [`keycode_escape_tail`], the lookup's own
+/// escape check, so the hand-authored spellings every other entry
+/// point accepts (ASCII case, leading padding) load here too instead
+/// of degrading to key 0 or aborting the file.
 fn key_code_strict(key: &str) -> Result<i32, String> {
-    // `IndexOf("KeyCode")` is culture-sensitive: collation-ignorable
-    // chars are skipped (`Key\u{AD}Code5` hits) and U+212A == 'K'.
-    if culture_contains(key, "KeyCode") {
-        // `key.Substring(7)` counts UTF-16 code units.
-        let tail = keycode_tail(key);
+    if let Some(tail) = keycode_escape_tail(key) {
         return parse_integer(&tail)
             .map(|v| v as i32)
             .ok_or_else(|| format!("invalid key code `{key}`"));
@@ -1181,9 +1181,11 @@ mod tests {
         // Unknown names fall through to the key-name table (unknown -> 0).
         assert_eq!(key_code_strict("Bogus"), Ok(0));
         assert_eq!(key_code_strict("Return"), Ok(13));
-        // Case-SENSITIVE contains: lowercase "keycode" never matches.
-        assert_eq!(key_code_strict("keycode5"), Ok(0));
-        assert_eq!(key_code_strict("KEYCODE5"), Ok(0));
+        // The escape word tolerates ASCII case and leading padding
+        // like every other key name (it used to degrade to key 0).
+        assert_eq!(key_code_strict("keycode5"), Ok(5));
+        assert_eq!(key_code_strict("KEYCODE5"), Ok(5));
+        assert_eq!(key_code_strict(" KeyCode5"), Ok(5));
     }
 
     #[test]
@@ -1302,6 +1304,98 @@ mod tests {
         // U+212A KELVIN SIGN compares equal to 'K' — the contains hits
         // and Substring(7) lands exactly on the digit.
         assert_eq!(key_code_strict("\u{212A}eyCode5"), Ok(5));
+    }
+
+    #[test]
+    fn hand_authored_separator_spellings_and_keycode_case_round_trip() {
+        // Hand-authored separator spellings — no space around the
+        // colon (`GOTO:top`), or tab/NBSP instead of the canonical
+        // spaces — used to match no keyword at all, so the whole
+        // command was silently dropped on load and a save baked
+        // the loss in; a tab separator between later fields made
+        // the build fail and aborted the whole file instead. The
+        // lowercase `keycode<n>` escape likewise degraded to key
+        // 0 ("none") while every other key name tolerates case.
+        // All of these must load as the intended command and
+        // re-save in the canonical spelling (a fixed point),
+        // while payload colons stay verbatim and unknown lines
+        // still skip.
+        let round_trip = |line: &str| -> String {
+            let cmds = crate::mcr::parse_commands(line)
+                .unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let saved = cmds[0].lock().unwrap().to_line();
+            let cmds = crate::mcr::parse_commands(&saved).unwrap();
+            assert_eq!(cmds[0].lock().unwrap().to_line(), saved, "`{saved}`");
+            saved
+        };
+        for line in [
+            "GOTO:top",
+            "GOTO: top",
+            "GOTO :top",
+            "GOTO\t:\ttop",
+            "GOTO\u{A0}:\u{A0}top",
+            "GOTO :\ttop",
+            "goto:top",
+        ] {
+            assert_eq!(round_trip(line), "GOTO : top", "`{line}`");
+        }
+        // Later-field separators get the same tolerance, including
+        // the fully bare-colon form.
+        assert_eq!(
+            round_trip("Mouse:1:2:Click"),
+            "Mouse : 1 : 2 : Click : 0 : 0 : 0"
+        );
+        assert_eq!(
+            round_trip("Mouse : 1\t:\t2 : Click"),
+            "Mouse : 1 : 2 : Click : 0 : 0 : 0"
+        );
+        assert_eq!(round_trip("DELAY:500"), "DELAY : 500");
+        // The delay prefix tolerates the same spellings.
+        let cmds = crate::mcr::parse_commands("100:GOTO:top").unwrap();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].lock().unwrap().to_line(), "DELAY : 100");
+        assert_eq!(cmds[1].lock().unwrap().to_line(), "GOTO : top");
+        // Payload colons are verbatim: a bare colon after the
+        // keyword is the separator, later colons are payload.
+        assert_eq!(
+            round_trip("TYPE TEXT:meet at 12:30"),
+            "TYPE TEXT : meet at 12:30"
+        );
+        assert_eq!(
+            round_trip("OPEN WEBSITE:https://example.com/a:b"),
+            "OPEN WEBSITE : https://example.com/a:b"
+        );
+        assert_eq!(round_trip("GOTO:a:b"), "GOTO : a:b");
+        // `keycode<n>` in any ASCII case (and padded like every
+        // other key name) is the same escape; saving writes the
+        // canonical spelling.
+        for line in [
+            "Keyboard : keycode186 : KeyPress",
+            "Keyboard : KEYCODE186 : KeyPress",
+            "Keyboard : Keycode186 : KeyPress",
+            "Keyboard :  KeyCode186 : KeyPress",
+            "Keyboard:keycode186:KeyPress",
+        ] {
+            assert_eq!(
+                round_trip(line),
+                "Keyboard : KeyCode186 : KeyPress",
+                "`{line}`"
+            );
+        }
+        assert_eq!(key_code_strict("keycode5"), Ok(5));
+        assert_eq!(key_code_strict("KEYCODE0"), Ok(0));
+        // Unknown commands still skip, and the bare-keyword
+        // quirk is unchanged: `ENDIF:` is not an ENDIF.
+        let cmds = crate::mcr::parse_commands("ENDIF:\nNOTACOMMAND:x\nGOTOX:top\n").unwrap();
+        assert!(cmds.is_empty());
+        // A genuinely malformed field still errors instead of
+        // being rescued into a different command.
+        assert!(crate::mcr::parse_commands("Mouse:1:2").is_err());
+        assert!(crate::mcr::parse_commands("Keyboard : keycode5x : KeyPress").is_err());
+        // The canonical sacrificial form with its payload missing
+        // is still an error, not an empty label.
+        assert!(crate::mcr::parse_commands("GOTO :").is_err());
     }
 
     #[test]
@@ -1937,7 +2031,7 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(key_code_strict("keycode65"), Ok(0));
+        assert_eq!(key_code_strict("keycode65"), Ok(65));
     }
 
     #[test]

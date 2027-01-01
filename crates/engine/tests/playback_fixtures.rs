@@ -1742,8 +1742,9 @@ fn case_keywords_fixture_parses_canonically() {
 /// `COMMENTS` hit the specified `StartsWith("LABEL")`/`StartsWith("COMMENT")`
 /// prefixes (payloads keep the suffix, e.g: label `S : spaced`),
 /// `LABEL:no_sep_more` parses via the same prefix, lowercase
-/// `label`/`comment` parse as LABEL/COMMENT, `GOTO:ok` produces
-/// nothing (no separator). LABEL/COMMENT are
+/// `label`/`comment` parse as LABEL/COMMENT, and `GOTO:ok` loads
+/// via the hand-authored separator spelling (its target label
+/// does not exist, so playback warns and moves on). LABEL/COMMENT are
 /// no-ops, so the file is just DELAY + markers -> clean finish.
 #[test]
 fn label_comment_collisions_fixture_plays_to_completion() {
@@ -1761,10 +1762,11 @@ fn label_comment_collisions_fixture_plays_to_completion() {
 /// ` :` / `:x` suffixes parse to NOTHING (the bare match precedes the
 /// trailing-`" :"` strip and none are field keywords), while the bare
 /// `BREAKPOINT`/`PASTE`/`EXIT LOOP`/`PAUSE PLAYBACK`/`ENDREPEAT`/
-/// `CLEAR CLIPBOARD`/`ENDIF`/`ELSE` lines and `TYPE TEXT : ok` /
-/// `WAIT FOR CURSOR` do parse. BREAKPOINT is first -> playback stops
-/// before PASTE/EXIT LOOP can run (EXIT LOOP outside a REPEAT would
-/// panic into the catch-all anyway).
+/// `CLEAR CLIPBOARD`/`ENDIF`/`ELSE` lines, `TYPE TEXT:x` (the
+/// hand-authored separator spelling), `TYPE TEXT : ok` and
+/// `WAIT FOR CURSOR` do parse. `TYPE TEXT:x` runs first, then
+/// BREAKPOINT stops playback before PASTE/EXIT LOOP can run (EXIT
+/// LOOP outside a REPEAT would panic into the catch-all anyway).
 #[test]
 fn bare_keyword_suffixes_fixture_plays_to_completion() {
     let f = play_fixture("40-bare-keyword-suffixes.mcr");
@@ -1774,9 +1776,13 @@ fn bare_keyword_suffixes_fixture_plays_to_completion() {
     );
     assert_eq!(finished_count(&f.events), 1);
     assert!(f.rig.has_call("stop_playback"), "BREAKPOINT ran");
-    assert!(
-        !f.rig.has_call("clipboard_clear"),
-        "CLEAR CLIPBOARD follows BREAKPOINT — must not run"
+    // The one clear is TYPE TEXT:x's paste-restore before the
+    // BREAKPOINT; CLEAR CLIPBOARD (and TYPE TEXT : ok) follow the
+    // BREAKPOINT and must not add another.
+    assert_eq!(
+        f.rig.call_count("clipboard_clear"),
+        1,
+        "only TYPE TEXT:x's paste-restore may clear the clipboard"
     );
 }
 

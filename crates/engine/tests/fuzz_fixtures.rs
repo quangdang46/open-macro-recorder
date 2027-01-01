@@ -170,7 +170,9 @@ fn fuzz70_culture_ignorable_per_line() {
             // "Click\u{a0}:" has no trailing " : " strip; event name
             // "Click\u{a0}:" is unknown -> default LeftButtonDown.
             Outcome::Ok(&["Mouse : 1 : 2 : LeftButtonDown : 0 : 0 : 0"]),
-            Outcome::Skip, // DELAY\u{a0}:\u{a0}5 — NBSP is not " : "
+            // DELAY\u{a0}:\u{a0}5 — NBSP is not " : ", but the
+            // hand-authored separator spelling loads it.
+            Outcome::Ok(&["DELAY : 5"]),
             // Key\u{ad}Code5 — IndexOf("KeyCode") ignores the soft hyphen
             // -> Substring(7) = "e5" -> int.Parse fails -> ABORT (line 8).
             Outcome::Err,
@@ -774,11 +776,14 @@ fn fuzz78_separators_per_line() {
         "78-fuzz-separators.mcr",
         &[
             Outcome::Ok(&["DELAY : 5"]), // "DELAY  :  5" keyword padding
-            Outcome::Skip,               // "DELAY\t:\t5" tabs
-            Outcome::Skip,               // "DELAY :5"
-            Outcome::Skip,               // "DELAY: 5"
-            Outcome::Skip,               // "DELAY :: 5"
-            Outcome::Skip,               // "DELAY\u{a0}:\u{a0}5" NBSP
+            // Hand-authored separator spellings load instead of
+            // dropping the command: tabs, missing space on either
+            // side of the colon, NBSP padding.
+            Outcome::Ok(&["DELAY : 5"]), // "DELAY\t:\t5" tabs
+            Outcome::Ok(&["DELAY : 5"]), // "DELAY :5"
+            Outcome::Ok(&["DELAY : 5"]), // "DELAY: 5"
+            Outcome::Skip,               // "DELAY :: 5" escaped separator
+            Outcome::Ok(&["DELAY : 5"]), // "DELAY\u{a0}:\u{a0}5" NBSP
             Outcome::Skip,               // "DELAY：：5" fullwidth colon
             Outcome::Err,                // "GOTO :" -> strip -> bare GOTO
             Outcome::Ok(&["GOTO : "]),   // "GOTO : " -> empty label ""

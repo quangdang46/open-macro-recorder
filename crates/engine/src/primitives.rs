@@ -1045,18 +1045,40 @@ pub(crate) fn keycode_tail(key: &str) -> String {
 }
 
 /// The tail [`vk_by_key_name`] would parse for the `KeyCode<n>`
-/// escape, or `None` when the culture-sensitive `IndexOf("KeyCode")`
-/// check misses. Callers that must tell a recognised `KeyCode0`
-/// (VK 0) apart from an unknown name (also VK 0) use this instead
-/// of a verbatim `strip_prefix("KeyCode")`, so their recognition
-/// matches the lookup exactly: `"\u{212A}eyCode0"` (Kelvin sign for
-/// `K`, one UTF-16 unit) is recognised, while a collation-ignorable
+/// escape, or `None` when the escape is not recognised. Callers
+/// that must tell a recognised `KeyCode0` (VK 0) apart from an
+/// unknown name (also VK 0) use this instead of a verbatim
+/// `strip_prefix("KeyCode")`, so their recognition matches the
+/// lookup exactly: `"\u{212A}eyCode0"` (Kelvin sign for `K`, one
+/// UTF-16 unit) is recognised, while a collation-ignorable
 /// inserted in the prefix (`"Key\u{AD}Code0"`) shifts the blind
 /// 7-unit slice onto `"e0"` and is not — the same rejection an
 /// ignorable inside an ordinary name (`"Ent\u{AD}er"`) gets, and
 /// the strict `.mcr` path errors on that spelling too.
+///
+/// Leading padding is trimmed first, like every other key name
+/// (`" enter "`): a hand-authored `Keyboard :  KeyCode186 : …`
+/// (extra space after the separator) used to shift the blind
+/// 7-unit slice onto `"e186"` and abort the whole file. The
+/// escape word itself is ASCII-case-insensitive as a prefix
+/// (`keycode186`, `KEYCODE186`), again like every other key
+/// name — it used to degrade silently to key 0 ("none") and
+/// re-save with the intent destroyed. An embedded spelling
+/// (`xxkeycode5`) is still not the escape.
 pub fn keycode_escape_tail(key: &str) -> Option<String> {
-    culture_contains(key, "KeyCode").then(|| keycode_tail(key))
+    let key = key.trim_start();
+    if culture_contains(key, "KeyCode") {
+        return Some(keycode_tail(key));
+    }
+    // ASCII-case-insensitive prefix: the first 7 bytes spell
+    // `keycode` in some case.
+    if key
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case("keycode"))
+    {
+        return Some(key[7..].to_string());
+    }
+    None
 }
 
 /// Whether `key` is the recognised unbound spelling: `"none"` (the
@@ -1093,7 +1115,8 @@ pub fn is_unbound_key_name(key: &str) -> bool {
 /// resolve here too, so every entry point (`.mcr` lines, the edit
 /// dialog, `--abortkey`/`--pausekey`) accepts the same names; saving
 /// and display keep the canonical table spelling.
-/// The `KeyCode<n>` escape keeps its exact, case-sensitive semantics.
+/// The `KeyCode<n>` escape tolerates ASCII case and leading
+/// padding like the names (see [`keycode_escape_tail`]).
 /// Unknown names return 0.
 pub fn vk_by_key_name(key: &str) -> i32 {
     // `GetCodeByKey`: `key.IndexOf("KeyCode") > -1` (ANY position, not
@@ -1263,8 +1286,8 @@ pub fn vk_by_key_name(key: &str) -> i32 {
     // Displayed-name aliases and case variants: scan both name
     // tables (the serializer's and the hotkey surfaces') for an
     // ASCII-case-insensitive match. `KeyCode<n>` renderings are
-    // excluded so the escape above stays case-sensitive
-    // (`keycode5` is still unknown), and the two aliases neither
+    // excluded so only the escape above resolves them, and the
+    // two aliases neither
     // table carries (`Enter`, `Prior`) are checked explicitly.
     if key.eq_ignore_ascii_case("Enter") {
         return 13;
@@ -1703,16 +1726,18 @@ mod tests {
         assert_eq!(vk_by_key_name("Print"), 42);
         assert_eq!(vk_by_key_name("PrintScreen"), 44);
         assert_eq!(vk_by_key_name("Menu"), 18);
-        // Padding and ASCII case variants of known names resolve;
-        // unknown names and the case-sensitive KeyCode escape do
-        // not.
+        // Padding and ASCII case variants of known names resolve,
+        // and so does the KeyCode escape in any case; unknown
+        // names do not.
         assert_eq!(vk_by_key_name(" enter "), 13);
         assert_eq!(vk_by_key_name("f5"), 116);
         assert_eq!(vk_by_key_name("a"), 65);
         assert_eq!(vk_by_key_name("prior"), 33);
         assert_eq!(vk_by_key_name("Bogus"), 0);
         assert_eq!(vk_by_key_name(""), 0);
-        assert_eq!(vk_by_key_name("keycode5"), 0);
+        assert_eq!(vk_by_key_name("keycode5"), 5);
+        assert_eq!(vk_by_key_name("KEYCODE5"), 5);
+        assert_eq!(vk_by_key_name(" KeyCode5"), 5);
         assert_eq!(vk_by_key_name("KeyCode5"), 5);
     }
 
