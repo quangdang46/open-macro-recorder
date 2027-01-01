@@ -265,11 +265,17 @@ fn default_command(action_id: &str) -> Option<SharedCommand> {
         // from a file) let an untouched OK on a fresh insert
         // silently create that no-op value.
         "IncrementClpbrdCommand" => shared(IncrementClipboardCommand { value: 1 }),
+        // Prefill EMPTY mode, not Equals with blank text: the
+        // dialog rejects blank compared text outside EMPTY mode,
+        // but its stored-empty preservation (for an empty text
+        // loaded from a file in another mode) let an untouched
+        // OK on a fresh insert silently create that blank-Equals
+        // combination.
         "IfClipboardCommand" => shared(IfClipboardCommand {
             compared_text: String::new(),
             contains: false,
             not_equals: false,
-            compare_type: ClipboardCompareType::Equals,
+            compare_type: ClipboardCompareType::Empty,
         }),
         "PasteCommand" => shared(PasteCommand),
         "TypeTextCommand" => shared(TypeTextCommand {
@@ -7816,6 +7822,38 @@ mod tests {
             cmd.lock().unwrap().edit_dialog_fields(),
             Some(EditDialogFields::MoveWindow(ref f))
                 if f.state == 0 && f.rect == Rect::new(0, 0, 800, 600)
+        ));
+        state.cancel_dialog();
+    }
+
+    #[test]
+    fn fresh_if_clipboard_insert_prefills_empty_mode() {
+        // The dialog rejects blank compared text outside EMPTY
+        // mode ("Enter a valid text please"), and a stored empty
+        // text in another mode loaded from a file is kept on an
+        // untouched OK so editing such a command is not wedged.
+        // A FRESH insert used to prefill that same empty text in
+        // Equals mode, so the stored-empty preservation let an
+        // untouched OK silently create the exact blank-Equals
+        // combination the validation refuses when typed or
+        // switched into. Fresh inserts prefill EMPTY mode (the
+        // mode whose blank text is valid) instead; a stored
+        // empty Equals/Contains still survives an untouched OK.
+        let mut state = AppState::new();
+        let outcome = state.insert_command("IfClipboardCommand");
+        assert!(matches!(outcome, MenuOutcome::ShowEditDialog { .. }));
+        let cmd = state.collection().commands()[0].clone();
+        let draft = crate::dialogs_edit4::IfClipDraft::load(&*cmd.lock().unwrap()).unwrap();
+        assert_eq!(draft.clipboard_text, "");
+        assert_eq!(draft.compare_mode, 3);
+        draft.commit(&cmd).unwrap();
+        assert!(matches!(
+            cmd.lock().unwrap().edit_dialog_fields(),
+            Some(EditDialogFields::IfClip(ref f))
+                if f.compared_text.is_empty()
+                    && f.compare_type == ClipboardCompareType::Empty
+                    && !f.contains
+                    && !f.not_equals
         ));
         state.cancel_dialog();
     }
