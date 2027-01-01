@@ -276,6 +276,33 @@ fn substring1(s: &str) -> Result<String, String> {
     mcr::substring_utf16(s, 1).ok_or_else(|| "Substring(1) out of range".to_string())
 }
 
+/// A hand-authored coordinate prefix: optional leading padding, then
+/// one of `prefixes` in either ASCII case, returning the lowercased
+/// prefix letter and the coordinate text after it. Only consulted
+/// when the exact canonical spelling did not match, so canonical
+/// lines keep their established reading byte-for-byte; a lowercase
+/// or padded spelling (`r10`, ` R10`) previously aborted the whole
+/// file load as a malformed integer, while every neighbouring field
+/// (keyword, event name, flag, integer) already tolerates case and
+/// padding variants of its canonical spelling.
+fn hand_authored_coord_prefix<'a>(s: &'a str, prefixes: &[char]) -> Option<(char, &'a str)> {
+    let mut chars = s.trim_start().chars();
+    let first = chars.next()?;
+    let lower = first.to_ascii_lowercase();
+    (first.is_ascii_alphabetic() && prefixes.contains(&lower)).then(|| (lower, chars.as_str()))
+}
+
+/// The Y text beside a hand-authored X prefix: Y's own prefix letter
+/// (either case, padded) is dropped when present, and a plain Y is
+/// kept whole — the blind first-char drop belongs to the exact
+/// canonical spelling only, so `r10 : 20` means Y=20, not Y=0.
+fn hand_authored_coord_y<'a>(ys: &'a str, prefixes: &[char]) -> &'a str {
+    match hand_authored_coord_prefix(ys, prefixes) {
+        Some((_, rest)) => rest,
+        None => ys,
+    }
+}
+
 /// `Mouse : X : Y : Event : WheelDelta : useCurXY : randCoords`.
 ///
 /// C# (`MacroCommand.CreateFromCommandString`, reference
@@ -312,6 +339,16 @@ fn parse_mouse(fields: &[&str]) -> Result<MouseCommand, String> {
             substring1(xs)?,
             substring1(ys)?,
             CoordinatesMode::RelativeToCurrentMousePosition,
+        )
+    } else if let Some((prefix, rest)) = hand_authored_coord_prefix(xs, &['r', 'c']) {
+        (
+            rest.to_string(),
+            hand_authored_coord_y(ys, &['r', 'c']).to_string(),
+            if prefix == 'r' {
+                CoordinatesMode::RelativeToForegroundWnd
+            } else {
+                CoordinatesMode::RelativeToCurrentMousePosition
+            },
         )
     } else {
         (xs.to_string(), ys.to_string(), CoordinatesMode::Absolute)
@@ -705,6 +742,16 @@ fn pixel_xy(fields: &[&str]) -> Result<(i32, i32, bool), String> {
             parse_int(&substring1(ys)?)?,
             true,
         ))
+    } else if let Some((_, rest)) = hand_authored_coord_prefix(xs, &['r']) {
+        // Hand-authored lowercase/padded spelling, like `Mouse`:
+        // relative, with Y's own optional prefix dropped and a
+        // plain Y kept whole. No `C` mode exists here, so a `c`
+        // prefix still errors below.
+        Ok((
+            parse_int(rest)?,
+            parse_int(hand_authored_coord_y(ys, &['r']))?,
+            true,
+        ))
     } else {
         Ok((parse_int(xs)?, parse_int(ys)?, false))
     }
@@ -1047,6 +1094,49 @@ mod tests {
         assert_eq!(bad.wheel_delta, 0);
         let over = parse_mouse(&["Mouse", "1", "2", "Click", "2147483648"]).unwrap();
         assert_eq!(over.wheel_delta, 0);
+    }
+
+    #[test]
+    fn coordinate_prefix_tolerates_case_and_padding_variants() {
+        // Hand-authored relative coordinates: the `R`/`C` prefix was
+        // recognised only in its exact uppercase, unpadded spelling,
+        // so `r10`, `c-5` or a stray extra space (` R10`, the padding
+        // every numeric/flag/event field already tolerates) aborted
+        // the whole file load with an integer-parse error instead of
+        // loading as the relative move it plainly spells. The Y
+        // field keeps its own optional prefix in these spellings —
+        // and a plain Y stays whole, unlike the canonical blind
+        // first-char drop, which only the exact spelling triggers.
+        let m = parse_mouse(&["Mouse", "r10", "r20", "Move", "0", "0", "0"]).unwrap();
+        assert_eq!((m.mouse_x, m.mouse_y), (10, 20));
+        assert_eq!(m.coordinates_mode, CoordinatesMode::RelativeToForegroundWnd);
+        assert_eq!(m.to_line(), "Mouse : R10 : R20 : Move : 0 : 0 : 0");
+
+        let m = parse_mouse(&["Mouse", " c-5 ", "7", "Move", "0", "0", "0"]).unwrap();
+        assert_eq!((m.mouse_x, m.mouse_y), (-5, 7));
+        assert_eq!(
+            m.coordinates_mode,
+            CoordinatesMode::RelativeToCurrentMousePosition
+        );
+
+        let m = parse_mouse(&["Mouse", " R10", " R20", "Move", "0", "0", "0"]).unwrap();
+        assert_eq!((m.mouse_x, m.mouse_y), (10, 20));
+        assert_eq!(m.coordinates_mode, CoordinatesMode::RelativeToForegroundWnd);
+
+        // The same prefix on IF PIXEL COLOR EQUALS.
+        let cmds =
+            crate::mcr::parse_commands("IF PIXEL COLOR EQUALS : r10 : r20 : 255 : 0").unwrap();
+        assert_eq!(
+            cmds[0].lock().unwrap().to_line(),
+            "IF PIXEL COLOR EQUALS : R10 : R20 : 255 : 0"
+        );
+
+        // Canonical spellings keep the blind Y drop exactly, and a
+        // genuinely malformed prefixed coordinate still errors.
+        let m = parse_mouse(&["Mouse", "R10", "20", "Move", "0", "0", "0"]).unwrap();
+        assert_eq!((m.mouse_x, m.mouse_y), (10, 0));
+        assert!(parse_mouse(&["Mouse", "rX", "r20", "Move"]).is_err());
+        assert!(parse_mouse(&["Mouse", "r10", "rX", "Move"]).is_err());
     }
 
     #[test]
