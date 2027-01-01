@@ -54,6 +54,9 @@ export component EditIfClipForm inherits EditDialogBase {
     // Same for the BaseEditIfForm test/help chrome.
     callback test-pressed();
     callback help-pressed();
+    // Ctrl+Enter in txClipboardText (anchor, cursor byte offsets):
+    // Rust splices the newline in and restores the caret.
+    callback insert-newline(int, int);
     test => { root.test-pressed(); }
     help => { root.help-pressed(); }
     show-if-chrome: true;
@@ -75,7 +78,9 @@ export component EditIfClipForm inherits EditDialogBase {
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
         // C# never sets AcceptsReturn on txClipboardText (default false),
-        // so Enter commits OK even while the multiline field has focus.
+        // so Enter commits OK even while the multiline field has focus;
+        // Ctrl+Enter is the keyboard newline path (DlgEdit reports it
+        // via `insert-newline-requested`, wired on tx-clip below).
     Text {
         x: 12px;
         y: 86px;
@@ -100,6 +105,9 @@ export component EditIfClipForm inherits EditDialogBase {
         single-line: false;
         text <=> root.clipboard-text;
         enabled: root.compare-mode != 3;
+        insert-newline-requested(anchor, cursor) => {
+            root.insert-newline(anchor, cursor);
+        }
     }
 
     // groupBox1 "Comparision mode" at (15,161,477x116); radios in
@@ -238,5 +246,10 @@ export component EditIfClipForm inherits EditDialogBase {
         if key == "clip" {
             tx-clip.focus-input();
         }
+    }
+
+    /// Caret restore after the Rust Ctrl+Enter newline splice.
+    public function set-clip-selection(anchor: int, focus: int) {
+        tx-clip.set-selection-offsets(anchor, focus);
     }
 }

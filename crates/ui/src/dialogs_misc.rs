@@ -1253,6 +1253,51 @@ pub fn apply_prompt_spec_to_form(spec: &PromptSpec, form: &PromptForm) {
     form.set_select_all_on_focus(spec.select_all_on_focus);
 }
 
+/// Replace the selection `[anchor, cursor)` (UTF-8 byte offsets,
+/// either order) with a newline — the WinForms Ctrl+Enter edit in a
+/// multiline `AcceptsReturn=false` field. Offsets are clamped to
+/// the text and snapped down to char boundaries so a stale offset
+/// can never split a character or panic. Returns the new text and
+/// the caret byte offset just after the inserted newline.
+pub fn insert_newline_at_selection(text: &str, anchor: i32, cursor: i32) -> (String, i32) {
+    let snap = |offset: i32| {
+        let mut at = offset.clamp(0, text.len() as i32) as usize;
+        while at > 0 && !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    let (start, end) = {
+        let (a, c) = (snap(anchor), snap(cursor));
+        (a.min(c), a.max(c))
+    };
+    let mut out = String::with_capacity(text.len() + 1);
+    out.push_str(&text[..start]);
+    out.push('\n');
+    out.push_str(&text[end..]);
+    (out, (start + 1) as i32)
+}
+
+/// Wire `PromptForm`'s Ctrl+Enter newline request (StringMultiLine
+/// mode only — the `.slint` guards the mode, this re-checks it so a
+/// stray request can never splice the single-line value).
+pub fn wire_prompt_ctrl_enter(form: &PromptForm) {
+    use slint::ComponentHandle as _;
+    let weak = form.as_weak();
+    form.on_insert_newline(move |anchor, cursor| {
+        let Some(f) = weak.upgrade() else {
+            return;
+        };
+        if f.get_mode() != PromptMode::StringMultiLine.to_i32() {
+            return;
+        }
+        let (text, caret) =
+            insert_newline_at_selection(&f.get_string_value(), anchor, cursor);
+        f.set_string_value(text.into());
+        f.invoke_set_text_selection(caret, caret);
+    });
+}
+
 // ===========================================================================
 // ScheduleForm (425x248) — scheduled-task data contract (no engine types)
 // ===========================================================================
@@ -3871,6 +3916,108 @@ mod tests {
         assert_eq!(play.ok_button_text, "Play");
         let pb = PromptSpec::for_playback_string("msg", true);
         assert_eq!(pb.mode, PromptMode::StringMultiLine);
+    }
+
+    #[test]
+    fn insert_newline_at_selection_splices_and_clamps() {
+        // Caret insert, selection replace (either offset order),
+        // and stale offsets clamped / snapped off char interiors.
+        assert_eq!(
+            insert_newline_at_selection("hello", 5, 5),
+            ("hello\n".to_string(), 6)
+        );
+        assert_eq!(
+            insert_newline_at_selection("hello", 1, 4),
+            ("h\no".to_string(), 2)
+        );
+        assert_eq!(
+            insert_newline_at_selection("hello", 4, 1),
+            ("h\no".to_string(), 2)
+        );
+        assert_eq!(
+            insert_newline_at_selection("héllo", 2, 99),
+            ("h\n".to_string(), 2),
+            "offset inside 'é' snaps to its start, past-end clamps"
+        );
+        assert_eq!(
+            insert_newline_at_selection("", -3, -1),
+            ("\n".to_string(), 1)
+        );
+    }
+
+    /// Multiline `PromptForm` (`AcceptsReturn=false`): Ctrl+Enter
+    /// inserts a newline without committing, bare Enter commits;
+    /// in single-line String mode Ctrl+Enter does nothing.
+    #[test]
+    fn prompt_ctrl_enter_inserts_newline_only_in_multiline_mode() {
+        crate::ui_test_harness::run_on_ui_thread(
+            prompt_ctrl_enter_inserts_newline_only_in_multiline_mode_body,
+        );
+    }
+
+    fn prompt_ctrl_enter_inserts_newline_only_in_multiline_mode_body() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = PromptForm::new().unwrap();
+        let ok = std::rc::Rc::new(std::cell::Cell::new(0));
+        {
+            let ok = ok.clone();
+            form.on_ok(move || ok.set(ok.get() + 1));
+        }
+        wire_prompt_ctrl_enter(&form);
+        apply_prompt_spec_to_form(
+            &PromptSpec::for_playback_string("msg", true),
+            &form,
+        );
+        form.set_string_value("hello".into());
+        form.show().unwrap();
+        pump();
+        form.invoke_focus_primary();
+        pump();
+        fn press(form: &PromptForm, text: slint::SharedString) {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text });
+        }
+        fn release(form: &PromptForm, text: slint::SharedString) {
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+        }
+        let key = |form: &PromptForm, text: slint::SharedString| {
+            press(form, text.clone());
+            release(form, text);
+            pump();
+        };
+        let chord = |form: &PromptForm, modifier: Key, k: Key| {
+            press(form, modifier.into());
+            key(form, k.into());
+            release(form, modifier.into());
+            pump();
+        };
+        key(&form, Key::End.into());
+        chord(&form, Key::Control, Key::Return);
+        key(&form, "x".into());
+        assert_eq!(form.get_string_value().as_str(), "hello\nx");
+        assert_eq!(ok.get(), 0, "Ctrl+Enter must not commit the prompt");
+        // Single-line String mode: Ctrl+Enter neither inserts nor
+        // commits (WinForms: no effect in a single-line TextBox).
+        form.set_mode(PromptMode::String.to_i32());
+        form.invoke_focus_primary();
+        pump();
+        key(&form, Key::End.into());
+        chord(&form, Key::Control, Key::Return);
+        assert_eq!(form.get_string_value().as_str(), "hello\nx");
+        assert_eq!(ok.get(), 0, "Ctrl+Enter must not commit the prompt");
+        // Bare Enter still commits in either mode.
+        key(&form, Key::Return.into());
+        assert_eq!(ok.get(), 1, "bare Enter must still commit");
+        form.hide().unwrap();
     }
 
     #[test]

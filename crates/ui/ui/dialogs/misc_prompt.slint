@@ -85,6 +85,9 @@ export component PromptForm inherits DialogWindow {
     // titlebar X yields DialogResult.Cancel and callers discard the
     // value. `dismissed` hides only; it must NOT fire `ok`.
     callback dismissed();
+    // Ctrl+Enter in the StringMultiLine field (anchor, cursor byte
+    // offsets): Rust splices the newline in and restores the caret.
+    callback insert-newline(int, int);
 
     // lblPrompt at (12,14) — wraps inside the Rust-sized label
     // area and scrolls (wheel) if the actual glyph widths outgrow
@@ -101,7 +104,9 @@ export component PromptForm inherits DialogWindow {
         ok => { root.ok(); }
         // C# textBox1 never sets AcceptsReturn (false even in
         // StringMultiLine mode), so Enter is always a dialog key →
-        // AcceptButton btnOK in every mode; newlines only via paste.
+        // AcceptButton btnOK in every mode; Ctrl+Enter is the
+        // keyboard newline path in StringMultiLine mode (DlgEdit
+        // reports it via `insert-newline-requested` below).
     Flickable {
         x: 12px;
         y: 14px;
@@ -165,6 +170,11 @@ export component PromptForm inherits DialogWindow {
         single-line: root.mode != 2;
         text <=> root.string-value;
         visible: root.mode != 0;
+        insert-newline-requested(anchor, cursor) => {
+            if (root.mode == 2) {
+                root.insert-newline(anchor, cursor);
+            }
+        }
     }
 
     // btnOK at (205,85,75x23) — AcceptButton, customizable text.
@@ -201,5 +211,10 @@ export component PromptForm inherits DialogWindow {
                 text-edit.select-all-input();
             }
         }
+    }
+
+    /// Caret restore after the Rust Ctrl+Enter newline splice.
+    public function set-text-selection(anchor: int, focus: int) {
+        text-edit.set-selection-offsets(anchor, focus);
     }
 }

@@ -5592,6 +5592,7 @@ fn show_prompt_form(
     };
     crate::bind_chrome_dark!(form);
     dialogs_misc::apply_prompt_spec_to_form(spec, &form);
+    dialogs_misc::wire_prompt_ctrl_enter(&form);
     // Not a form property: pass it to every read-back spec so
     // OK validation and dismiss see the shown prompt's sentinel
     // rule (typed negative/fraction must not become the

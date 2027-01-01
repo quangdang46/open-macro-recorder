@@ -658,6 +658,17 @@ export component DlgEdit inherits Rectangle {
     // a multiline editor currently owns the keyboard (Enter must insert a
     // newline there instead of committing — see DialogKeyScope).
     out property <bool> input-has-focus: ti.has-focus;
+    /// Ctrl+Enter in a multiline editable field: WinForms inserts a
+    /// newline even when `AcceptsReturn` is false (bare Enter then
+    /// activates the AcceptButton, so this chord is the only
+    /// keyboard newline path — EditIfClipForm, multiline
+    /// PromptForm). Slint's TextInput ignores Ctrl+Return and has
+    /// no insert-at-caret function, and Slint strings cannot be
+    /// spliced, so the field reports its selection byte offsets
+    /// (anchor, cursor) and the owning dialog splices in Rust and
+    /// restores the caret via `set-selection-offsets`. Dialogs
+    /// whose field keeps bare Enter for newlines need not wire it.
+    callback insert-newline-requested(int, int);
     height: 20px;
 
     // Themed Edit control: white sunken face, ~#7a7a7a 1px border
@@ -772,6 +783,28 @@ export component DlgEdit inherits Rectangle {
         // and Alt+Backspace would delete a character instead of
         // undoing.
         key-pressed(event) => {
+            // Alt/Win+Enter are system chords, not text input:
+            // swallow them in a multiline editable field, where
+            // the text input would otherwise insert a newline
+            // (it only suppresses Ctrl chords itself).
+            if (event.text == Key.Return
+                && (event.modifiers.alt || event.modifiers.meta)
+                && !root.single-line && !root.read-only) {
+                return accept;
+            }
+            // Exact Ctrl+Enter inserts a newline in a multiline
+            // editable field (see `insert-newline-requested`).
+            // Shift+Enter keeps the text input's own newline,
+            // like the native edit control.
+            if (event.text == Key.Return && event.modifiers.control
+                && !event.modifiers.alt && !event.modifiers.shift
+                && !event.modifiers.meta && !root.single-line
+                && !root.read-only) {
+                root.insert-newline-requested(
+                    ti.anchor-position-byte-offset,
+                    ti.cursor-position-byte-offset);
+                return accept;
+            }
             if ((event.text == Key.Menu
                     && !event.modifiers.control && !event.modifiers.alt
                     && !event.modifiers.meta)
@@ -1148,6 +1181,13 @@ export component DlgEdit inherits Rectangle {
     /// contents when the dialog opens (`ActiveControl` + select).
     public function select-all-input() {
         ti.select-all();
+    }
+
+    /// Place the caret / selection at UTF-8 byte offsets (the
+    /// `insert-newline-requested` splice restores the caret this
+    /// way after replacing the text from Rust).
+    public function set-selection-offsets(anchor: int, focus: int) {
+        ti.set-selection-offsets(anchor, focus);
     }
 }
 
