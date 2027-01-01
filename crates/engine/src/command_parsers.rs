@@ -800,11 +800,17 @@ impl CommandParser for IfParser {
             "IF MESSAGE",
             "IF FILE EXISTS",
             "IF CLIPBOARD EQUALS",
+            // `describe()` label of `IF CLIPBOARD EQUALS`.
+            "IF CLIPBOARD",
             "IF WINDOW EXISTS",
             "IF WINDOW IN FOCUS",
             "IF PROCESS EXISTS",
             "IF ITERATION EQUALS",
+            // `describe()` label of `IF ITERATION EQUALS`.
+            "IF ITERATION",
             "IF PIXEL COLOR EQUALS",
+            // `describe()` label of `IF PIXEL COLOR EQUALS`.
+            "IF PIXEL COLOR",
             "IF PIXEL FOUND",
             "IF IMAGE",
         ]
@@ -837,7 +843,7 @@ impl CommandParser for IfParser {
             // (false/false/Equals) instead of aborting. The assignments are
             // sequential, so a present `array[2]` survives a missing
             // `array[3]`.
-            "IF CLIPBOARD EQUALS" => {
+            "IF CLIPBOARD EQUALS" | "IF CLIPBOARD" => {
                 // The compared text is a middle field, like SET
                 // CLIPBOARD's stored text: a raw `" : "` inside
                 // it (or the writer's own line for a text ending
@@ -960,11 +966,11 @@ impl CommandParser for IfParser {
                     treat_as_regex,
                 })
             }
-            "IF ITERATION EQUALS" => mcr::shared_command(IfCurIterCommand {
+            "IF ITERATION EQUALS" | "IF ITERATION" => mcr::shared_command(IfCurIterCommand {
                 iteration_number: parse_int64_saturating(field(&fields, 1)?)?,
                 mod_flag: flag_field(&fields, 2),
             }),
-            "IF PIXEL COLOR EQUALS" => {
+            "IF PIXEL COLOR EQUALS" | "IF PIXEL COLOR" => {
                 let (x, y, relative) = pixel_xy(&fields)?;
                 mcr::shared_command(IfPixelColorCommand {
                     relative_coordinates: relative,
@@ -1048,6 +1054,34 @@ mod tests {
             (
                 "WAIT FOR WINDOW : Notepad : appear : 5000 : 0",
                 "WAIT FOR : Notepad : appear : 5000 : 0",
+            ),
+        ];
+        for (line, canonical) in cases {
+            let commands = crate::mcr::parse_commands(line).unwrap();
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
+        }
+    }
+
+    #[test]
+    fn describe_labels_load_as_their_file_keywords() {
+        // Three IF commands carry a `describe()` label shorter than
+        // both their command-list name and their file keyword:
+        // IF CLIPBOARD, IF ITERATION and IF PIXEL COLOR (the
+        // `... EQUALS` forms). A hand-authored line using the
+        // describe label matched no keyword and was silently
+        // dropped on load, taking the whole conditional with it,
+        // and a save baked the loss in. They load as the same
+        // commands and re-save with the canonical keyword.
+        let cases = [
+            (
+                "IF CLIPBOARD : hello : 1 : 2",
+                "IF CLIPBOARD EQUALS : hello : 1 : 2",
+            ),
+            ("if iteration : 3 : 1", "IF ITERATION EQUALS : 3 : 1"),
+            (
+                "IF PIXEL COLOR : 10 : 20 : 255 : 0",
+                "IF PIXEL COLOR EQUALS : 10 : 20 : 255 : 0",
             ),
         ];
         for (line, canonical) in cases {
