@@ -77,6 +77,104 @@ fn key_code_strict(key: &str) -> Result<i32, String> {
     Ok(vk_by_key_name(key))
 }
 
+/// The appear/disappear mode word, ASCII-case-insensitively with
+/// padding trimmed — the hand-authored-line tolerance the mouse
+/// and keyboard event parsers apply, so `Appear` does not
+/// silently flip to disappear (the unknown-mode fallback).
+fn wait_mode_of(f: &str) -> Option<bool> {
+    let f = f.trim();
+    if f.eq_ignore_ascii_case("appear") {
+        Some(true)
+    } else if f.eq_ignore_ascii_case("disappear") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The colon-merged mode spelling (`: appear`): a caption/name
+/// ending in `" :"` merges its colon into the mode field when
+/// the canonical tail is written.
+fn wait_colon_mode_of(f: &str) -> Option<bool> {
+    f.trim().strip_prefix(':').and_then(wait_mode_of)
+}
+
+fn wait_mode_like(f: &str) -> bool {
+    wait_mode_of(f).is_some() || wait_colon_mode_of(f).is_some()
+}
+
+/// How many of the positional canonical tail slots present
+/// (mode field 2, ms field 3, regex flag field 4) do not hold
+/// a canonical value. Extra fields past the flag are ignored
+/// by the canonical parse, so they are not slots.
+fn wait_tail_slots_invalid(fields: &[&str]) -> usize {
+    let mut invalid = usize::from(!wait_mode_like(fields[2]));
+    if fields.len() > 3 {
+        invalid += usize::from(parse_int64_saturating(fields[3]).is_err());
+    }
+    if fields.len() > 4 {
+        invalid += usize::from(flag_value(fields[4]).is_none());
+    }
+    invalid
+}
+
+/// Whether the last three fields form the canonical tail the
+/// overlapping-separator anchoring in [`wait_tail`] reads.
+fn wait_anchored_tail_valid(fields: &[&str]) -> bool {
+    fields.len() > 5
+        && !wait_mode_like(fields[2])
+        && wait_mode_like(fields[fields.len() - 3])
+        && parse_int64_saturating(fields[fields.len() - 2]).is_ok()
+        && flag_value(fields[fields.len() - 1]).is_some()
+}
+
+/// The displayed `WAIT FOR PROCESS` columns copied into a
+/// `.mcr` when the process name itself contains `" : "`: the
+/// name alone is shown, so the copy splits into extra fields
+/// and the positional tail read a name segment as the mode —
+/// unknown modes fall back to disappear, silently flipping an
+/// appear wait against a truncated name. Re-join the whole
+/// tail as the name (unshown tail at its defaults) only when
+/// it is not a canonical tail: at least two tail slots hold
+/// non-canonical values (the sole slot of a three-field line
+/// counts), and no anchored overlapping-separator tail is
+/// present. A canonical-shaped tail — including the
+/// fixture-pinned unknown mode with a well-formed ms/flag
+/// tail, and a tail with a single garbage slot — keeps its
+/// existing reading, so no loadable canonical line is
+/// re-read.
+fn wait_process_describe_copy(fields: &[&str]) -> Option<String> {
+    if fields.len() < 3 {
+        return None;
+    }
+    let invalid = wait_tail_slots_invalid(fields);
+    ((invalid >= 2 || fields.len() == 3 && invalid == 1) && !wait_anchored_tail_valid(fields))
+        .then(|| mcr::unescape_title(&fields[1..].join(" : ")))
+}
+
+/// The displayed `WAIT FOR WINDOW` columns (caption plus the
+/// mode) copied into a `.mcr` when the caption itself
+/// contains `" : "`, flipping/truncating the same way as
+/// [`wait_process_describe_copy`]. The copy ends in the mode
+/// word; re-join the caption before it only when at least two
+/// positional tail slots are non-canonical, so a canonical or
+/// single-garbage-slot tail keeps its existing reading.
+fn wait_window_describe_copy(fields: &[&str]) -> Option<(String, bool)> {
+    if fields.len() < 4 || wait_tail_slots_invalid(fields) < 2 {
+        return None;
+    }
+    let last = fields[fields.len() - 1];
+    let (exists, colon) = match wait_mode_of(last) {
+        Some(exists) => (exists, false),
+        None => (wait_colon_mode_of(last)?, true),
+    };
+    let mut written = fields[1..fields.len() - 1].join(" : ");
+    if colon {
+        written.push_str(" :");
+    }
+    Some((mcr::unescape_title(&written), exists))
+}
+
 /// `WAIT FOR`/`WAIT FOR PROCESS` caption (field 1) + shared tail:
 /// `<appear|disappear> : <ms> : <regex>`.
 ///
@@ -111,24 +209,9 @@ fn wait_tail(fields: &[&str], start: usize) -> Result<(String, bool, i64, bool),
     // `caption_and_tail_start` — instead of truncating the
     // caption and flipping appear to disappear. Extra trailing
     // fields after a positional canonical tail stay ignored.
-    // The mode word matches ASCII-case-insensitively with padding
-    // trimmed — the same hand-authored-line tolerance the mouse and
-    // keyboard event parsers apply — so `Appear` does not silently
-    // flip to disappear (the unknown-mode fallback below). The
-    // colon-merged spellings (`: appear`, caption colon returned
-    // below) get the same tolerance after the colon.
-    let mode_of = |f: &str| -> Option<bool> {
-        let f = f.trim();
-        if f.eq_ignore_ascii_case("appear") {
-            Some(true)
-        } else if f.eq_ignore_ascii_case("disappear") {
-            Some(false)
-        } else {
-            None
-        }
-    };
-    let colon_mode_of = |f: &str| f.trim().strip_prefix(':').and_then(mode_of);
-    let mode_like = |f: &str| mode_of(f).is_some() || colon_mode_of(f).is_some();
+    let mode_of = wait_mode_of;
+    let colon_mode_of = wait_colon_mode_of;
+    let mode_like = wait_mode_like;
     let anchored = if fields.len() > start + 3
         && !mode_like(fields[start])
         && mode_like(fields[fields.len() - 3])
@@ -886,6 +969,17 @@ impl CommandParser for WaitParser {
                     mcr::shared_command(c)
                 }
                 "WAIT FOR" | "WAIT FOR WINDOW" => {
+                    // Displayed caption+mode copy with a
+                    // separator in the caption (see
+                    // `wait_window_describe_copy`).
+                    if let Some((window_caption, exists)) = wait_window_describe_copy(&fields) {
+                        return Ok(mcr::shared_command(WaitForWindowCommand {
+                            window_caption,
+                            exists,
+                            pause_in_milliseconds: 0,
+                            treat_as_regex: false,
+                        }));
+                    }
                     let (window_caption, exists, ms, regex) = wait_tail(&fields, 2)?;
                     mcr::shared_command(WaitForWindowCommand {
                         window_caption,
@@ -913,6 +1007,16 @@ impl CommandParser for WaitParser {
                     if fields.len() == 2 && !fields[1].contains(':') {
                         return Ok(mcr::shared_command(WaitForProcessCommand {
                             process_name: mcr::unescape_title(fields[1]),
+                            exists: true,
+                            pause_in_milliseconds: 0,
+                            treat_as_regex: false,
+                        }));
+                    }
+                    // The same displayed name carrying `" : "`
+                    // itself (see `wait_process_describe_copy`).
+                    if let Some(process_name) = wait_process_describe_copy(&fields) {
+                        return Ok(mcr::shared_command(WaitForProcessCommand {
+                            process_name,
                             exists: true,
                             pause_in_milliseconds: 0,
                             treat_as_regex: false,
@@ -2751,6 +2855,101 @@ mod tests {
             "WAIT FOR WINDOW : Notepad",
         ] {
             assert!(crate::mcr::parse_commands(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn wait_describe_copy_with_separator_in_name_loads() {
+        // WAIT FOR PROCESS shows only the process name and WAIT
+        // FOR WINDOW shows the caption plus the mode. When the
+        // name/caption itself contains `" : "`, copying those
+        // columns into a `.mcr` split into extra fields and the
+        // positional tail read a name segment as the mode:
+        // unknown modes fall back to disappear, so an appear
+        // wait silently flipped direction against a truncated
+        // name instead of aborting. A copy whose positional
+        // tail slots are not a canonical tail (mode word /
+        // integer ms / 0-1 flag) now re-joins the name, with
+        // the unshown tail at its defaults. A tail that is
+        // canonical-shaped — including the fixture-pinned
+        // unknown mode with a well-formed ms/flag tail, and a
+        // tail with a single garbage slot — keeps its existing
+        // reading, as does the anchored overlapping-separator
+        // canonical form.
+        let cases = [
+            // Separator-bearing process names, 1-4 separators.
+            (
+                "WAIT FOR PROCESS : my : proc",
+                "WAIT FOR PROCESS : my :: proc : appear : 0 : 0",
+            ),
+            (
+                "WAIT FOR PROCESS : a : b : c",
+                "WAIT FOR PROCESS : a :: b :: c : appear : 0 : 0",
+            ),
+            (
+                "WAIT FOR PROCESS : a : b : c : d",
+                "WAIT FOR PROCESS : a :: b :: c :: d : appear : 0 : 0",
+            ),
+            (
+                "WAIT FOR PROCESS : a : b : c : d : e",
+                "WAIT FOR PROCESS : a :: b :: c :: d :: e : appear : 0 : 0",
+            ),
+            // Separator-bearing window captions plus the
+            // displayed mode.
+            (
+                "WAIT FOR WINDOW : Settings : General : appear",
+                "WAIT FOR : Settings :: General : appear : 0 : 0",
+            ),
+            (
+                "WAIT FOR WINDOW : a : b : c : disappear",
+                "WAIT FOR : a :: b :: c : disappear : 0 : 0",
+            ),
+            (
+                "WAIT FOR WINDOW : a : b : c : d : appear",
+                "WAIT FOR : a :: b :: c :: d : appear : 0 : 0",
+            ),
+            // Canonical readings kept: unknown mode with a
+            // well-formed tail (fixture), truncated tails, a
+            // single garbage slot, and the anchored
+            // overlapping-separator caption.
+            (
+                "WAIT FOR PROCESS : proc : Gone : 0 : 0",
+                "WAIT FOR PROCESS : proc : disappear : 0 : 0",
+            ),
+            (
+                "WAIT FOR PROCESS : proc : disappear",
+                "WAIT FOR PROCESS : proc : disappear : 0 : 0",
+            ),
+            (
+                "WAIT FOR PROCESS : proc : appear : 5000",
+                "WAIT FOR PROCESS : proc : appear : 5000 : 0",
+            ),
+            (
+                "WAIT FOR PROCESS : proc : appear : soon : 0",
+                "WAIT FOR PROCESS : proc : appear : 0 : 0",
+            ),
+            (
+                "WAIT FOR PROCESS : a :: : b : appear : 5000 : 0",
+                "WAIT FOR PROCESS : a :: : b : appear : 5000 : 0",
+            ),
+            (
+                "WAIT FOR : Notepad : appear : 5000 : 0",
+                "WAIT FOR : Notepad : appear : 5000 : 0",
+            ),
+            (
+                "WAIT FOR WINDOW : Notepad : disappear",
+                "WAIT FOR : Notepad : disappear : 0 : 0",
+            ),
+            (
+                "WAIT FOR WINDOW : a : disappear : appear",
+                "WAIT FOR : a : disappear : 0 : 0",
+            ),
+        ];
+        for (line, canonical) in cases {
+            let commands =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
         }
     }
 
