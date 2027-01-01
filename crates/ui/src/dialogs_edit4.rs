@@ -3770,6 +3770,26 @@ pub fn open_edit_goto(
     Ok(())
 }
 
+/// Wire `EditIfClipForm`'s Ctrl+Enter newline request: bare Enter
+/// commits (`AcceptsReturn=false`), so the chord is the only
+/// keyboard way to put a newline in the compared value.
+pub(crate) fn wire_if_clip_ctrl_enter(form: &EditIfClipForm) {
+    use slint::ComponentHandle as _;
+    let weak = form.as_weak();
+    form.on_insert_newline(move |anchor, cursor| {
+        let Some(f) = weak.upgrade() else {
+            return;
+        };
+        let (text, caret) = crate::dialogs_misc::insert_newline_at_selection(
+            &f.get_clipboard_text(),
+            anchor,
+            cursor,
+        );
+        f.set_clipboard_text(text.into());
+        f.invoke_set_clip_selection(caret, caret);
+    });
+}
+
 /// Instantiate, populate and show `EditIfClipForm`. `host` supplies the
 /// clipboard read for `btnTest`.
 pub fn open_edit_if_clip(
@@ -3788,6 +3808,7 @@ pub fn open_edit_if_clip(
     let form = EditIfClipForm::new()?;
     crate::bind_chrome_dark!(form);
     draft.apply_to_form(&form);
+    wire_if_clip_ctrl_enter(&form);
     let session = new_session(on_closed);
     let hooks = hooks_with_prevent_close(hooks, &session);
     {
@@ -6647,6 +6668,102 @@ mod tests {
             "",
             "modified Escape must not close the text context menu"
         );
+        form.hide().unwrap();
+    }
+
+    /// `EditIfClipForm.txClipboardText` is multiline with
+    /// `AcceptsReturn` unset (false): bare Enter activates the
+    /// AcceptButton, so Ctrl+Enter is the only keyboard way to
+    /// insert a newline (WinForms `TextBox.AcceptsReturn`). The
+    /// same holds for the multiline `PromptForm` field; every
+    /// multiline field goes through `DlgEdit`, so the chord is
+    /// handled there. Alt/Win+Enter must neither insert nor
+    /// commit.
+    #[test]
+    fn multiline_ctrl_enter_inserts_newline_without_committing() {
+        crate::ui_test_harness::run_on_ui_thread(
+            multiline_ctrl_enter_inserts_newline_without_committing_body,
+        );
+    }
+
+    fn multiline_ctrl_enter_inserts_newline_without_committing_body() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = EditIfClipForm::new().unwrap();
+        let ok = std::rc::Rc::new(std::cell::Cell::new(0));
+        {
+            let ok = ok.clone();
+            form.on_ok_pressed(move || ok.set(ok.get() + 1));
+        }
+        wire_if_clip_ctrl_enter(&form);
+        form.set_clipboard_text("hello".into());
+        form.show().unwrap();
+        pump();
+        form.invoke_focus_primary();
+        pump();
+        fn press(form: &EditIfClipForm, text: slint::SharedString) {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text });
+        }
+        fn release(form: &EditIfClipForm, text: slint::SharedString) {
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+        }
+        let key = |form: &EditIfClipForm, text: slint::SharedString| {
+            press(form, text.clone());
+            release(form, text);
+            pump();
+        };
+        let chord = |form: &EditIfClipForm, modifier: Key, k: Key| {
+            press(form, modifier.into());
+            key(form, k.into());
+            release(form, modifier.into());
+            pump();
+        };
+        // Collapse the select-all to the end, then Ctrl+Enter must
+        // insert a newline at the caret without committing.
+        key(&form, Key::End.into());
+        chord(&form, Key::Control, Key::Return);
+        key(&form, "x".into());
+        assert_eq!(
+            form.get_clipboard_text().as_str(),
+            "hello\nx",
+            "Ctrl+Enter must insert a newline in a multiline field"
+        );
+        assert_eq!(ok.get(), 0, "Ctrl+Enter must not commit the dialog");
+        // Alt/Win+Enter are system chords: neither insert nor
+        // commit. Shift+Enter keeps the native edit control's
+        // newline (it is not a dialog key either).
+        for modifier in [Key::Alt, Key::Meta] {
+            chord(&form, modifier, Key::Return);
+        }
+        assert_eq!(form.get_clipboard_text().as_str(), "hello\nx");
+        assert_eq!(ok.get(), 0, "modified Enter must not commit");
+        chord(&form, Key::Shift, Key::Return);
+        assert_eq!(form.get_clipboard_text().as_str(), "hello\nx\n");
+        assert_eq!(ok.get(), 0, "Shift+Enter must not commit");
+        // Ctrl+Enter with a selection replaces it, caret after the
+        // newline: select-all, Ctrl+Enter, type -> "\ny".
+        form.invoke_focus_primary();
+        pump();
+        chord(&form, Key::Control, Key::Return);
+        key(&form, "y".into());
+        assert_eq!(
+            form.get_clipboard_text().as_str(),
+            "\ny",
+            "Ctrl+Enter must replace the selection with a newline"
+        );
+        assert_eq!(ok.get(), 0, "Ctrl+Enter must not commit the dialog");
+        // Bare Enter still commits (AcceptsReturn=false).
+        key(&form, Key::Return.into());
+        assert_eq!(ok.get(), 1, "bare Enter must still commit");
         form.hide().unwrap();
     }
 
