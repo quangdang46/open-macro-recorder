@@ -11535,6 +11535,23 @@ evidence from the named platform before it is marked done.
   cleared on pointer cancel, real mouse/AT/Wayland/
   Windows/macOS DOC-20; decisions/glyph-halftone.
 
+- Two more audit slices merged 2027-01-02 (merged head
+  9a5c1867, targeted green `-j1` flock on merged head:
+  engine describe_detail 1/0, ui hold_to_repeat 2/0; both
+  fail-first): MOUSE/KEYBOARD `describe()` detail columns
+  are event-first, reverse of file lines; copying them
+  into a `.mcr` aborted the whole load (MOUSE) or loaded
+  as key 0/KeyUp (KEYBOARD). Displayed forms now load
+  and re-save canonical. Scrollbar/spinner hold-to-repeat
+  (command list, launcher, combo, NumericUpDown) cleared
+  only on pointer-up, so pointer cancel kept scrolling/
+  stepping with no button held; cancel now clears like
+  the multiline editor bar already did. Residuals:
+  Welcome arrows click-only (no hold-to-repeat), other
+  describe detail forms (FIND/IF PIXEL hex-only, MOVE
+  WINDOW, WAIT FOR USER), real DOC-20;
+  decisions/glyph-halftone.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
