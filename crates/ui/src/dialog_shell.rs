@@ -12157,8 +12157,9 @@ mod tests {
     /// launcher idiom) whose description names the hotkey and
     /// modifiers columns explicitly, joined with "; " and
     /// skipping empty cells so no stray separator is announced.
-    /// The grid is display-only, so rows expose no selectable
-    /// state and no default action.
+    /// The grid is display-only, so rows expose no default
+    /// action; the current row the list keys / type-ahead move
+    /// is real selectable state and is exposed as such.
     #[test]
     fn hotkey_bind_grid_carries_accessible_names() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -12199,11 +12200,13 @@ mod tests {
             2,
             "list and each row must both carry the row count"
         );
-        // Display-only: no fake selection or activation.
+        // The current row is selectable state; still no fake
+        // activation on display-only rows.
         assert!(
-            !bind.contains("accessible-item-selectable")
+            bind.contains("accessible-item-selectable: true;")
+                && bind.contains("accessible-item-selected: i == root.current-row;")
                 && !bind.contains("accessible-action-default"),
-            "display-only bind rows must not claim selectable/action semantics"
+            "bind rows must expose the current row without an action"
         );
     }
 

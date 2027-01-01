@@ -2234,7 +2234,94 @@ pub fn hotkey_bind_rows(entries: &[HotkeyBindEntry]) -> Vec<HotkeyBindRow> {
 // ---- Slint wrapper --------------------------------------------------------
 
 pub fn apply_hotkey_bind_rows(form: &HotkeyBindDialog, entries: &[HotkeyBindEntry]) {
+    use slint::ComponentHandle as _;
     form.set_rows(ModelRc::new(VecModel::from(hotkey_bind_rows(entries))));
+    // Type-ahead by macro file (command-list / launcher / Welcome
+    // idiom): printable chars within ~1s accumulate a prefix,
+    // repeating one char cycles its matches, and the match becomes
+    // the grid's current row scrolled into view. The rows have no
+    // action — this is how a keyboard user finds one binding
+    // among many instead of scrolling blind.
+    let files: Vec<String> = entries.iter().map(|e| e.file.clone()).collect();
+    let weak = form.as_weak();
+    let state = std::rc::Rc::new(std::cell::RefCell::new((
+        String::new(),
+        std::time::Instant::now(),
+    )));
+    form.on_type_ahead(move |text| {
+        let mut st = state.borrow_mut();
+        if st.1.elapsed() > std::time::Duration::from_millis(1000) {
+            st.0.clear();
+        }
+        // Named keys arrive as private-use/control text and never
+        // feed the search; Space only extends a live buffer (paths
+        // may contain it, bare Space does nothing).
+        let chars: Vec<char> = text
+            .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(c, '\u{e000}'..='\u{f8ff}')
+                    && (*c != ' ' || !st.0.is_empty())
+            })
+            .collect();
+        if chars.is_empty() {
+            return false;
+        }
+        // A run of the same char restarts so "zzz" cycles the
+        // z-rows instead of extending to a needle matching none.
+        if chars.len() == 1 && !st.0.is_empty() && st.0.chars().all(|c| c == chars[0]) {
+            st.0.clear();
+        }
+        st.0.extend(chars);
+        st.1 = std::time::Instant::now();
+        let needle = st.0.clone();
+        drop(st);
+        if let Some(form) = weak.upgrade() {
+            let cur = usize::try_from(form.get_current_row()).ok();
+            if let Some(row) = hotkey_bind_type_ahead_target(&files, &needle, cur) {
+                form.invoke_select_row(row as i32);
+            }
+        }
+        true
+    });
+}
+
+/// Pure type-ahead target over the macro-file column: the next row
+/// after `cur` (wrapping) whose file starts with `needle`, or has a
+/// path component starting with it (entries are full paths, so
+/// typing the file name's first letters jumps to it — the Welcome
+/// recent-list rule), case/Unicode-folded like the other
+/// type-ahead surfaces. Extending the buffer stays on `cur` while
+/// it still matches; a fresh or same-char-restarted buffer (one
+/// typed unit) cycles. `cur: None` starts at the first row.
+fn hotkey_bind_type_ahead_target(
+    files: &[String],
+    needle: &str,
+    cur: Option<usize>,
+) -> Option<usize> {
+    let n = files.len();
+    if n == 0 || needle.is_empty() {
+        return None;
+    }
+    let needle = crate::menu_nav::fold_type_ahead_text(needle);
+    let matches = |row: usize| {
+        let text = crate::menu_nav::fold_type_ahead_text(&files[row]);
+        text.starts_with(&needle)
+            || text.contains(&format!("/{needle}"))
+            || text.contains(&format!("\\{needle}"))
+    };
+    let cur = cur.filter(|&c| c < n);
+    if crate::menu_nav::type_ahead_is_extended(&needle) {
+        if let Some(cur) = cur {
+            if matches(cur) {
+                return Some(cur);
+            }
+        }
+    }
+    let start = cur.map(|c| c + 1).unwrap_or(0);
+    (0..n)
+        .map(|off| (start + off) % n)
+        .find(|&row| matches(row))
 }
 
 // ===========================================================================
@@ -5194,6 +5281,109 @@ mod tests {
         key(&form, Key::Home);
         assert_eq!(form.get_grid_scroll_y(), 0.0, "Home must scroll to top");
         form.hide().unwrap();
+    }
+
+    /// The grid rows are display-only (no per-row action), but a
+    /// keyboard user still needs to *find* a binding among many:
+    /// arrows scroll blind with no current row. Typing must
+    /// type-ahead by macro file name (Welcome/launcher idiom),
+    /// landing a visible current row and scrolling it into view;
+    /// repeating the char cycles its matches.
+    #[test]
+    fn hotkey_bind_grid_type_ahead_finds_row() {
+        crate::ui_test_harness::run_on_ui_thread(hotkey_bind_grid_type_ahead_finds_row_body);
+    }
+
+    fn hotkey_bind_grid_type_ahead_finds_row_body() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = HotkeyBindDialog::new().unwrap();
+        let entries: Vec<HotkeyBindEntry> = (0..40)
+            .map(|i| HotkeyBindEntry {
+                file: match i {
+                    30 => "/macros/zebra.mcr".into(),
+                    35 => "/macros/zoo.mcr".into(),
+                    _ => format!("/macros/m{i}.mcr"),
+                },
+                vk: 0x41,
+                modifier: MOD_CTRL,
+            })
+            .collect();
+        apply_hotkey_bind_rows(&form, &entries);
+        form.show().unwrap();
+        pump();
+        form.invoke_focus_primary();
+        pump();
+        let key = |form: &HotkeyBindDialog, text: &str| {
+            form.window().dispatch_event(WindowEvent::KeyPressed {
+                text: text.into(),
+            });
+            form.window().dispatch_event(WindowEvent::KeyReleased {
+                text: text.into(),
+            });
+            pump();
+        };
+        assert_eq!(form.get_grid_scroll_y(), 0.0);
+        assert_eq!(form.get_current_row(), 0, "current row starts first");
+        key(&form, "z");
+        let first = form.get_grid_scroll_y();
+        assert!(
+            first > 0.0 && first <= 30.0 * 22.0,
+            "typing z must scroll the zebra row into view, got {first}"
+        );
+        assert_eq!(form.get_current_row(), 30, "z lands on the zebra row");
+        key(&form, "z");
+        let second = form.get_grid_scroll_y();
+        assert!(
+            second >= first && second <= 35.0 * 22.0,
+            "repeating z must cycle to the zoo row, got {second} after {first}"
+        );
+        assert_eq!(form.get_current_row(), 35, "repeated z cycles to zoo");
+        key(&form, slint::SharedString::from(Key::Home).as_str());
+        assert_eq!(form.get_grid_scroll_y(), 0.0, "Home must scroll to top");
+        assert_eq!(form.get_current_row(), 0, "Home returns to first row");
+        // Arrows carry the current row with the scroll.
+        key(&form, slint::SharedString::from(Key::DownArrow).as_str());
+        assert_eq!(form.get_current_row(), 1);
+        assert_eq!(form.get_grid_scroll_y(), 22.0);
+        form.hide().unwrap();
+    }
+
+    #[test]
+    fn hotkey_bind_type_ahead_target_matches() {
+        let files: Vec<String> = [
+            "/macros/alpha.mcr",
+            "/macros/alpine.mcr",
+            "C:\\macros\\Beta.mcr",
+            "/other/gamma.mcr",
+        ]
+        .iter()
+        .map(|f| f.to_string())
+        .collect();
+        // Component start, case-insensitive; fresh char cycles.
+        assert_eq!(hotkey_bind_type_ahead_target(&files, "a", None), Some(0));
+        assert_eq!(hotkey_bind_type_ahead_target(&files, "a", Some(0)), Some(1));
+        assert_eq!(hotkey_bind_type_ahead_target(&files, "B", Some(1)), Some(2));
+        // Extended prefix stays on the current match, then narrows.
+        assert_eq!(hotkey_bind_type_ahead_target(&files, "alp", Some(0)), Some(0));
+        assert_eq!(
+            hotkey_bind_type_ahead_target(&files, "alpi", Some(0)),
+            Some(1)
+        );
+        // Full-path prefix also matches; no match is None.
+        assert_eq!(
+            hotkey_bind_type_ahead_target(&files, "/other", Some(0)),
+            Some(3)
+        );
+        assert_eq!(hotkey_bind_type_ahead_target(&files, "zzz", Some(0)), None);
+        assert_eq!(hotkey_bind_type_ahead_target(&[], "a", None), None);
     }
 
     // ---------------- Update dialogs --------------------------------------
