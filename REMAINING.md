@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  45f61062, targeted green `-j1` flock on merged head:
+  app parse_time 2/0, ui text_field_context_menu 4/0
+  Xvfb; both fail-first): a hand-edited scheduled
+  `Time: "9:30 PM"` silently fired at 09:00 on every
+  backend (minute part `"30 PM"` failed to parse and
+  defaulted to 0, hour never converted 12h->24h);
+  an AM/PM marker (plain/dotted, glued/spaced, any
+  case) is now honoured, other spellings keep the old
+  clamp/default. The text-field context menu
+  (Undo/Cut/Copy/Paste/Select All in every dialog)
+  answered only Up/Down, unlike every other menu
+  surface; Home/End/PageUp/PageDown now jump to
+  first/last enabled row like the main menus.
+  Residuals: other hand-edited time spellings
+  (`"21h30"`, `"9.30"`) still default, real
+  launchd/schtasks/AT/Wayland/Windows/macOS DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   1f2a7d88, targeted green `-j1` flock on merged head:
   engine hand_authored_separator_spellings 1/0, ui
   welcome_recent_list_type_ahead_picks 1/0 Xvfb; drained
