@@ -1462,7 +1462,15 @@ fn parse_entry_lenient(value: serde_json::Value) -> Option<HotkeyEntry> {
 fn apply_entry_field(entry: &mut HotkeyEntry, field: &str, value: &serde_json::Value) {
     match field {
         "Key" => {
-            if let Some(vk) = coerce_i32(value) {
+            // A key-name spelling (`"F9"`, `"enter"`) is what
+            // the chord label shows; dropping it to the 0
+            // default would silently unbind the entry. The
+            // numeric coercion runs first, so `"5"` stays VK 5.
+            if let Some(vk) = coerce_i32(value).or_else(|| {
+                value
+                    .as_str()
+                    .and_then(openrecorder_engine::settings_store::hotkey_key_from_name)
+            }) {
                 entry.vk = vk;
             }
         }
@@ -2770,6 +2778,34 @@ mod tests {
         assert_eq!(store.entries[0].modifier, 2);
         assert_eq!(store.entries[1].modifier, 4 | 8);
         assert_eq!(store.entries[2].modifier, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_name_spellings_load_as_named() {
+        // `Key: "F9"` is the spelling the chord label shows; it
+        // used to fall back to 0 and silently unbind the entry.
+        // Unknown names keep the 0 fallback, and a numeric string
+        // stays the numeric VK (`"5"` is VK 5, not D5).
+        let dir = std::env::temp_dir().join(format!("launcher-keynames-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[
+                {"Key":"F9","Modifier":2,"Path":"a.mcr","Enabled":true},
+                {"Key":"enter","Modifier":0,"Path":"b.mcr","Enabled":true},
+                {"Key":"Banana","Modifier":0,"Path":"c.mcr","Enabled":true},
+                {"Key":"5","Modifier":0,"Path":"d.mcr","Enabled":true}
+            ]}"#,
+        )
+        .unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries[0].vk, 120);
+        assert_eq!(store.entries[1].vk, 13);
+        assert_eq!(store.entries[2].vk, 0);
+        assert_eq!(store.entries[3].vk, 5);
         let _ = fs::remove_dir_all(&dir);
     }
 
