@@ -797,7 +797,20 @@ export component MainWindow inherits Window {
         // consumed while a dropdown is open or menu mode is active.
         // Modified keys (Ctrl+Arrow shortcuts etc.) fall through to the
         // KeyBindings below.
+        // Alt activates the menu bar on RELEASE, and only if no
+        // other key was pressed while it was held: Alt is a
+        // modifier first, so Alt+Tab / a configured Alt+hotkey
+        // chord must not leave menu mode stuck on (arrows would
+        // navigate the menu instead of the command list), and
+        // holding Alt must not auto-repeat the toggle. F10 keeps
+        // its press-side toggle but latches until release for the
+        // same repeat reason.
+        private property <bool> alt-menu-pending: false;
+        private property <bool> f10-down: false;
         key-pressed(event) => {
+            if (event.text != Key.Alt) {
+                self.alt-menu-pending = false;
+            }
             // `ShortcutKeys` on the Record/Play/Step menu items — the
             // configured hotkeys fire as menu shortcuts whenever the
             // main window is focused, even when global registration
@@ -824,13 +837,18 @@ export component MainWindow inherits Window {
                 && event.text == Key.Alt
                 && !event.modifiers.control && !event.modifiers.meta
                 && !event.modifiers.shift) {
-                root.menu-nav-key(6);
+                // Defer to key-released (see `alt-menu-pending`).
+                self.alt-menu-pending = true;
                 return accept;
             }
             if (!root.context-menu-visible && !root.toolstrip-popup-open
                 && event.text == Key.F10
                 && !event.modifiers.control && !event.modifiers.alt
                 && !event.modifiers.meta) {
+                if (self.f10-down) {
+                    return accept;
+                }
+                self.f10-down = true;
                 // Shift+F10 opens the focused control's ContextMenuStrip
                 // (lstContextMenu when the command list has focus);
                 // bare F10 activates the menu bar.
@@ -1045,6 +1063,24 @@ export component MainWindow inherits Window {
             // (the desktop UI MenuStrip letter-jump). Rust rejects
             // non-printable key text so specials fall through.
             if (root.menu-nav-char(event.text)) {
+                return accept;
+            }
+            reject
+        }
+        key-released(event) => {
+            if (event.text == Key.F10 && self.f10-down) {
+                self.f10-down = false;
+                return accept;
+            }
+            if (event.text == Key.Alt && self.alt-menu-pending) {
+                self.alt-menu-pending = false;
+                // A popup that opened while Alt was held (e.g. a
+                // right-click context menu) owns the keyboard now;
+                // menu mode must not toggle underneath it.
+                if (!root.context-menu-visible
+                    && !root.toolstrip-popup-open) {
+                    root.menu-nav-key(6);
+                }
                 return accept;
             }
             reject
