@@ -11480,6 +11480,22 @@ evidence from the named platform before it is marked done.
   triage, numpad-digit VK spellings in the fallback,
   DOC-20/decisions/glyph-halftone.
 
+- Two more audit slices merged 2027-01-01 (merged head
+  e22af6f6, targeted green `-j1` flock on merged head:
+  engine fuzz_fixtures 21/0, ui chord_action 3/0 Xvfb;
+  ui fail-first): the 8 pre-existing fuzz-fixture
+  failures were stale pins predating intentional
+  load-leniency slices (wheel case tolerance, FF0000
+  hex colour tails, GOTO whole-tail label); pins
+  refreshed with spot checks, no code bug, suite now
+  21/0. Stored numpad hotkey chords (VK 96-111) were
+  dead in the main window's focused fallback because
+  a numpad press delivers the top-row character; the
+  fallback now retries the numpad spelling after exact
+  matches, so both-bound precedence is unchanged.
+  Residuals: Separator VK 108 has no character
+  spelling, DOC-20/decisions/glyph-halftone.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
