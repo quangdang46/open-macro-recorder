@@ -11,8 +11,9 @@ removed 2026-11-29.
 ## Global format rules (apply to every file)
 
 - One command per line. Lines are **not trimmed** before parsing; only
-  `Trim() == ""` lines are skipped (`ReadCommandsFromFile`). Leading
-  whitespace makes a line unparseable (returns null / skipped).
+  `Trim() == ""` lines are skipped (`ReadCommandsFromFile`). Payload
+  fields keep their padding; the command keyword tolerates case and
+  padding variants (below).
 - Field separator is the literal string `" : "` (space-colon-space).
 - A trailing `" :"` (space-colon at end of line) is stripped before splitting.
 - Optional delay prefix `"<int> : "` prepends a `DelayCommand` when the int
@@ -20,8 +21,9 @@ removed 2026-11-29.
   (command still parses, no delay emitted). If the remainder is exactly
   `DELAY` the line is consumed entirely (`"500 : DELAY"` == `"DELAY : 500"`,
   `"0 : DELAY"` produces nothing).
-- Command names are **case-sensitive** (`Mouse`, `Keyboard`, `WAIT FOR`,
-  `OPEN WEBSITE`, `RASCONNECT`, `ENDIF`, `ENDREPEAT` ...).
+- Command names match up to ASCII case and padding (`mouse`, `MOUSE`,
+  ` goto : top`, `ENDIF ` trailing space, `exit  loop`); the canonical
+  spelling is what re-saves. Unknown names still parse to null.
 - Bare keywords matched before field split: `BREAKPOINT`, `ENDIF`, `ELSE`,
   `ENDREPEAT`, `EXIT LOOP`, `CLEAR CLIPBOARD`, `PAUSE PLAYBACK`, `PASTE`,
   `WAIT FOR CURSOR`. `LABEL`/`COMMENT` are prefix matches using
@@ -188,8 +190,8 @@ Expected outcomes per line (C# reference behaviour in brackets):
 |---|---|
 | empty, whitespace-only, tab-only lines | skipped |
 | `BOGUS COMMAND : ...`, `UNKNOWNKEYWORD` | null (unknown) |
-| `mouse :`, `MOUSE :` | null (case-sensitive) |
-| leading space / tab before `Keyboard` | null (no trim) |
+| `mouse :`, `MOUSE :` | **valid** — keyword case variant, canonical `Mouse` |
+| leading space / tab before `Keyboard` | **valid** — keyword padding tolerated |
 | `ENDIF :`, `ELSE :` | null — bare-keyword check runs **before** trailing-`" :"` strip, and `ENDIF`/`ELSE` have no `array[0]` case |
 | `DELAY` (bare) | error — `array[1]` missing (`int.Parse`) |
 | `LABEL`, `COMMENT`, `GOTO` bare | error — `Substring(8/10)` / `array[1]` out of range |
@@ -306,8 +308,8 @@ count is now derived from the directory rather than hardcoded).
 | `35-escapes-*` | `{#crlf#}` / ` :: ` escapes in text payloads, clipboard/C# payloads, window titles, and raw (non-unescaped) fields (`COMMENT`, `LABEL`, `GOTO`, `TYPE DATE`, `TYPE ENVIRONMENT`, `OPEN WEBSITE`, `DELETE FILE`, `COPY FILE`, `RASCONNECT`). |
 | `36-field-edge-*` | Empty-middle, numeric, trailing, and value edge fields across commands. |
 | `37-realworld-*` | Realistic end-to-end macro flows (daily report, file backup, game macro, login form, notepad note). |
-| `38-case-keywords` | Case-sensitivity sweep — lowercase/mixed-case keyword variants are skipped by the tolerant parser (0 commands); `DELAY`/`COMMENT` anchors keep the file non-empty. |
-| `39-label-comment-collisions` | `LABEL`/`COMMENT` `StartsWith` prefix collisions (`LABELS`/`LABELED`/`COMMENTED`/`COMMENTS`, missing-separator `LABEL:`) and lowercase `label`/`comment` producing nothing. |
+| `38-case-keywords` | Keyword case sweep — lowercase/mixed-case keyword variants parse to the canonical commands (24 commands; only `wait for cursor : 1`, a bare keyword with fields, is skipped). |
+| `39-label-comment-collisions` | `LABEL`/`COMMENT` `StartsWith` prefix collisions (`LABELS`/`LABELED`/`COMMENTED`/`COMMENTS`, missing-separator `LABEL:`) and lowercase `label`/`comment` parsing as `LABEL`/`COMMENT`. |
 | `40-bare-keyword-suffixes` | Bare keywords with ` :` suffixes/colons parse to nothing (bare match precedes the `" :"` strip); valid bare and field forms alongside. |
 | `41-repeat-minimal` | `REPEAT` short field forms — prompt/clipboard flags zero the count in the setters; `IF ITERATION EQUALS` mod-flag field. |
 | `42-empty-middle-payloads` | `X :  : y` empty-middle fields store `""` across file/window/clipboard/flow commands (`SHUTDOWN` excluded — empty int field is a parse error). |
@@ -346,7 +348,7 @@ tests pin the PORT's actual behaviour, not reference-confirmed outcomes.
 | `70-fuzz-culture-ignorable` | U+00AD soft hyphen / U+2060 / U+00A0 inside keyword, delay-prefix, separator and `KeyCode`/`R10` positions — ordinal vs linguistic `StartsWith`/`IndexOf`/`EndsWith`. Aborts line 9 (`int.Parse` on `\u{ad}R10`). | ABORT (VERIFY) |
 | `71-fuzz-enumparse-events` | `Mouse` event-name battery: whitespace-padded names, numeric discriminants (`522`, `+522`, `0522`, `0x204`, `5.0`, `-1`, `-2`), case variants, comma lists, u64 overflow; each emitted with `: 0` tail and bare (bare `Wheel` exposes the `array[4]` read -> abort line 2). | ABORT (VERIFY) |
 | `72-fuzz-image-payloads` | `FIND IMAGE`/`IF IMAGE` payload battery: real PNG/BMP/GIF/JPEG/TIFF/ICO decode + re-encode to canonical BMP; synthetic EMF/WMF headers; truncated/corrupt/invalid-base64/whitespace-only payloads; raw `\x0b` inside payload (only space/tab/CR/LF ignored). Aborts line 1 (field arity). | ABORT (VERIFY) |
-| `73-fuzz-multiline-crlf` | CRLF file through BOTH entries: file entry yields 23 commands; `parse_multiline` passes raw `Split('\n')` segments (trailing `\r` kept, matching the reference `ReadCommandsFromMultilineString`) so the 9 bare-keyword lines are SKIPPED -> 14 commands. File-vs-multiline divergence is reference-faithful — documented in `docs/internal design notes` (I11/BG18). | VALID (23 file / 14 multiline) |
+| `73-fuzz-multiline-crlf` | CRLF file through BOTH entries: file entry yields 23 commands; `parse_multiline` passes raw `Split('\n')` segments (trailing `\r` kept, matching the reference `ReadCommandsFromMultilineString`) so payload fields keep their `\r`, but the keyword match treats it as padding and the 9 bare-keyword lines parse too -> 23 commands. | VALID (23 file / 23 multiline) |
 | `74-fuzz-encoding-boms` | UTF-8 BOM + `DELAY`/`Mouse` -> 2 commands via `read_text_csharp`. | VALID (2 cmds) |
 | `74-fuzz-encoding-boms-invalid-utf8.bin` | Invalid UTF-8 battery (overlong, surrogate-in-UTF-8, truncated, 5-byte, `F8`, `FF`, >U+10FFFF) -> 15 U+FFFD; aborts line 3 (`DELAY : 7<FFFD>`). `.bin` — not scanned by corpus sweeps; dedicated test only. | ABORT (VERIFY) |
 | `74-fuzz-encoding-boms-lone-surrogate` | UTF-16LE BOM with lone surrogates -> U+FFFD at both ends; only `Mouse` survives -> 1 command. | VALID (1 cmd) |
@@ -360,7 +362,7 @@ tests pin the PORT's actual behaviour, not reference-confirmed outcomes.
 | `77-fuzz-coord-prefixes` | `R`/`C`/`RR`/`RC`/`r`/`R+5`/`R 5`/non-BMP X prefixes x Y variants; blind `ys.Substring(1)` (`R10 : 20` -> Y=0, `R10 : 5` -> `int.Parse("")`); `IF PIXEL COLOR EQUALS` lines all abort on hex `FF0000` (decimal `uint.Parse` — masks its coord matrix). 12 Mouse lines parse / 128 abort; file aborts line 1. | ABORT |
 | `78-fuzz-separators` | Exact `" : "` separator battery: double/missing/tab/NBSP/fullwidth separators, `GOTO :` vs `GOTO : ` asymmetry, exotic-whitespace-only lines (NBSP/U+200B/U+2007/U+3000/U+0085/U+2028/U+2029), embedded NUL/VT/FF. Aborts line 8 (`GOTO :`). Paste entry (`parse_command_string_auto` on `line.trim()`) covered separately — trims leading space, no delay prefix, `GOTO : ` paste-aborts. | ABORT |
 | `79-fuzz-escapes` | Per-family unescape battery: `{#crlf#}`/` :: ` in TYPE TEXT/SET CLIPBOARD/IF CLIPBOARD/IF MESSAGE vs title/csharp/raw LABEL/COMMENT/GOTO fields; malformed/case/nested escapes; `a  ::  b` non-match; LABEL-vs-GOTO `" : "` payload asymmetry. | VALID (33 cmds) |
-| `80-fuzz-keywords` | Bare-keyword suffix matrix (`ENDIF `, `ENDIF :`, `ENDIF ::`, lowercase, `PASTEBOARD`, `EXIT LOOPHOLE`…) + `LABEL`/`COMMENT` `Substring(8)`/`(10)` offset boundary lengths (len<8/10 abort; `LABEL😀` non-BMP VERIFY) + delay-prefix+LABEL forms + bare field keywords. 26 parse / 22 skip / 17 abort; file aborts line 26. | ABORT (VERIFY) |
+| `80-fuzz-keywords` | Bare-keyword suffix matrix (`ENDIF `, `ENDIF :`, `ENDIF ::`, lowercase, `PASTEBOARD`, `EXIT LOOPHOLE`…) + `LABEL`/`COMMENT` `Substring(8)`/`(10)` offset boundary lengths (len<8/10 abort; `LABEL😀` non-BMP VERIFY) + delay-prefix+LABEL forms + bare field keywords. 33 parse / 15 skip / 17 abort (padded/lowercase bare keywords parse; colon/suffix forms still skip); file aborts line 26. | ABORT (VERIFY) |
 | `81-fuzz-unknowns` | Unknown-line handling: Rust skip vs C# null->NRE whole-file divergence; `abortkey=Esc` trailer, empty `fields[0]`, CJK keyword, embedded NUL, over-long Mouse tail. 15 lines skip / 8 abort / 1 blank; file aborts line 11. | ABORT |
 | `82-fuzz-huge` | Pathological sizes (~3.8MB, 100 008 lines): 10k-separator GOTO/Mouse, 1MB LABEL, 1MB FIND IMAGE base64 (aborts line 4 — decode fails before the 100k `DELAY : 1` tail), alternating delay prefixes, 50k non-BMP LABEL chars, 500KB TYPE TEXT. `parse_commands_lossy` keeps the first 3 commands. | ABORT |
 | `83-fuzz-roundtrip` | `to_line`->parse identity battery: ` :: `/`{#crlf#}` escape round-trips, MOVE WINDOW `StateCode` swap (-1/3/99 -> 0), REPEAT setter ordering (prompt flag zeroes count), numeric mouse discriminants (999/-3 -> `Other(n)`, 526 -> HorizontalWheel), negative/wrapping rects (masked — `FF0000` hex color aborts first, line 22). | ABORT |

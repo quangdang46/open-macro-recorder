@@ -1326,11 +1326,11 @@ fn delay_prefix_fixtures_play_to_completion() {
             "{name}"
         );
         if name == "34-delay-prefix-whitespace.mcr" {
-            // The one surviving Mouse command (`100 :  Mouse` with a
-            // leading-space keyword parses as delay-only) -> exactly
-            // one cursor move + one Click down/up pair.
-            assert_eq!(f.rig.call_count("set_cursor_pos"), 1, "{name}");
-            assert_eq!(f.rig.call_count("send_mouse_button"), 2, "{name}");
+            // Both Mouse commands survive (the `100 :  Mouse`
+            // leading-space keyword parses too) -> two cursor
+            // moves + two Click down/up pairs.
+            assert_eq!(f.rig.call_count("set_cursor_pos"), 2, "{name}");
+            assert_eq!(f.rig.call_count("send_mouse_button"), 4, "{name}");
         } else {
             // values/quirks are pure DELAY streams — no input host
             // calls beyond the finish boilerplate.
@@ -1711,31 +1711,39 @@ fn realworld_fixtures_play_to_completion() {
 
 // ---------- corpus 38-44: case/label/keyword edges + vpn/shutdown ----------
 
-/// `38-case-keywords.mcr`: case-sensitivity sweep. ONLY the two
-/// exact-case lines produce commands — `DELAY : 1` and
-/// `COMMENT : case sweep`; every other keyword is lowercase or
-/// mixed-case (`delay`, `type text`, `DeLaY`, `MoUsE`, `EndIf`,
-/// `RePeAt`, `breakpoint`, `paste`, `shutdown : 1`, ...) and is
-/// skipped, so there is no BREAKPOINT to stop playback — the file is
-/// just a delay + a comment and finishes immediately.
+/// `38-case-keywords.mcr`: keyword case sweep. Lowercase/mixed-case
+/// keywords (`delay`, `type text`, `DeLaY`, `MoUsE`, `EndIf`,
+/// `RePeAt`, `breakpoint`, `paste`, `shutdown : 1`, ...) parse to
+/// the canonical commands instead of being silently dropped; only
+/// `wait for cursor : 1` (a bare keyword carrying fields) is
+/// skipped. Parse-only: playing it would hit the breakpoint, the
+/// shutdown and a wait-forever, by design of the sweep.
 #[test]
-fn case_keywords_fixture_plays_to_completion() {
-    let f = play_fixture("38-case-keywords.mcr");
-    assert!(wait_finished(&f, 10_000), "case keywords did not finish");
-    assert_eq!(finished_count(&f.events), 1);
-    // The lowercase `breakpoint`/`paste`/`shutdown` lines never parsed
-    // (send_key can't be asserted — the engine always releases the
-    // modifier keys on start/finish).
-    assert!(!f.rig.has_call("stop_playback"));
-    assert!(!f.rig.has_call("clipboard_clear"));
-    assert!(!f.rig.has_call("shutdown_system"));
+fn case_keywords_fixture_parses_canonically() {
+    let text = std::fs::read_to_string(format!("{FIXTURE_DIR}/38-case-keywords.mcr")).unwrap();
+    let cmds = mcr::parse_commands(&text).unwrap();
+    let lines: Vec<String> = cmds.iter().map(|c| c.lock().unwrap().to_line()).collect();
+    assert_eq!(lines.len(), 24, "{lines:?}");
+    for want in [
+        "DELAY : 5",
+        "TYPE TEXT : x",
+        "GOTO : x",
+        "ENDIF",
+        "BREAKPOINT",
+        "PASTE",
+        "SHUTDOWN : 1",
+        "Mouse : 1 : 2 : Click : 0 : 0 : 0",
+    ] {
+        assert!(lines.iter().any(|l| l == want), "missing {want}: {lines:?}");
+    }
 }
 
 /// `39-label-comment-collisions.mcr`: `LABELS`/`LABELED`/`COMMENTED`/
 /// `COMMENTS` hit the specified `StartsWith("LABEL")`/`StartsWith("COMMENT")`
 /// prefixes (payloads keep the suffix, e.g: label `S : spaced`),
 /// `LABEL:no_sep_more` parses via the same prefix, lowercase
-/// `label`/`comment`/`GOTO:ok` produce nothing. LABEL/COMMENT are
+/// `label`/`comment` parse as LABEL/COMMENT, `GOTO:ok` produces
+/// nothing (no separator). LABEL/COMMENT are
 /// no-ops, so the file is just DELAY + markers -> clean finish.
 #[test]
 fn label_comment_collisions_fixture_plays_to_completion() {

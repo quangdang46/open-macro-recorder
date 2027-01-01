@@ -291,24 +291,27 @@ fn read_text_csharp_rejects_fifo_without_blocking() {
 /// `parse_commands` on single-line input.
 #[test]
 fn malformed_lines_behave_per_manifest() {
-    // Unknown / case-mismatched / leading-whitespace lines -> empty.
-    for line in [
-        "BOGUS COMMAND : with fields",
-        "UNKNOWNKEYWORD",
-        "1e3 : DELAY", // scientific notation is not an int prefix -> unknown
-        "mouse : 1 : 2 : Click : 0 : 0 : 0",
-        "MOUSE : 1 : 2 : Click : 0 : 0 : 0",
-        " Keyboard : A : KeyPress",
-        "ENDIF :",
-        "ELSE :",
-        "100 : NOT A REAL COMMAND", // delay prefix still emits DELAY
+    // Unknown lines -> empty; keyword case/padding variants parse
+    // to the canonical command instead of being silently dropped.
+    for (line, want) in [
+        ("BOGUS COMMAND : with fields", vec![]),
+        ("UNKNOWNKEYWORD", vec![]),
+        // scientific notation is not an int prefix -> unknown
+        ("1e3 : DELAY", vec![]),
+        ("mouse : 1 : 2 : Click : 0 : 0 : 0", vec!["MOUSE"]),
+        ("MOUSE : 1 : 2 : Click : 0 : 0 : 0", vec!["MOUSE"]),
+        (" Keyboard : A : KeyPress", vec!["KEYBOARD"]),
+        ("ENDIF :", vec![]),
+        ("ELSE :", vec![]),
+        // delay prefix still emits DELAY
+        ("100 : NOT A REAL COMMAND", vec!["DELAY"]),
     ] {
         let r = mcr::parse_commands(line).unwrap();
-        if line == "100 : NOT A REAL COMMAND" {
-            assert_eq!(names(&r), vec!["DELAY".to_string()], "{line}");
-        } else {
-            assert!(r.is_empty(), "{line} should parse to nothing");
-        }
+        assert_eq!(
+            names(&r),
+            want.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "{line}"
+        );
     }
 
     // Bare keywords routed to factories that need fields -> ParseError.
@@ -1138,8 +1141,8 @@ fn parser_strips_line_start_boms_in_decoded_text() {
         lines_of(&mcr::parse_commands("GOTO : x\n\u{FEFF}LABEL : x\n").unwrap()),
         vec!["GOTO : x", "LABEL : x"]
     );
-    // Multiline entry: segment-start U+FEFF stripped, raw-`\r`
-    // behaviour unchanged (a bare keyword before `\r` still misses).
+    // Multiline entry: segment-start U+FEFF stripped; a bare
+    // keyword before `\r` parses (the `\r` is keyword padding).
     assert_eq!(
         lines_of(&mcr::parse_multiline("\u{FEFF}DELAY : 5\n\u{FEFF}ENDIF\n").unwrap()),
         vec!["DELAY : 5", "ENDIF"]
@@ -1148,7 +1151,7 @@ fn parser_strips_line_start_boms_in_decoded_text() {
         mcr::parse_multiline("\u{FEFF}ENDIF\r\nENDIF\n")
             .unwrap()
             .len(),
-        1
+        2
     );
     // Single-command entries.
     let one = mcr::parse_command_string_auto("\u{FEFF}DELAY : 6")
@@ -1848,10 +1851,9 @@ fn empty_macro_saves_as_empty_file_and_reloads() {
 /// macro must not drop, duplicate, reorder, or corrupt `COMMENT`
 /// rows, nor turn one into an executable command (or vice versa).
 /// The only lines that do not survive are the documented ones —
-/// blank/whitespace-only lines, hand-written comment markers
-/// (`#`, `//`, `;` — the format has no such syntax), and indented
-/// or lowercase `comment` lines, which are unknown lines because
-/// lines are parsed untrimmed and keywords are case-sensitive.
+/// blank/whitespace-only lines and hand-written comment markers
+/// (`#`, `//`, `;` — the format has no such syntax). Indented or
+/// lowercase `comment` lines survive as canonical `COMMENT` rows.
 /// Every case also asserts the second save is byte-identical to
 /// the first, so normalization happens at most once.
 #[test]
@@ -1877,16 +1879,16 @@ fn comment_and_blank_lines_round_trip_without_loss_or_duplication() {
             "COMMENT : a\n\n   \n\t\n\u{a0}\n\u{b}\n\u{c}\n\u{200b}\n\u{feff}\nCOMMENT : b\n",
             "COMMENT : a\nCOMMENT : b\n",
         ),
-        // Hand-written comment markers and indented/lowercase
-        // comment lines are unknown lines: dropped on save, and
-        // crucially never executed or resurrected as commands.
+        // Hand-written comment markers are unknown lines: dropped
+        // on save, never executed. Indented/lowercase comment
+        // lines are comments: kept, canonicalized once.
         ("# hello\nDELAY : 5\n", "DELAY : 5\n"),
         ("// hello\nDELAY : 5\n", "DELAY : 5\n"),
         ("; hello\nDELAY : 5\n", "DELAY : 5\n"),
-        (" COMMENT : x\nDELAY : 5\n", "DELAY : 5\n"),
-        ("\tCOMMENT : x\nDELAY : 5\n", "DELAY : 5\n"),
-        ("\u{a0}COMMENT : x\nDELAY : 5\n", "DELAY : 5\n"),
-        ("comment : x\n", ""),
+        (" COMMENT : x\nDELAY : 5\n", "COMMENT : x\nDELAY : 5\n"),
+        ("\tCOMMENT : x\nDELAY : 5\n", "COMMENT : x\nDELAY : 5\n"),
+        ("\u{a0}COMMENT : x\nDELAY : 5\n", "COMMENT : x\nDELAY : 5\n"),
+        ("comment : x\n", "COMMENT : x\n"),
         // Line endings normalize to LF exactly once: CRLF, lone
         // CR, mixed endings, and a missing final newline all keep
         // every comment, in order, with payloads intact.
@@ -1909,15 +1911,14 @@ fn comment_and_blank_lines_round_trip_without_loss_or_duplication() {
         // one becomes a real DELAY row before the comment, and
         // surrounding whitespace on the number is accepted. A
         // missing space before the colon makes the whole line
-        // unknown (comment dropped, no delay invented), while a
-        // doubled space after it leaves the delay but drops the
-        // comment — the documented unknown-line behaviour.
+        // unknown (comment dropped, no delay invented); a doubled
+        // space after it is keyword padding, comment kept.
         ("0 : COMMENT : x\n", "COMMENT : x\n"),
         ("-5 : COMMENT : x\n", "COMMENT : x\n"),
         (" 100 : COMMENT : x\n", "DELAY : 100\nCOMMENT : x\n"),
         ("\t100 : COMMENT : x\n", "DELAY : 100\nCOMMENT : x\n"),
         ("100: COMMENT : x\n", ""),
-        ("100 :  COMMENT : x\n", "DELAY : 100\n"),
+        ("100 :  COMMENT : x\n", "DELAY : 100\nCOMMENT : x\n"),
         // Unicode line/paragraph separators inside a payload are
         // not line terminators and survive verbatim.
         ("COMMENT : a\u{2028}b\n", "COMMENT : a\u{2028}b\n"),
