@@ -3956,15 +3956,24 @@ mod tests {
             );
             assert_eq!(cmds[0].lock().unwrap().to_line(), line, "text {text:?}");
         }
-        // Pre-existing lines load exactly as before.
+        // A pre-existing line still has one trailing " :" eaten
+        // by the strip. The lone-":" line older writers produced
+        // used to vanish entirely; the hand-authored-separator
+        // rescue now loads it as the ":" prompt it always
+        // spelled and re-saves it in the canonical sacrificial
+        // form, a fixed point (as for MESSAGE BOX).
         let cmds = crate::mcr::parse_commands("IF MESSAGE : abc :").unwrap();
         assert_eq!(
             cmds[0].lock().unwrap().describe(),
             vec!["IF MESSAGE".to_string(), "abc".to_string()]
         );
-        assert!(crate::mcr::parse_commands("IF MESSAGE : :")
-            .unwrap()
-            .is_empty());
+        let cmds = crate::mcr::parse_commands("IF MESSAGE : :").unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(
+            cmds[0].lock().unwrap().describe(),
+            vec!["IF MESSAGE".to_string(), ":".to_string()]
+        );
+        assert_eq!(cmds[0].lock().unwrap().to_line(), "IF MESSAGE : : :");
     }
 
     #[test]

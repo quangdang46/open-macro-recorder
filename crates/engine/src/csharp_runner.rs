@@ -4334,7 +4334,7 @@ mod tests {
         let dir = fresh_temp_dir().expect("temp dir");
         write_throwaway_project(&dir, "class Program {}", "net8.0", false, Some("8.0.404"))
             .expect("write throwaway project");
-        println!("OMR_CSHARP_TEMP_DIR={}", dir.display());
+        crate::out_line!("OMR_CSHARP_TEMP_DIR={}", dir.display());
     }
 
     /// `mkdir`'s mode is masked by the process umask, so under
