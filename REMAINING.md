@@ -11464,6 +11464,22 @@ evidence from the named platform before it is marked done.
   caption stay non-live, real AT and DOC-20; maintainer
   decisions, glyph/halftone oracle.
 
+- Two more audit slices merged 2027-01-01 (merged head
+  c4fd3c10, targeted green `-j1` flock on merged head:
+  engine coordinate_prefix 1/0, ui chord_action 2/0 Xvfb;
+  both fail-first): hand-edited lowercase/padded relative
+  coordinate prefixes (`r10`, `c-5`, ` R10`) aborted the
+  whole macro load; they now load and re-save canonical,
+  canonical quirks unchanged. The main window's focused
+  hotkey fallback compared stored VK/modifier mask exactly,
+  so an alias-spelled chord (Print VK 42 for PrintScreen)
+  shown bound in Settings was dead there when global
+  registration had failed; it now compares effective
+  chords like every other consumer. Residuals: 8
+  pre-existing fuzz-fixture failures at base need separate
+  triage, numpad-digit VK spellings in the fallback,
+  DOC-20/decisions/glyph-halftone.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
