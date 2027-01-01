@@ -337,15 +337,24 @@ export component WelcomeForm inherits DialogWindow {
             accessible-enabled: root.has-recent;
 
             capture-key-pressed(event) => {
+                // Bare keys only, like the settings-tab/radio/spin
+                // keys: Ctrl/Alt/Shift/Win+nav are not ListBox keys
+                // (single-select — no selection to extend) and must
+                // fall through instead of picking, which opens the
+                // file and closes the dialog. Type-ahead below
+                // keeps allowing Shift (uppercase letters).
+                let bare = !event.modifiers.control
+                    && !event.modifiers.alt && !event.modifiers.shift
+                    && !event.modifiers.meta;
                 // Any navigation key ends a live type-ahead search.
-                if (event.text == Key.DownArrow
+                if (bare && (event.text == Key.DownArrow
                         || event.text == Key.UpArrow
                         || event.text == Key.Home || event.text == Key.End
                         || event.text == Key.PageUp
-                        || event.text == Key.PageDown) {
+                        || event.text == Key.PageDown)) {
                     root.type-buffer = "";
                 }
-                if (event.text == Key.DownArrow) {
+                if (bare && event.text == Key.DownArrow) {
                     if (root.has-recent && root.shown-files.length > 0) {
                         root.sel-index = root.sel-index < 0
                             ? 0
@@ -353,7 +362,7 @@ export component WelcomeForm inherits DialogWindow {
                         root.recent-picked(root.sel-index);
                     }
                     accept
-                } else if (event.text == Key.UpArrow) {
+                } else if (bare && event.text == Key.UpArrow) {
                     if (root.has-recent && root.shown-files.length > 0) {
                         root.sel-index = root.sel-index < 0
                             ? root.shown-files.length - 1
@@ -361,9 +370,10 @@ export component WelcomeForm inherits DialogWindow {
                         root.recent-picked(root.sel-index);
                     }
                     accept
-                } else if (event.text == Key.Home || event.text == Key.End
+                } else if (bare && (event.text == Key.Home
+                        || event.text == Key.End
                         || event.text == Key.PageUp
-                        || event.text == Key.PageDown) {
+                        || event.text == Key.PageDown)) {
                     if (root.has-recent && root.shown-files.length > 0) {
                         root.sel-index = event.text == Key.Home ? 0
                             : event.text == Key.End
@@ -378,7 +388,7 @@ export component WelcomeForm inherits DialogWindow {
                         root.recent-picked(root.sel-index);
                     }
                     accept
-                } else if (event.text == Key.Return) {
+                } else if (bare && event.text == Key.Return) {
                     // C# WelcomeForm has NO AcceptButton — Enter on the
                     // focused ListBox does nothing (only arrows/click
                     // fire SelectedIndexChanged). Swallow the key.
