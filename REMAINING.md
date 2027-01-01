@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-01 (merged head
+  5dc657f2, targeted green `-j1` flock on merged head:
+  engine dotnet_regex 35/0, ui fresh-insert prefill 1/0
+  Xvfb; both fail-first): a regex mixing a named group
+  with a numbered backreference/conditional was Invalid
+  or tested the wrong group, because .NET numbers
+  unnamed groups before named ones while fancy-regex
+  numbers by opening paren; such patterns now route
+  whole to the .NET evaluator. Fresh REPEAT and
+  INCREMENT CLIPBOARD inserts prefilled 0, which an
+  untouched OK silently kept via stored-zero
+  preservation (zero-iteration loop / no-op increment)
+  even though a typed 0 is rejected; fresh inserts now
+  prefill 1, stored zeros still survive. Residuals:
+  other .NET regex divergences ($ before final newline
+  on Ready/Fancy routes, [\b], [^], a{,2}), MOVE WINDOW
+  fresh-insert 0 size, real AT and Windows/macOS/
+  desktop DOC-20; maintainer decisions, glyph/halftone
+  oracle.
+- Two more audit slices merged 2027-01-01 (merged head
   3ecc6a11, targeted green `-j1` flock on merged head:
   engine readability_probe 1/0, ui live_region 2/0
   Xvfb; engine fail-first with a real FIFO hang):
