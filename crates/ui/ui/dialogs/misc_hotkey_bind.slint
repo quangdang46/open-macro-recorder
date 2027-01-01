@@ -5,7 +5,7 @@
 // in the reference design, not in the specification). Grid listing macro
 // file / hotkey / modifiers rows fed by Rust + Close button.
 
-import { DialogKeyScope, DlgButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, DlgButton, WinFocusRect } from "../edit_dialog_base.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 // One row of the bind grid (mirrors the DataGridView rows).
@@ -80,6 +80,9 @@ export component HotkeyBindDialog inherits DialogWindow {
     // Row model fed by Rust (MacroBindings equivalent).
     in property <[HotkeyBindRow]> rows: [];
 
+    // Grid scroll offset (px, >= 0) — read by tests / AT clients.
+    out property <length> grid-scroll-y: -grid-flick.content-y;
+
     callback closed();
 
     // Column header strip (~20px) — same Fill width as the grid below.
@@ -141,16 +144,73 @@ export component HotkeyBindDialog inherits DialogWindow {
 
     // Data rows (~22px each). C# grid is Dock=Fill — it covers the
     // whole client and the Close button floats on top at bottom-right.
-    Flickable {
+    // The native DataGridView is a tab stop: without a focus scope
+    // here the grid was mouse-wheel-only and rows below the fold
+    // were unreachable by keyboard (Tab landed only on Close).
+    // Bare Up/Down scroll one row, PageUp/PageDown one page of
+    // whole rows, Home/End (bare or Ctrl) jump to the first/last
+    // rows, Left/Right scroll horizontally when the sizable window
+    // is narrower than the 496px columns — all clamped.
+    grid-kb := FocusScope {
         x: 12px;
         y: 34px;
         width: parent.width - 24px;
         height: parent.height - 34px;
-        content-width: 496px;
-        content-height: max(320px, root.rows.length * 22px);
         accessible-role: list;
         accessible-label: "Macro hotkey bindings";
         accessible-item-count: root.rows.length;
+
+        private property <length> content-h:
+            max(320px, root.rows.length * 22px);
+        private property <length> max-scroll-y:
+            max(0px, self.content-h - self.height);
+        private property <length> max-scroll-x:
+            max(0px, 496px - self.width);
+        private property <length> page-y:
+            max(22px, Math.floor(self.height / 22px) * 22px);
+
+        capture-key-pressed(event) => {
+            let bare = !event.modifiers.control && !event.modifiers.alt
+                && !event.modifiers.shift && !event.modifiers.meta;
+            let ctrl-home-end = event.modifiers.control
+                && !event.modifiers.alt && !event.modifiers.shift
+                && !event.modifiers.meta
+                && (event.text == Key.Home || event.text == Key.End);
+            if (!bare && !ctrl-home-end) {
+                return reject;
+            }
+            if (event.text == Key.DownArrow) {
+                grid-flick.content-y = max(
+                    grid-flick.content-y - 22px, -grid-kb.max-scroll-y);
+            } else if (event.text == Key.UpArrow) {
+                grid-flick.content-y = min(grid-flick.content-y + 22px, 0px);
+            } else if (event.text == Key.PageDown) {
+                grid-flick.content-y = max(
+                    grid-flick.content-y - grid-kb.page-y,
+                    -grid-kb.max-scroll-y);
+            } else if (event.text == Key.PageUp) {
+                grid-flick.content-y = min(
+                    grid-flick.content-y + grid-kb.page-y, 0px);
+            } else if (event.text == Key.Home) {
+                grid-flick.content-y = 0px;
+            } else if (event.text == Key.End) {
+                grid-flick.content-y = -grid-kb.max-scroll-y;
+            } else if (event.text == Key.RightArrow) {
+                grid-flick.content-x = max(
+                    grid-flick.content-x - 22px, -grid-kb.max-scroll-x);
+            } else if (event.text == Key.LeftArrow) {
+                grid-flick.content-x = min(grid-flick.content-x + 22px, 0px);
+            } else {
+                return reject;
+            }
+            accept
+        }
+
+    grid-flick := Flickable {
+        width: 100%;
+        height: 100%;
+        content-width: 496px;
+        content-height: grid-kb.content-h;
 
         VerticalLayout {
             spacing: 0px;
@@ -198,7 +258,24 @@ export component HotkeyBindDialog inherits DialogWindow {
                 }
             }
         }
+        // Clicking the grid focuses it like the native control
+        // (rows themselves are display-only Rectangles).
+        TouchArea {
+            width: 496px;
+            height: grid-kb.content-h;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    grid-kb.focus();
+                }
+            }
+        }
     }
+
+    grid-fr := WinFocusRect {
+        line-color: root.chrome-high-contrast ? root.chrome-client-hc-window-text : #000000;
+        visible: parent.has-focus;
+    }
+    } // grid-kb
 
     // btnClose bottom-right (anchored BR in the desktop UI).
     btn-close := DlgButton {
@@ -219,4 +296,13 @@ export component HotkeyBindDialog inherits DialogWindow {
         clicked => { root.closed(); }
     }
     } // dlg-keys
+
+    /// The grid is the dialog's payload and its first tab stop —
+    /// focus it on open so the list keys work before the first
+    /// click/Tab (and claim the field focus so the dialog scope's
+    /// open timer does not reclaim it).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        grid-kb.focus();
+    }
 }
