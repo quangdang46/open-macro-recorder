@@ -115,11 +115,17 @@ export component EditMouseForm inherits EditDialogBase {
         // F2 captures the cursor position and F3 hides the recorder on
         // release, not press.
         key-released(event) => {
-            if (event.text == Key.F2) {
+            // Bare F2/F3 only: a modified chord (Ctrl/Alt/Shift/
+            // Win+F2/F3) is not the capture/hide key and must
+            // fall through instead of overwriting X/Y or hiding
+            // the recorder.
+            let bare = !event.modifiers.control && !event.modifiers.alt
+                && !event.modifiers.shift && !event.modifiers.meta;
+            if (bare && event.text == Key.F2) {
                 root.capture-position();
                 return accept;
             }
-            if (event.text == Key.F3) {
+            if (bare && event.text == Key.F3) {
                 root.hide-recorder();
                 return accept;
             }

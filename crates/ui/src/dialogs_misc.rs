@@ -2570,6 +2570,193 @@ mod tests {
         form.hide().unwrap();
     }
 
+    /// Bare-key dialog actions are exact bare chords, like the
+    /// settings-tab and radio-group arrows: a modified chord is
+    /// not the bare key and must fall through. The spin field
+    /// stepped on Ctrl/Alt/Shift+Up/Down (Shift+arrow is text
+    /// selection in the edit part, Win/Cmd+arrow is window/text
+    /// navigation), the track bar moved on modified
+    /// arrows/Page/Home/End, and F2/F3 fired on modified chords
+    /// (Ctrl/Alt/Shift+F2 overwrote the captured position/colour
+    /// or confirmed the colour picker, Ctrl+F3 hid the recorder).
+    #[test]
+    fn modified_bare_key_chords_do_not_trigger_dialog_actions() {
+        crate::ui_test_harness::run_on_ui_thread(
+            modified_bare_key_chords_do_not_trigger_dialog_actions_body,
+        );
+    }
+
+    fn modified_bare_key_chords_do_not_trigger_dialog_actions_body() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use slint::platform::{Key, PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        fn press<W: slint::ComponentHandle>(form: &W, k: Key) {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            pump();
+        }
+        fn release<W: slint::ComponentHandle>(form: &W, k: Key) {
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+            pump();
+        }
+        fn key<W: slint::ComponentHandle>(form: &W, k: Key) {
+            press(form, k);
+            release(form, k);
+        }
+        fn chord<W: slint::ComponentHandle>(form: &W, modifier: Key, k: Key) {
+            press(form, modifier);
+            key(form, k);
+            release(form, modifier);
+        }
+        fn click<W: slint::ComponentHandle>(form: &W, x: f32, y: f32) {
+            let pos = slint::LogicalPosition::new(x, y);
+            form.window().dispatch_event(WindowEvent::PointerPressed {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+            form.window().dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button: PointerEventButton::Left,
+            });
+            pump();
+        }
+
+        // WinSpinInt (interface scale) + WinTrackBar (playback
+        // speed) on the Settings form.
+        let form = SettingsForm::new().unwrap();
+        apply_settings_draft_to_form(&SettingsDraft::from_settings(&Settings::default()), &form);
+        form.show().unwrap();
+        pump();
+        click(&form, 210.0, 343.0);
+        form.set_ui_scale_percent(100);
+        pump();
+        for modifier in [Key::Control, Key::Alt, Key::Shift] {
+            chord(&form, modifier, Key::UpArrow);
+            assert_eq!(
+                form.get_ui_scale_percent(),
+                100,
+                "modified Up must not step the spin field"
+            );
+            chord(&form, modifier, Key::DownArrow);
+            assert_eq!(
+                form.get_ui_scale_percent(),
+                100,
+                "modified Down must not step the spin field"
+            );
+        }
+        key(&form, Key::UpArrow);
+        assert_eq!(form.get_ui_scale_percent(), 101, "bare Up must step");
+        key(&form, Key::DownArrow);
+        assert_eq!(form.get_ui_scale_percent(), 100, "bare Down must step");
+
+        form.set_current_tab(2);
+        pump();
+        click(&form, 241.0, 110.0);
+        form.set_speed_position(5.0);
+        pump();
+        for modifier in [Key::Control, Key::Alt, Key::Shift] {
+            for k in [
+                Key::RightArrow,
+                Key::LeftArrow,
+                Key::UpArrow,
+                Key::DownArrow,
+                Key::PageUp,
+                Key::PageDown,
+                Key::Home,
+                Key::End,
+            ] {
+                chord(&form, modifier, k);
+                assert_eq!(
+                    form.get_speed_position(),
+                    5.0,
+                    "modified {k:?} must not move the track bar"
+                );
+            }
+        }
+        key(&form, Key::RightArrow);
+        assert_eq!(form.get_speed_position(), 6.0, "bare Right must move");
+        key(&form, Key::Home);
+        assert_eq!(form.get_speed_position(), 1.0, "bare Home must jump");
+        key(&form, Key::End);
+        assert_eq!(form.get_speed_position(), 10.0, "bare End must jump");
+        form.hide().unwrap();
+
+        // EditMouseForm F2 (capture position) / F3 (hide recorder).
+        let mouse = crate::EditMouseForm::new().unwrap();
+        mouse.set_poll_active(false);
+        let captures = Rc::new(Cell::new(0));
+        let hides = Rc::new(Cell::new(0));
+        {
+            let captures = Rc::clone(&captures);
+            mouse.on_capture_position(move || captures.set(captures.get() + 1));
+            let hides = Rc::clone(&hides);
+            mouse.on_hide_recorder(move || hides.set(hides.get() + 1));
+        }
+        mouse.show().unwrap();
+        pump();
+        mouse.invoke_focus_primary();
+        pump();
+        for modifier in [Key::Control, Key::Alt, Key::Shift] {
+            chord(&mouse, modifier, Key::F2);
+            chord(&mouse, modifier, Key::F3);
+        }
+        assert_eq!(captures.get(), 0, "modified F2 must not capture");
+        assert_eq!(hides.get(), 0, "modified F3 must not hide");
+        key(&mouse, Key::F2);
+        assert_eq!(captures.get(), 1, "bare F2 must capture");
+        key(&mouse, Key::F3);
+        assert_eq!(hides.get(), 1, "bare F3 must hide");
+        mouse.hide().unwrap();
+
+        // EditFindPixelForm F2 (sample colour).
+        let find = crate::EditFindPixelForm::new().unwrap();
+        let picks = Rc::new(Cell::new(0));
+        {
+            let picks = Rc::clone(&picks);
+            find.on_f2_pick(move || picks.set(picks.get() + 1));
+        }
+        find.show().unwrap();
+        pump();
+        find.invoke_focus_primary();
+        pump();
+        for modifier in [Key::Control, Key::Alt, Key::Shift] {
+            chord(&find, modifier, Key::F2);
+        }
+        assert_eq!(picks.get(), 0, "modified F2 must not pick");
+        key(&find, Key::F2);
+        assert_eq!(picks.get(), 1, "bare F2 must pick");
+        find.hide().unwrap();
+
+        // ColorPickerForm F2 (confirm pick and close).
+        let picker = crate::ColorPickerForm::new().unwrap();
+        picker.set_poll_active(false);
+        let confirms = Rc::new(Cell::new(0));
+        {
+            let confirms = Rc::clone(&confirms);
+            picker.on_confirm(move || confirms.set(confirms.get() + 1));
+        }
+        picker.show().unwrap();
+        pump();
+        for modifier in [Key::Control, Key::Alt, Key::Shift] {
+            chord(&picker, modifier, Key::F2);
+        }
+        assert_eq!(confirms.get(), 0, "modified F2 must not confirm");
+        key(&picker, Key::F2);
+        assert_eq!(confirms.get(), 1, "bare F2 must confirm");
+        picker.hide().unwrap();
+    }
+
     #[test]
     fn settings_round_trip_preserves_all_fields() {
         let s = Settings {
