@@ -32,8 +32,9 @@ use crate::commands_wait::{
 };
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{
-    culture_starts_with, keycode_escape_tail, vk_by_key_name, ClipboardCompareType,
-    CoordinatesMode, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
+    culture_starts_with, is_unbound_key_name, keycode_escape_tail, vk_by_key_name,
+    ClipboardCompareType, CoordinatesMode, HotkeyModifiers, KeyboardEventType, MouseEventCodes,
+    Rect,
 };
 
 /// Shared `fields[0]`-dispatch prelude: every parser here only handles the
@@ -655,6 +656,70 @@ impl CommandParser for InputParser {
 // REPEAT + WAIT family (commands_wait)
 // ---------------------------------------------------------------------------
 
+/// The `describe()` detail columns of a WAIT FOR USER command, as
+/// shown in the command list: `<chord> : <ms>`, where the chord is
+/// `any` or a `Shift+Ctrl+Alt+Windows+<key>` spelling. A
+/// hand-authored line copying those columns used to abort the
+/// whole load (`int.Parse` on the chord). No canonical line can
+/// match: its key field is numeric, so a numeric first field
+/// (including a truncated canonical line, whose second field is
+/// the modifier mask) is left to the canonical parse, as is any
+/// unknown chord — both keep their existing errors. A recognised
+/// chord with a malformed timeout is still a parse error.
+fn parse_wait_for_user_describe_columns(
+    fields: &[&str],
+) -> Option<Result<WaitForUserCommand, String>> {
+    if fields.len() != 3 && !(fields.len() == 4 && fields[3].trim().is_empty()) {
+        return None;
+    }
+    let chord = fields[1].trim();
+    if parse_int(chord).is_ok() {
+        return None;
+    }
+    let mut c = WaitForUserCommand::new();
+    if chord.eq_ignore_ascii_case("any") {
+        c.wait_for_anything = true;
+    } else {
+        let parts: Vec<&str> = chord.split('+').map(str::trim).collect();
+        if parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        let mut modifiers = HotkeyModifiers::NONE;
+        for part in &parts[..parts.len() - 1] {
+            modifiers = modifiers
+                | if part.eq_ignore_ascii_case("shift") {
+                    HotkeyModifiers::SHIFT
+                } else if part.eq_ignore_ascii_case("ctrl") || part.eq_ignore_ascii_case("control")
+                {
+                    HotkeyModifiers::CONTROL
+                } else if part.eq_ignore_ascii_case("alt") {
+                    HotkeyModifiers::ALT
+                } else if part.eq_ignore_ascii_case("windows") || part.eq_ignore_ascii_case("win") {
+                    HotkeyModifiers::WIN
+                } else {
+                    return None;
+                };
+        }
+        let key_name = parts[parts.len() - 1];
+        let key = if is_unbound_key_name(key_name) {
+            0
+        } else {
+            vk_by_key_name(key_name)
+        };
+        if key == 0 && !is_unbound_key_name(key_name) {
+            return None;
+        }
+        c.wait_for_anything = false;
+        c.key = key;
+        c.modifiers = modifiers;
+    }
+    Some(
+        parse_int64_saturating(fields[2])
+            .map(|ms| c.pause_in_milliseconds = ms.saturating_abs())
+            .map(|()| c),
+    )
+}
+
 /// Bare `WAIT FOR CURSOR`; fields `REPEAT`, `WAIT FOR USER`, `WAIT FOR`,
 /// `WAIT FOR PROCESS`.
 pub struct WaitParser;
@@ -786,6 +851,9 @@ impl CommandParser for WaitParser {
                 // aborting the whole load; a malformed spelling is
                 // still a parse error.
                 "WAIT FOR USER" => {
+                    if let Some(describe) = parse_wait_for_user_describe_columns(&fields) {
+                        return Ok(mcr::shared_command(describe?));
+                    }
                     let mut c = WaitForUserCommand::new();
                     if let Some(raw) = fields.get(4) {
                         c.pause_in_milliseconds = parse_int64_saturating(raw)?.saturating_abs();
@@ -2432,6 +2500,72 @@ mod tests {
             "WAIT FOR USER : 120 : 4 : 0 : 5000"
         );
         assert!(crate::mcr::parse_commands("WAIT FOR USER : garbage : 4 : 0 : 5000").is_err());
+    }
+
+    #[test]
+    fn describe_detail_columns_of_wait_for_user_load() {
+        // The command list shows WAIT FOR USER as the resume
+        // chord (or `any`) plus the timeout (`WAIT FOR USER |
+        // Ctrl+Alt+X | 5000`), while the file line is numeric
+        // (`WAIT FOR USER : 88 : 3 : 0 : 5000`). A hand-authored
+        // line copying the displayed columns aborted the whole
+        // load on `int.Parse("Ctrl+Alt+X")` (likewise `any`).
+        // The displayed form loads as the same command and
+        // re-saves canonically; a purely numeric first field
+        // keeps its canonical reading, so a truncated canonical
+        // line (`5 : 5000` = key 5, modifiers 5000) is not
+        // reinterpreted as the digit key the list would show.
+        let cases = [
+            (
+                "WAIT FOR USER : Ctrl+Alt+X : 5000",
+                "WAIT FOR USER : 88 : 3 : 0 : 5000",
+            ),
+            (
+                "WAIT FOR USER : Shift+Ctrl+Alt+Windows+P : 0",
+                "WAIT FOR USER : 80 : 15 : 0 : 0",
+            ),
+            (
+                "wait for user : any : 2500",
+                "WAIT FOR USER : 88 : 3 : 1 : 2500",
+            ),
+            (
+                "WAIT FOR USER : F9 : 100",
+                "WAIT FOR USER : 120 : 0 : 0 : 100",
+            ),
+            (
+                "WAIT FOR USER : Shift+Ctrl+1 : -500",
+                "WAIT FOR USER : 49 : 6 : 0 : 500",
+            ),
+            (
+                "WAIT FOR USER : PageUp : 0 : ",
+                "WAIT FOR USER : 33 : 0 : 0 : 0",
+            ),
+            ("WAIT FOR USER : None : 0", "WAIT FOR USER : 0 : 0 : 0 : 0"),
+            (
+                "WAIT FOR USER : 120 : 4 : 0 : 5000",
+                "WAIT FOR USER : 120 : 4 : 0 : 5000",
+            ),
+            (
+                "WAIT FOR USER : 5 : 5000",
+                "WAIT FOR USER : 5 : 5000 : 0 : 0",
+            ),
+        ];
+        for (line, canonical) in cases {
+            let commands =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
+        }
+        // Unknown chords/keys and a malformed timeout still
+        // abort, exactly as garbage canonical fields do.
+        for line in [
+            "WAIT FOR USER : Ctrl+Banana : 5000",
+            "WAIT FOR USER : Banana : 5000",
+            "WAIT FOR USER : any : garbage",
+            "WAIT FOR USER : Ctrl+Alt+X : garbage",
+        ] {
+            assert!(crate::mcr::parse_commands(line).is_err(), "{line}");
+        }
     }
 
     #[test]
