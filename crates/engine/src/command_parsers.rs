@@ -18,7 +18,8 @@ use crate::commands::input::{
     PasteCommand, SetClipboardCommand, TypeDateCommand, TypeEnvironmentCommand, TypeTextCommand,
 };
 use crate::commands::misc::{
-    self, caption_and_regex_flag, field, flag_field, parse_int, parse_int64_saturating, parse_uint,
+    self, caption_and_regex_flag, colon_flag_value, field, flag_field, flag_value, parse_int,
+    parse_int64_saturating, parse_uint,
 };
 use crate::commands_if::{
     IfClipboardCommand, IfCurIterCommand, IfFileExistsCommand, IfImageCommand, IfMessageCommand,
@@ -131,7 +132,7 @@ fn wait_tail(fields: &[&str], start: usize) -> Result<(String, bool, i64, bool),
         && !mode_like(fields[start])
         && mode_like(fields[fields.len() - 3])
         && parse_int64_saturating(fields[fields.len() - 2]).is_ok()
-        && matches!(fields[fields.len() - 1], "0" | "1")
+        && flag_value(fields[fields.len() - 1]).is_some()
     {
         Some(fields.len() - 3)
     } else {
@@ -175,7 +176,7 @@ fn wait_tail(fields: &[&str], start: usize) -> Result<(String, bool, i64, bool),
             // succeeded; a missing/bad index leaves regex=false but
             // keeps the parsed ms (sequential semantics).
             if let Ok(f) = field(fields, start + 2) {
-                regex = f == "1";
+                regex = flag_value(f).unwrap_or(false);
             }
         }
     }
@@ -446,12 +447,8 @@ impl CommandParser for InputParser {
                     // lines (flag-like positional field, prompt
                     // separators included) parse exactly as
                     // before.
-                    let flag_like = |f: &str| matches!(f, "0" | "1");
-                    let colon_flag = |f: &str| match f {
-                        ": 0" => Some("0"),
-                        ": 1" => Some("1"),
-                        _ => None,
-                    };
+                    let flag_like = |f: &str| flag_value(f).is_some();
+                    let colon_flag = colon_flag_value;
                     let (text, flag, prompt) = if fields.len() > 2 && !flag_like(fields[2]) {
                         match (2..fields.len()).find(|&i| {
                             colon_flag(fields[i]).is_some() || (i > 2 && flag_like(fields[i]))
@@ -464,7 +461,7 @@ impl CommandParser for InputParser {
                                 }
                                 (
                                     text,
-                                    colon.unwrap_or(fields[i]) == "1",
+                                    colon.or_else(|| flag_value(fields[i])).unwrap_or(false),
                                     (i + 1 < fields.len()).then(|| fields[i + 1..].join(" : ")),
                                 )
                             }
@@ -530,10 +527,10 @@ impl CommandParser for WaitParser {
                     let mut c = RepeatCommand::new();
                     c.repeat_count = parse_int64_saturating(field(&fields, 1)?)?;
                     if let Some(f) = fields.get(2) {
-                        c.set_prompt_number_repeats(*f == "1");
+                        c.set_prompt_number_repeats(flag_value(f).unwrap_or(false));
                     }
                     if let Some(f) = fields.get(3) {
-                        c.set_clipboard_number_repeats(*f == "1");
+                        c.set_clipboard_number_repeats(flag_value(f).unwrap_or(false));
                     }
                     // Prompt text is emitted raw, so a separator
                     // inside it yields extra fields: past the
@@ -571,12 +568,8 @@ impl CommandParser for WaitParser {
                     // `: 1 : 5` before the real tail still re-joins
                     // whole; extra trailing fields after either
                     // tail stay ignored.
-                    let flag_like = |f: &str| matches!(f, "0" | "1");
-                    let colon_flag = |f: &str| match f {
-                        ": 0" => Some(false),
-                        ": 1" => Some(true),
-                        _ => None,
-                    };
+                    let flag_like = |f: &str| flag_value(f).is_some();
+                    let colon_flag = colon_flag_value;
                     let anchored = fields.len() > 7
                         && (flag_like(fields[fields.len() - 2])
                             || colon_flag(fields[fields.len() - 2]).is_some())
@@ -605,13 +598,17 @@ impl CommandParser for WaitParser {
                         let (random, upper) = if anchored {
                             (
                                 colon_flag(fields[fields.len() - 2])
-                                    .unwrap_or(fields[fields.len() - 2] == "1"),
+                                    .or_else(|| flag_value(fields[fields.len() - 2]))
+                                    .unwrap_or(false),
                                 fields[fields.len() - 1],
                             )
                         } else if positional_colon {
                             (colon_flag(fields[5]).unwrap(), fields[6])
                         } else {
-                            (field(&fields, 5)? == "1", field(&fields, 6)?)
+                            (
+                                flag_value(field(&fields, 5)?).unwrap_or(false),
+                                field(&fields, 6)?,
+                            )
                         };
                         c.set_random_number_repeats(random);
                         c.random_repeats_upper_limit = parse_int64_saturating(upper)?;
@@ -800,14 +797,10 @@ impl CommandParser for IfParser {
                 // With no tail-like pair anywhere and a non-flag
                 // positional field, the whole tail is the
                 // compared text at the defaults.
-                let flag_like = |f: &str| matches!(f, "0" | "1");
-                let compare_like = |f: &str| matches!(f, "0" | "1" | "2" | "3");
+                let flag_like = |f: &str| flag_value(f).is_some();
+                let compare_like = |f: &str| matches!(f.trim(), "0" | "1" | "2" | "3");
                 let pair_like = |a: &str, b: &str| flag_like(a) && compare_like(b);
-                let colon_flag = |f: &str| match f {
-                    ": 0" => Some("0"),
-                    ": 1" => Some("1"),
-                    _ => None,
-                };
+                let colon_flag = colon_flag_value;
                 let anchored = fields.len() >= 4
                     && (pair_like(fields[fields.len() - 2], fields[fields.len() - 1])
                         || (colon_flag(fields[fields.len() - 2]).is_some()
@@ -829,7 +822,9 @@ impl CommandParser for IfParser {
                     (
                         text,
                         Some((
-                            colon.unwrap_or(fields[fields.len() - 2]),
+                            colon
+                                .or_else(|| flag_value(fields[fields.len() - 2]))
+                                .unwrap_or(false),
                             fields[fields.len() - 1],
                         )),
                     )
@@ -839,7 +834,9 @@ impl CommandParser for IfParser {
                     (
                         field(&fields, 1)?.to_string(),
                         match (fields.get(2), fields.get(3)) {
-                            (Some(f2), f3) => Some((*f2, f3.copied().unwrap_or(""))),
+                            (Some(f2), f3) => {
+                                Some((flag_value(f2).unwrap_or(false), f3.copied().unwrap_or("")))
+                            }
                             _ => None,
                         },
                     )
@@ -848,9 +845,9 @@ impl CommandParser for IfParser {
                 let mut contains = false;
                 let mut compare_type = ClipboardCompareType::Equals;
                 if let Some((f2, f3)) = tail {
-                    not_equals = f2 == "1";
-                    contains = f3 == "1";
-                    compare_type = match f3 {
+                    not_equals = f2;
+                    contains = flag_value(f3).unwrap_or(false);
+                    compare_type = match f3.trim() {
                         "1" => ClipboardCompareType::Contains,
                         "2" => ClipboardCompareType::GreaterThan,
                         "3" => ClipboardCompareType::Empty,
@@ -904,7 +901,7 @@ impl CommandParser for IfParser {
                 color: parse_uint(field(&fields, 1)?)?,
                 // C# reads `array[2]` unguarded in the object initializer —
                 // a 2-field line throws IndexOutOfRange and aborts the load.
-                foreground_window_only: field(&fields, 2)? == "1",
+                foreground_window_only: flag_value(field(&fields, 2)?).unwrap_or(false),
                 search_in_rect: flag_field(&fields, 3),
                 rectangle_to_search_in: pixel_rect(&fields)?,
             }),
@@ -1082,6 +1079,82 @@ mod tests {
             (
                 "WAIT FOR : Notepad : vanish : 5000 : 0",
                 "WAIT FOR : Notepad : disappear : 5000 : 0",
+            ),
+        ] {
+            assert_eq!(round_trip(line), expected, "`{line}`");
+        }
+    }
+
+    #[test]
+    fn padded_flag_fields_tolerate_padding_variants() {
+        // Hand-authored lines with extra spaces around a `0`/`1`
+        // flag field (`:  1`, or a trailing space at end of line):
+        // every flag read compared the field exactly to `"1"`, so a
+        // padded `1` silently loaded as false and re-saved as `0`
+        // — regex matching, not-equals, prompt-for-value and the
+        // like flipped off. Numeric fields already tolerate the
+        // padding (`int.Parse` grammar) and the word fields trim
+        // (mouse/keyboard events, WAIT mode); flags were the odd
+        // one out. Only padding is tolerated: `01`/`true` stay
+        // false, as the mouse `useCurXY` pin requires.
+        let round_trip = |line: &str| -> String {
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        for (line, expected) in [
+            // Regex flag as the last field, padded both ways.
+            (
+                "WAIT FOR : Notepad : appear : 5000 :  1",
+                "WAIT FOR : Notepad : appear : 5000 : 1",
+            ),
+            (
+                "IF WINDOW EXISTS : Notepad : 1 ",
+                "IF WINDOW EXISTS : Notepad : 1",
+            ),
+            // Caption ending in " :" merges its colon into the
+            // flag field; the merged spelling tolerates padding
+            // after the colon too.
+            (
+                "CLOSE WINDOW : Notepad : :  1",
+                "CLOSE WINDOW : Notepad : : 1",
+            ),
+            // Middle-field text before its flag (anchoring path);
+            // prompt mode masks the stored text on save.
+            (
+                "SET CLIPBOARD : hello :  1 : prompt",
+                "SET CLIPBOARD :  : 1 : prompt",
+            ),
+            // Not-equals flag and compare-type discriminant.
+            (
+                "IF CLIPBOARD EQUALS : hello :  1 :  2",
+                "IF CLIPBOARD EQUALS : hello : 1 : 2",
+            ),
+            // Prompt-for-repeats flag; the setter zeroes the count.
+            (
+                "REPEAT : 0 :  1 : 0 : How many : 0 : 0",
+                "REPEAT : 0 : 1 : 0 : How many : 0 : 0",
+            ),
+            // Foreground-only flag.
+            (
+                "FIND PIXEL : 255 :  1 : 0 : 0 : 0 : 0 : 0",
+                "FIND PIXEL : 255 : 1 : 0 : 0 : 0 : 0 : 0",
+            ),
+            // Run-as-administrator flag after raw arguments.
+            (
+                "OPEN FILE : tool.exe : args :  1",
+                "OPEN FILE : tool.exe : args : 1",
+            ),
+            // Non-padding spellings stay false.
+            (
+                "IF WINDOW EXISTS : Notepad : 01",
+                "IF WINDOW EXISTS : Notepad : 0",
+            ),
+            (
+                "IF WINDOW EXISTS : Notepad : true",
+                "IF WINDOW EXISTS : Notepad : 0",
             ),
         ] {
             assert_eq!(round_trip(line), expected, "`{line}`");
