@@ -2916,6 +2916,56 @@ fn exact_coerce_bool(value: &serde_json::Value) -> Option<bool> {
     }
 }
 
+/// The modifier flags a hand-edited name spelling denotes, or
+/// `None` when any token is unknown. The stored form is the
+/// raw flag integer (Alt=1, Control=2, Shift=4, Win=8), but
+/// every surface the user sees names the modifiers instead —
+/// the chord label is `Shift+Ctrl+Alt+Windows+P`
+/// (`keys_representation`) and the C# `[Flags]` enum prints
+/// `Alt, Control` — so a hand editor copying what they saw
+/// writes `"Ctrl"`, `"ctrl+alt"` or `"Alt, Control"`. Those
+/// previously failed the integer coercion and fell back to
+/// the field default: `StepByStepPlayKeyMod: "Ctrl"` armed
+/// Ctrl+Alt, `RecordKeyMod: "Shift"` armed Ctrl, and a
+/// launcher `Modifier: "Ctrl"` armed the bare key with no
+/// modifier at all. `"None"` is the label shown for no
+/// modifiers and denotes 0. Separators are the ones those
+/// surfaces use (`+`, `,`, `-`, whitespace, `|`); an unknown token
+/// (`"Ctrl+Banana"`, `"oops"`) is ambiguous and yields `None`
+/// so the field keeps its fallback, never a partial chord.
+pub fn hotkey_modifiers_from_name(text: &str) -> Option<i32> {
+    let mut flags = 0i32;
+    let mut named = false;
+    for token in text.split(|c: char| matches!(c, '+' | ',' | '|' | '-') || c.is_whitespace()) {
+        if token.is_empty() {
+            continue;
+        }
+        let bit = if token.eq_ignore_ascii_case("alt") {
+            HotkeyModifiers::ALT.0
+        } else if token.eq_ignore_ascii_case("ctrl") || token.eq_ignore_ascii_case("control") {
+            HotkeyModifiers::CONTROL.0
+        } else if token.eq_ignore_ascii_case("shift") {
+            HotkeyModifiers::SHIFT.0
+        } else if token.eq_ignore_ascii_case("win") || token.eq_ignore_ascii_case("windows") {
+            HotkeyModifiers::WIN.0
+        } else if token.eq_ignore_ascii_case("none") {
+            0
+        } else {
+            return None;
+        };
+        // "None" beside a real modifier contradicts itself.
+        if bit == 0 && (named || flags != 0) {
+            return None;
+        }
+        if bit != 0 && named && flags == 0 {
+            return None;
+        }
+        named = true;
+        flags |= bit;
+    }
+    named.then_some(flags)
+}
+
 /// Whether a launcher entry `Path` value decodes on this
 /// platform: the plain string form, or this platform's tagged
 /// unit array (`{"unix": [<bytes>]}` / `{"windows": [<UTF-16
@@ -3245,7 +3295,11 @@ pub fn scheduled_document_is_lossy(text: &str) -> bool {
 /// Anything ambiguous passes through untouched
 /// and keeps the per-field fallback: non-integral floats,
 /// non-decimal strings (`"700px"`, `"yes"`), booleans in
-/// numeric fields, and unknown keys.
+/// numeric fields, and unknown keys. The one named spelling
+/// that does coerce is a hotkey-modifier field's
+/// (`*KeyMod: "Ctrl"`, see [`hotkey_modifiers_from_name`]):
+/// the modifier names are what the UI shows, so they denote
+/// the flags exactly, unlike a unit-suffixed number.
 fn coerce_stored_spelling(
     key: &str,
     value: serde_json::Value,
@@ -3272,6 +3326,11 @@ fn coerce_stored_spelling(
     } else if is_int_field {
         if let Some(n) = exact_coerce_i32(&value) {
             return serde_json::json!(n);
+        }
+        if key.ends_with("KeyMod") {
+            if let Some(flags) = value.as_str().and_then(hotkey_modifiers_from_name) {
+                return serde_json::json!(flags);
+            }
         }
         // Same rounding rule as the boolean arm: onto a
         // nonzero integer coerces, underflow to 0.0 does not
@@ -13159,7 +13218,7 @@ mod tests {
         // Ambiguous strings still fall back per field.
         fs::write(
             &path,
-            br#"{"PlaybackSpeed":"5.5","SpyMode":"yes","WindowHeight":"700px","AbortPlayKeyMod":"ctrl","NumberOfPlaybacks":42}"#,
+            br#"{"PlaybackSpeed":"5.5","SpyMode":"yes","WindowHeight":"700px","AbortPlayKeyMod":"ctrl+banana","NumberOfPlaybacks":42}"#,
         )
         .unwrap();
         let s = load_settings_from(&path);
@@ -13168,6 +13227,47 @@ mod tests {
         assert_eq!(s.window_height, -1);
         assert_eq!(s.abort_play_key_mod, HotkeyModifiers::CONTROL);
         assert_eq!(s.number_of_playbacks, 42);
+    }
+
+    /// The modifier names the UI itself shows (`Ctrl+Q`,
+    /// `Shift+Ctrl+Alt+Windows+P` — `keys_representation`) load
+    /// as the flags they name instead of falling back to the
+    /// field default: a hand-edited `StepByStepPlayKeyMod:
+    /// "Ctrl"` used to arm Ctrl+Alt (the default), and
+    /// `RecordKeyMod: "Shift"` armed Ctrl. `"None"` is the
+    /// unbound label the UI shows for no modifiers. A name
+    /// list with an unknown token stays ambiguous and keeps
+    /// the per-field fallback.
+    #[test]
+    fn modifier_name_spellings_load_as_named() {
+        let path = temp_file("lenient-modifier-names");
+        fs::write(
+            &path,
+            br#"{"StepByStepPlayKeyMod":"Ctrl","RecordKeyMod":"Shift","AbortPlayKeyMod":"ctrl+alt","PausePlayKeyMod":"Windows","AbortRecKeyMod":"None"}"#,
+        )
+        .unwrap();
+        let s = load_settings_from(&path);
+        assert_eq!(s.step_by_step_play_key_mod, HotkeyModifiers::CONTROL);
+        assert_eq!(s.record_key_mod, HotkeyModifiers::SHIFT);
+        assert_eq!(
+            s.abort_play_key_mod,
+            HotkeyModifiers::CONTROL | HotkeyModifiers::ALT
+        );
+        assert_eq!(s.pause_play_key_mod, HotkeyModifiers::WIN);
+        assert_eq!(s.abort_rec_key_mod, HotkeyModifiers::NONE);
+
+        // Unknown tokens keep the fallback, never a partial chord.
+        fs::write(
+            &path,
+            br#"{"StepByStepPlayKeyMod":"Ctrl+Banana","RecordKeyMod":"oops"}"#,
+        )
+        .unwrap();
+        let s = load_settings_from(&path);
+        assert_eq!(
+            s.step_by_step_play_key_mod,
+            HotkeyModifiers::CONTROL | HotkeyModifiers::ALT
+        );
+        assert_eq!(s.record_key_mod, HotkeyModifiers::CONTROL);
     }
 
     /// W4-M8: `null` and wrong-typed bools/modifiers are per-field too;

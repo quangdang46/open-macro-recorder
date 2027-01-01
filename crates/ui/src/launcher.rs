@@ -1467,7 +1467,14 @@ fn apply_entry_field(entry: &mut HotkeyEntry, field: &str, value: &serde_json::V
             }
         }
         "Modifier" => {
-            if let Some(mods) = coerce_i32(value) {
+            // A modifier-name spelling (`"Ctrl"`, `"ctrl+alt"`)
+            // is what the chord label shows; dropping it to the
+            // 0 default would arm the bare key with no modifier.
+            if let Some(mods) = coerce_i32(value).or_else(|| {
+                value
+                    .as_str()
+                    .and_then(openrecorder_engine::settings_store::hotkey_modifiers_from_name)
+            }) {
                 entry.modifier = mods;
             }
         }
@@ -2738,6 +2745,31 @@ mod tests {
         );
         assert_eq!(store.entries[3].path, Path::new("d.mcr"));
         assert!(!store.start_minimized);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modifier_name_spellings_do_not_arm_bare_key() {
+        // `Modifier: "Ctrl"` is the spelling the chord label
+        // shows; it used to fall back to 0 and arm the bare
+        // key. Unknown tokens keep the 0 fallback.
+        let dir = std::env::temp_dir().join(format!("launcher-modnames-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[
+                {"Key":88,"Modifier":"Ctrl","Path":"a.mcr","Enabled":true},
+                {"Key":89,"Modifier":"shift+windows","Path":"b.mcr","Enabled":true},
+                {"Key":90,"Modifier":"Ctrl+Banana","Path":"c.mcr","Enabled":true}
+            ]}"#,
+        )
+        .unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries[0].modifier, 2);
+        assert_eq!(store.entries[1].modifier, 4 | 8);
+        assert_eq!(store.entries[2].modifier, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
