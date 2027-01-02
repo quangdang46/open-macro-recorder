@@ -637,14 +637,22 @@ impl CommandParser for InputParser {
             MatchedLine::Fields { keyword, fields } => match keyword {
                 // `DELAY : <ms> [: <flag> : <randMs>]` — a third field
                 // without the fourth is an `array[3]` error (C# always reads
-                // it when present, regardless of the flag value).
+                // it when present, regardless of the flag value). The
+                // exception is the displayed row copied with its
+                // trailing blank detail columns (`DELAY : 500 :  : `):
+                // every field past the milliseconds is blank, so it
+                // is the plain delay the list shows, not a randomize
+                // flag with its amount missing.
                 "DELAY" => {
                     let ms = parse_int(field(&fields, 1)?)?;
-                    let (randomize, rand_ms) = if fields.len() > 2 {
-                        (flag_field(&fields, 2), parse_int(field(&fields, 3)?)?)
-                    } else {
-                        (false, 0)
-                    };
+                    let (randomize, rand_ms) =
+                        if fields.len() > 2 && fields[2..].iter().all(|f| f.trim().is_empty()) {
+                            (false, 0)
+                        } else if fields.len() > 2 {
+                            (flag_field(&fields, 2), parse_int(field(&fields, 3)?)?)
+                        } else {
+                            (false, 0)
+                        };
                     mcr::shared_command(DelayCommand {
                         pause_in_milliseconds: ms,
                         randomize,
@@ -1437,11 +1445,15 @@ impl CommandParser for IfParser {
             }),
             // Copied displayed columns: the colour alone in
             // hex (see `parse_describe_hex_color`), with the
-            // unshown coordinates/flag at their defaults. The
-            // canonical line always carries the coordinate
-            // pair, so a sole hex field intercepts nothing.
+            // unshown coordinates/flag at their defaults, plus
+            // any trailing blank detail columns the copied row
+            // carries. The canonical line always carries the
+            // coordinate pair, so a sole hex field intercepts
+            // nothing.
             "IF PIXEL COLOR EQUALS" | "IF PIXEL COLOR"
-                if fields.len() == 2 && parse_describe_hex_color(fields[1]).is_some() =>
+                if fields.len() >= 2
+                    && fields[2..].iter().all(|f| f.trim().is_empty())
+                    && parse_describe_hex_color(fields[1]).is_some() =>
             {
                 mcr::shared_command(IfPixelColorCommand {
                     relative_coordinates: false,
@@ -1485,11 +1497,12 @@ impl CommandParser for IfParser {
             "IF IMAGE" => {
                 // Bare-name displayed row copied into a `.mcr`
                 // (no detail columns are shown for this
-                // command): load with the unshown payload at
-                // its empty default instead of aborting the
+                // command), with or without its trailing blank
+                // detail columns: load with the unshown payload
+                // at its empty default instead of aborting the
                 // whole load, like FIND IMAGE; a present but
                 // malformed payload keeps its parse error.
-                if fields.len() == 1 {
+                if fields.len() == 1 || fields[1..].iter().all(|f| f.trim().is_empty()) {
                     return Ok(mcr::shared_command(IfImageCommand::try_from_base64("")?));
                 }
                 let mut c = IfImageCommand::try_from_base64(field(&fields, 1)?)?;
@@ -3733,6 +3746,86 @@ mod tests {
             // bare displayed row.
             "GOTO :",
             "TYPE TEXT :",
+        ] {
+            assert!(crate::mcr::parse_commands(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn trailing_blank_displayed_columns_load() {
+        // The command list always shows the name plus three
+        // detail columns, padding a short `describe()` with
+        // blank columns, so copying a whole displayed row into
+        // a `.mcr` can carry trailing blank columns after the
+        // shown detail. Most commands already tolerate those
+        // blanks (MOUSE/KEYBOARD/WAIT FOR USER/FIND PIXEL), but
+        // DELAY read the first blank as its randomize flag and
+        // aborted on the missing/blank randomize amount, MOVE
+        // WINDOW read the blank past its displayed rect as a
+        // rect field, IF PIXEL COLOR only recognised its
+        // hex-only displayed form with no blank columns after
+        // it, and the name-only FIND IMAGE / IF IMAGE rows
+        // aborted on the blank similarity column. The padded
+        // displayed forms load as the same commands and re-save
+        // canonically, with the unshown fields at their
+        // defaults.
+        let cases = [
+            ("DELAY : 500 : ", "DELAY : 500"),
+            ("DELAY : 500 :  : ", "DELAY : 500"),
+            (
+                "MOVE WINDOW : Notepad : 10 : 20 : 800 : 600 : ",
+                "MOVE WINDOW : Notepad : 0 : 0 : 10 : 20 : 800 : 600",
+            ),
+            (
+                "MOVE WINDOW : Settings : General : 10 : 20 : 800 : 600 : ",
+                "MOVE WINDOW : Settings :: General : 0 : 0 : 10 : 20 : 800 : 600",
+            ),
+            (
+                "IF PIXEL COLOR : FF0000 : ",
+                "IF PIXEL COLOR EQUALS : 0 : 0 : 16711680 : 0",
+            ),
+            (
+                "IF PIXEL COLOR : FF0000 :  : ",
+                "IF PIXEL COLOR EQUALS : 0 : 0 : 16711680 : 0",
+            ),
+            ("FIND IMAGE :  :  : ", "FIND IMAGE :  : 0 : 0 : "),
+            ("IF IMAGE :  :  : ", "IF IMAGE :  : 0 : 0 : 0 : "),
+            // Canonical lines keep their exact reading.
+            ("DELAY : 500 : 1 : 100", "DELAY : 500 : 1 : 100"),
+            (
+                "MOVE WINDOW : Notepad : 1 : 1 : 10 : 20 : 800 : 600",
+                "MOVE WINDOW : Notepad : 1 : 1 : 10 : 20 : 800 : 600",
+            ),
+            (
+                "IF PIXEL COLOR EQUALS : 10 : 20 : 16711680 : 1",
+                "IF PIXEL COLOR EQUALS : 10 : 20 : 16711680 : 1",
+            ),
+        ];
+        for (line, canonical) in cases {
+            let commands =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
+            let reloaded = crate::mcr::parse_commands(canonical)
+                .unwrap_or_else(|e| panic!("reparse `{canonical}`: {e}"));
+            assert_eq!(reloaded[0].lock().unwrap().to_line(), canonical);
+        }
+        // Malformed neighbours keep their parse errors: a
+        // present randomize flag with its amount missing or
+        // blank, a garbage flag, a rect short a field or
+        // carrying a non-integer behind the blank column, a
+        // garbage column after the displayed colour, and a
+        // malformed image payload behind blank columns.
+        for line in [
+            "DELAY : 500 : 1",
+            "DELAY : 500 : 1 : ",
+            "DELAY : 500 : garbage : ",
+            "MOVE WINDOW : Notepad : 10 : 20 : 800 : ",
+            "MOVE WINDOW : Notepad : 10 : 20 : wide : 600 : ",
+            "IF PIXEL COLOR : FF0000 : garbage",
+            "IF PIXEL COLOR : FF0000 :  : garbage",
+            "FIND IMAGE : Qk1G :  : ",
+            "IF IMAGE : Qk1G :  : ",
         ] {
             assert!(crate::mcr::parse_commands(line).is_err(), "{line}");
         }
