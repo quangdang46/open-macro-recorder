@@ -2086,6 +2086,17 @@ impl CommandParser for MiscCommandParser {
                 })
             }
             "FIND IMAGE" => {
+                // The command list shows no detail columns for
+                // this command — the name alone — so copying the
+                // displayed row into a `.mcr` yields the bare
+                // keyword, which aborted the whole load on the
+                // missing payload. Load it with the unshown
+                // payload at its empty default, like the
+                // canonical empty-payload line; a present but
+                // malformed payload keeps its parse error.
+                if fields.len() == 1 {
+                    return Ok(mcr::shared_command(FindImageCommand::default()));
+                }
                 let mut c = FindImageCommand::try_from_base64(field(&fields, 1)?)?;
                 // Unguarded `array[2] == "1"` like FIND PIXEL.
                 c.foreground_window_only = flag_value(field(&fields, 2)?).unwrap_or(false);
@@ -2104,6 +2115,16 @@ impl CommandParser for MiscCommandParser {
             // spaced ternary colon ("ok ? 1 : 2") in authored code
             // was silently cut at the first separator on load.
             "RUN CSHARP" => {
+                // Bare-name displayed row copied into a `.mcr`,
+                // like FIND IMAGE above: load with empty code
+                // (not the dialog's template default, which
+                // would run on playback) instead of aborting
+                // the whole load.
+                if fields.len() == 1 {
+                    return Ok(mcr::shared_command(RunCSharpCommand {
+                        csharp_code: String::new(),
+                    }));
+                }
                 field(&fields, 1)?;
                 mcr::shared_command(RunCSharpCommand {
                     csharp_code: mcr::unescape_csharp(&fields[1..].join(" : ")),
@@ -4785,9 +4806,11 @@ mod tests {
         );
         // Not our keyword -> None.
         assert!(parse_to_line("DELAY : 5").is_none());
-        // Missing payload -> parse error (C# array[1] throw), not None.
+        // Bare name (the displayed row, which shows no detail
+        // columns) loads with empty code instead of aborting
+        // the whole macro load.
         let factories: Vec<Box<dyn CommandParser>> = vec![Box::new(MiscCommandParser)];
-        assert!(crate::mcr::parse_command_string("RUN CSHARP", &factories).is_err());
+        assert!(crate::mcr::parse_command_string("RUN CSHARP", &factories).is_ok());
     }
 
     #[test]

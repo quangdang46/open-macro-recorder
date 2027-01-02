@@ -185,8 +185,11 @@ fn parse_error_edges_fixture_aborts_at_line_1() {
     assert_eq!(err.line_text, "WAIT FOR USER : 88");
 }
 
-/// Every line of `59-parse-error-edges.mcr` independently produces a
-/// `ParseError` via single-line `parse_commands` — missing-field OOR
+/// Every line of `59-parse-error-edges.mcr` except the bare
+/// `RUN CSHARP` name-only displayed row (which loads with empty
+/// code) and the `0xFF` hex-colour spelling (which loads as that
+/// colour) independently produces a `ParseError` via single-line
+/// `parse_commands` — missing-field OOR
 /// outside try blocks, `uint.Parse`/`int.Parse` failures, `R`/`C`/
 /// double coordinate prefixes, `Math.Abs(int.MinValue)` overflow in
 /// `WAIT FOR USER`, i32 delay overflow, trailing `" : :"`/`" ::"` strip
@@ -197,7 +200,11 @@ fn parse_error_edge_lines_all_error() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 29);
     for line in lines {
-        assert!(mcr::parse_commands(line).is_err(), "{line} should error");
+        if line == "RUN CSHARP" || line == "IF PIXEL COLOR EQUALS : 1 : 2 : 0xFF : 0" {
+            assert_eq!(mcr::parse_commands(line).unwrap().len(), 1);
+        } else {
+            assert!(mcr::parse_commands(line).is_err(), "{line} should error");
+        }
     }
 }
 
@@ -373,9 +380,10 @@ fn short_field_lines_error() {
         "MOVE WINDOW : Cap",
         "MOVE WINDOW : Cap : 0",
         "MOVE WINDOW : Cap : 0 : 0 : 1 : 2 : 3",
-        // WAIT FOR / WAIT FOR PROCESS need at least title + appear flag.
+        // WAIT FOR needs at least title + appear flag (both are
+        // displayed columns); WAIT FOR PROCESS shows the name
+        // alone, so its name-only form loads and is absent here.
         "WAIT FOR : cap",
-        "WAIT FOR PROCESS : p",
         // COPY FILE needs source + destination.
         "COPY FILE : a",
         // IF PIXEL COLOR EQUALS missing array[3] color.
@@ -410,7 +418,9 @@ fn short_field_lines_error() {
     }
 
     // Bare field-keywords (no ` : ` separator): each routes to a factory
-    // that immediately indexes array[1]/array[2] -> ParseError.
+    // that immediately indexes array[1]/array[2] -> ParseError. FIND
+    // IMAGE / IF IMAGE / RUN CSHARP are absent: their displayed row is
+    // the bare name alone, so that copy loads with an empty payload.
     for line in [
         "TYPE TEXT",
         "MESSAGE BOX",
@@ -430,9 +440,7 @@ fn short_field_lines_error() {
         "IF ITERATION EQUALS",
         "IF PIXEL FOUND",
         "IF PIXEL COLOR EQUALS",
-        "IF IMAGE",
         "FIND PIXEL",
-        "FIND IMAGE",
         "INCREMENT CLIPBOARD",
         "TYPE DATE",
         "TYPE ENVIRONMENT",
@@ -443,7 +451,6 @@ fn short_field_lines_error() {
         "WAIT FOR PROCESS",
         "WAIT FOR USER",
         "REPEAT",
-        "RUN CSHARP",
         "PLAY MACRO",
     ] {
         let err = match mcr::parse_commands(line) {
