@@ -990,6 +990,29 @@ export component DlgEdit inherits Rectangle {
             self.sb-page-inside = false;
             self.sb-page-live = false;
         }
+        // Content-fit mid-hold: the track/arrow TouchAreas are
+        // enabled only while the content overflows, so shrinking
+        // the text to fitting (delete-all with the other hand —
+        // the press focused the text input) or maximizing the
+        // form taller disables the area holding the press and no
+        // pointer-up/cancel is delivered to it. Clear the drag
+        // and repeat latches here (the calendar date-bound
+        // exhaustion shape) or regrowing the content would
+        // resume them with no button held. Clamp the scroll
+        // offset to the shrunken range on every shrink for the
+        // same reason: a stale offset past the new end would
+        // jump the view if the content regrew.
+        changed max-scroll => {
+            if (root.scroll-pos > self.max-scroll) {
+                root.scroll-pos = self.max-scroll;
+            }
+            if (self.max-scroll <= 0px) {
+                root.sb-drag = false;
+                self.sb-page-action = 0;
+                self.sb-page-inside = false;
+                self.sb-page-live = false;
+            }
+        }
 
         // Screen-reader scroll position: slider semantics (no
         // scrollbar role in Slint) — percent scrolled,
