@@ -148,6 +148,15 @@ export component ImageOverlayForm inherits Window {
                 focus-timer.running = false;
             }
         }
+        // Deactivation mid-drag: the button-up lands in the
+        // other app, so `dragging` stayed latched and the next
+        // button-up in this window would report a stale region.
+        // Clear the drag (the overlay stays for a fresh one).
+        focus-lost(reason) => {
+            if (reason == FocusReason.window-activation) {
+                root.dragging = false;
+            }
+        }
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 // Cancel mid-drag: clear the drag so the mouse-up

@@ -6125,4 +6125,81 @@ mod tests {
             assert!(guard < dirty, "OK guard must run before mark_dirty/apply");
         }
     }
+
+    /// Deactivation mid-hold on a NumericUpDown spinner half
+    /// must end the accelerating hold-to-repeat: no pointer
+    /// cancel is synthesized on deactivation and the button-up
+    /// lands in the other app, so the value kept stepping
+    /// (faster and faster) while the dialog was inactive.
+    #[test]
+    fn spinner_hold_repeat_stops_on_deactivation() {
+        crate::ui_test_harness::run_on_ui_thread(
+            spinner_hold_repeat_stops_on_deactivation_body,
+        );
+    }
+
+    fn spinner_hold_repeat_stops_on_deactivation_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn wait(ms: u64) {
+            let step = 20;
+            for _ in 0..(ms / step) {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(step));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = EditDelayForm::new().unwrap();
+        form.set_poll_active(false);
+        form.set_ms_text("1000".into());
+        form.show().unwrap();
+        wait(100);
+        // Milliseconds spinner up-half: field at client
+        // (185,61) 120 wide, caption 32 — spinner column x
+        // 286..304, up half y 93..103.
+        let up = slint::LogicalPosition::new(295.0, 98.0);
+        let press = |form: &EditDelayForm| {
+            form.window().dispatch_event(WindowEvent::PointerPressed {
+                position: up,
+                button: PointerEventButton::Left,
+            });
+        };
+        let release = |form: &EditDelayForm| {
+            form.window().dispatch_event(WindowEvent::PointerReleased {
+                position: up,
+                button: PointerEventButton::Left,
+            });
+        };
+        press(&form);
+        wait(60);
+        assert_eq!(form.get_ms_text().as_str(), "1001", "press steps once");
+        form.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        // Well past the 500ms first repeat + accelerating ticks.
+        wait(1000);
+        assert_eq!(
+            form.get_ms_text().as_str(),
+            "1001",
+            "spinner repeat must stop on deactivation"
+        );
+        form.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        wait(600);
+        assert_eq!(
+            form.get_ms_text().as_str(),
+            "1001",
+            "spinner repeat must not resume after reactivation"
+        );
+        release(&form);
+        wait(60);
+        // A fresh hold still repeats, and releasing stops it.
+        press(&form);
+        wait(1200);
+        let held: i64 = form.get_ms_text().parse().unwrap();
+        assert!(held > 1003, "fresh hold must repeat, ms={held}");
+        release(&form);
+        wait(600);
+        assert_eq!(form.get_ms_text().parse::<i64>().unwrap(), held);
+        form.hide().unwrap();
+    }
 }

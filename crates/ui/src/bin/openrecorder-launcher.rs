@@ -6951,4 +6951,106 @@ mod tests {
         let hint = concat!("unknown_arg_hint", "(");
         assert_eq!(src.matches(hint).count(), 1);
     }
+
+    /// Deactivation mid-press on the launcher list's scrollbar
+    /// arrow must end the hold-to-repeat (same latch as the main
+    /// window's command list): Slint synthesizes no pointer
+    /// cancel on deactivation and the button-up lands in the
+    /// other app, so the repeat timers kept line-scrolling the
+    /// hotkey list while inactive and after Alt+Tab back.
+    #[test]
+    fn launcher_scrollbar_hold_repeat_stops_on_deactivation() {
+        openrecorder_ui::ui_test_harness::run_on_ui_thread(
+            launcher_scrollbar_hold_repeat_stops_on_deactivation_body,
+        );
+    }
+
+    fn launcher_scrollbar_hold_repeat_stops_on_deactivation_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn wait(ms: u64) {
+            let step = 20;
+            for _ in 0..(ms / step) {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(step));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let window = super::LauncherWindow::new().unwrap();
+        let rows: Vec<super::LauncherRow> = (0..100)
+            .map(|i| super::LauncherRow {
+                hotkey: format!("F{}", i + 9).into(),
+                macro_path: format!("m{i}.mcr").into(),
+                enabled: true,
+                selected: false,
+                playing: false,
+            })
+            .collect();
+        window.set_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+        window.show().unwrap();
+        wait(100);
+        window.invoke_focus_list();
+        wait(100);
+        // Scroll-down arrow at the preferred 417x294 size:
+        // caption 32 + list offset 28 + header 21, viewport 177 —
+        // the arrow occupies y 241..258, track x 400..417 with
+        // the press zone clear of the 8px resize border.
+        let arrow = slint::LogicalPosition::new(404.0, 249.0);
+        let press = |window: &super::LauncherWindow| {
+            window.window().dispatch_event(WindowEvent::PointerPressed {
+                position: arrow,
+                button: PointerEventButton::Left,
+            });
+        };
+        let release = |window: &super::LauncherWindow| {
+            window.window().dispatch_event(WindowEvent::PointerReleased {
+                position: arrow,
+                button: PointerEventButton::Left,
+            });
+        };
+        press(&window);
+        wait(60);
+        let stepped = window.get_list_scroll_y();
+        assert!(
+            stepped > 0.0,
+            "arrow press must line-scroll once, scroll-y={stepped}"
+        );
+        window
+            .window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        wait(700);
+        assert_eq!(
+            window.get_list_scroll_y(),
+            stepped,
+            "hold-repeat must stop on deactivation, not keep scrolling"
+        );
+        window
+            .window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        wait(400);
+        assert_eq!(
+            window.get_list_scroll_y(),
+            stepped,
+            "hold-repeat must not resume after reactivation"
+        );
+        release(&window);
+        wait(60);
+        // A fresh press still repeats while held, and releasing
+        // still stops it.
+        press(&window);
+        wait(700);
+        let held = window.get_list_scroll_y();
+        assert!(
+            held > stepped + 17.0,
+            "fresh hold must repeat past one line, scroll-y={held} stepped={stepped}"
+        );
+        release(&window);
+        wait(400);
+        assert_eq!(
+            window.get_list_scroll_y(),
+            held,
+            "release must stop the repeat"
+        );
+        window.hide().unwrap();
+    }
 }
