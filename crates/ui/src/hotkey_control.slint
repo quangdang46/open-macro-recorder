@@ -337,16 +337,27 @@ export component HotkeyControl inherits Rectangle {
             // captured, go back to "None". Meta is included so a bare
             // Win press ("Win + None") stays up until Win itself is
             // released, not just a key pressed with it.
-            if (root.vk-code == 0
-                && !event.modifiers.control && !event.modifiers.alt
+            if (!event.modifiers.control && !event.modifiers.alt
                 && !event.modifiers.shift && !event.modifiers.meta) {
-                root.modifier-flags = 0;
-                root.mods-keys-valid = false;
-                root.win-modifier = false;
-                root.win-valid = false;
-                root.override-label = "";
+                root.settle-transient();
             }
             return reject;
+        }
+
+        // Focus loss mid-hold settles the same transient: clicking
+        // another field (or OK) while still holding a modifier, or
+        // window deactivation (Alt+Tab) flipping has-focus, means
+        // the key-release lands outside this control and is never
+        // delivered here — without this the partial chord stayed
+        // latched ("Control + None" with nothing held) and the
+        // modifier-only state already written through the two-way
+        // `modifier-flags` binding was persisted by OK. TextInput
+        // has no focus-lost callback, so `changed has-focus` is
+        // the funnel (the pattern the other latch clears use).
+        changed has-focus => {
+            if (!self.has-focus) {
+                root.settle-transient();
+            }
         }
     }
 
@@ -359,6 +370,25 @@ export component HotkeyControl inherits Rectangle {
     // ------------------------------------------------------------------
     // Display helpers
     // ------------------------------------------------------------------
+
+    /// Settles a transient capture (modifier-only press or invalid
+    /// key: vk cleared to 0, held modifiers shown as "… + None" /
+    /// "… + Invalid key") back to "None". Only state a capture
+    /// actually produced is cleared (`mods-keys-valid`/`win-valid`
+    /// are set on key-pressed, cleared on programmatic load), so
+    /// merely tabbing through — or releasing an unrelated key in —
+    /// a loaded field mutates nothing, and a committed chord
+    /// (vk != 0) is never touched. Called when the last held key
+    /// is released and when focus leaves mid-hold.
+    function settle-transient() {
+        if (root.vk-code == 0 && (root.mods-keys-valid || root.win-valid)) {
+            root.modifier-flags = 0;
+            root.mods-keys-valid = false;
+            root.win-modifier = false;
+            root.win-valid = false;
+            root.override-label = "";
+        }
+    }
 
     /// Records a transient capture-time label bound to the current state.
     function set-override(label: string) {

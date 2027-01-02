@@ -1281,6 +1281,53 @@ mod tests {
         );
     }
 
+    /// A modifier-only (or invalid-key) press is transient capture
+    /// state: it writes `modifier-flags` through the two-way binding
+    /// immediately, and only `key-released` settled it back to
+    /// "None". If focus leaves mid-hold — click another field or OK
+    /// while still holding Ctrl, window deactivation (Alt+Tab) with
+    /// the release landing in the other app — no release is ever
+    /// delivered to the control, so the partial chord stayed latched
+    /// ("Control + None" with nothing held) and OK persisted a
+    /// modifier-only binding (vk 0, mods Ctrl). Focus loss must
+    /// settle the transient exactly like the all-released key-up,
+    /// but only for state a capture actually produced
+    /// (`mods-keys-valid`/`win-valid`), so merely tabbing through a
+    /// programmatically loaded field mutates nothing. The capture
+    /// logic lives in Slint, so pin it by source scan (the
+    /// established pattern for Slint-only logic).
+    #[test]
+    fn modifier_only_transient_settles_on_focus_loss() {
+        let slint = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hotkey_control.slint"),
+        )
+        .unwrap();
+        assert!(
+            slint.contains("function settle-transient()"),
+            "hotkey_control.slint must factor the transient settle \
+             shared by key-release and focus loss"
+        );
+        assert!(
+            slint.contains("root.vk-code == 0 && (root.mods-keys-valid || root.win-valid)"),
+            "settle must only clear a captured transient (vk 0 with \
+             captured modifier state), never a loaded field the user \
+             merely tabbed through or a committed chord"
+        );
+        assert!(
+            slint.contains(
+                "changed has-focus => {\n            if (!self.has-focus) {\n                root.settle-transient();"
+            ),
+            "losing focus mid-hold (click away / OK / deactivation) \
+             must settle the modifier-only transient, since the \
+             key-release then lands outside the control"
+        );
+        assert!(
+            slint.matches("root.settle-transient();").count() >= 2,
+            "both key-released and focus loss must settle through \
+             the shared path"
+        );
+    }
+
     /// `push_keys_converter_name`/`menu_label` alias spellings — the
     /// `KeysConverter.ConvertToString` names differ from BOTH
     /// `Keys.ToString` (`key_name`) and the Slint `Key` names. Spot-check
