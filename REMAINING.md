@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  319c254d, targeted green `-j1` flock on merged head:
+  app numeric_string_fields 1/0, engine word_bool 1/0 +
+  vk_by_key_name_accepts_spaced 1/0, ui
+  trackbar_drag_stops 1/0 Xvfb; fail-first): hand-edited
+  spellings load as written — scheduler Time/FirstRun/
+  Frequency as JSON numbers no longer kill the whole
+  entry into unparsed, settings bool words
+  (yes/no/on/off/enabled/disabled) and spaced key
+  aliases (Page Up, Print Screen, Caps Lock) load as
+  denoted, ambiguous spellings unchanged. A TrackBar
+  drag latch survived its tab page hiding mid-drag, so
+  a plain move after re-show jumped the value; any
+  focus loss (and enabled flips for TrackBar/spinner)
+  now clears it. Residuals: launcher store bool words,
+  dialog-close deactivation DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   468851ea, targeted green `-j1` flock on merged head:
   engine wait_for_user_canonical 1/0, ui
   scrollbar_hold_latches 1/0 Xvfb; both fail-first):
