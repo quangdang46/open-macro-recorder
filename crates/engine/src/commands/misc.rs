@@ -1664,8 +1664,59 @@ pub(crate) fn caption_and_regex_flag(
     fields: &[&str],
     flag_required: bool,
 ) -> Result<(String, bool), String> {
+    // The command list shows these commands as the caption/name
+    // alone — the regex flag is not a displayed column. When
+    // the caption itself contains `" : "`, copying the
+    // displayed columns into a `.mcr` splits into extra fields
+    // and the positional flag read a caption segment as the
+    // flag, truncating the caption at `fields[1]` (a segment
+    // that is not `0`/`1` loads regex-off, so the command
+    // silently targeted the truncated name). With no flag-like
+    // field anywhere after the caption there is no canonical
+    // tail to anchor, so re-join the whole tail as the caption
+    // with the unshown flag at its regex-off default, like the
+    // WAIT FOR PROCESS/WINDOW describe copies. A flag-like or
+    // colon-merged flag field anywhere keeps the existing
+    // positional/anchored reading (canonical lines, extra
+    // trailing fields after a real flag, and the anchored
+    // overlapping-separator form are untouched), as does a
+    // flag-like caption segment. At the canonical three-field
+    // length a flag-attempt spelling in the flag slot
+    // (`true`, `01`, …) also keeps its reading: there it is
+    // indistinguishable from a caption segment, and a
+    // hand-authored line may carry it as the flag.
+    if fields.len() >= 3
+        && fields[2..]
+            .iter()
+            .all(|f| flag_value(f).is_none() && colon_flag_value(f).is_none())
+        && (fields.len() > 3 || !flag_attempt_spelling(fields[2]))
+    {
+        field(fields, 1)?;
+        return Ok((mcr::unescape_title(&fields[1..].join(" : ")), false));
+    }
     let (caption, regex, _) = caption_and_tail_start(fields, 1, flag_required)?;
     Ok((caption, regex))
+}
+
+/// A spelling a hand-authored line may carry in a `0`/`1` flag
+/// slot instead of the canonical digit: a boolean word or an
+/// integer other than `0`/`1` (`01`, `2`, `-1`), optionally
+/// behind the colon a trailing-`" :"` caption merges into the
+/// flag field. Empty counts too — it is the truncated-flag
+/// shape, not a caption segment worth rescuing at the
+/// canonical length.
+fn flag_attempt_spelling(f: &str) -> bool {
+    let f = f.trim();
+    let f = f.strip_prefix(':').map_or(f, str::trim);
+    f.is_empty()
+        || matches!(
+            f.to_ascii_lowercase().as_str(),
+            "true" | "false" | "yes" | "no" | "on" | "off"
+        )
+        || {
+            let digits = f.strip_prefix(['+', '-']).unwrap_or(f);
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        }
 }
 
 /// [`caption_and_regex_flag`] for a command whose tail after the
