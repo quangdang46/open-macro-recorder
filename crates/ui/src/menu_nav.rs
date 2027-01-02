@@ -3702,4 +3702,115 @@ mod tests {
         assert_eq!(closes.get(), 2, "normal caption Close click must fire");
         win.hide().unwrap();
     }
+
+    /// Deactivation mid palette-rail press must cancel the press,
+    /// like the caption-button latch: the rail buttons have no key
+    /// scope, and Slint keeps their TouchArea pressed across
+    /// deactivation (button-up in the other app), so a release
+    /// over a plain rail button after Alt+Tab back inserted its
+    /// command with no fresh press. The main window's
+    /// deactivation funnel (`dismiss-on-deactivation`) must clear
+    /// the rail press latch. (The rail popups already dismiss on
+    /// deactivation, so their rows cannot go stale this way.)
+    #[test]
+    fn palette_rail_press_does_not_survive_deactivation() {
+        crate::ui_test_harness::run_on_ui_thread(
+            palette_rail_press_does_not_survive_deactivation_body,
+        );
+    }
+
+    fn palette_rail_press_does_not_survive_deactivation_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        fn wait(ms: u64) {
+            let step = 20;
+            for _ in 0..(ms / step) {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(step));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let win = crate::MainWindow::new().unwrap();
+        win.on_chord_action(|_, _, _, _, _| "".into());
+        let inserts = Rc::new(Cell::new(0));
+        {
+            let inserts = Rc::clone(&inserts);
+            win.on_insert_command(move |_| inserts.set(inserts.get() + 1));
+        }
+        // One plain (kind 0) rail button.
+        win.set_palette_entries(slint::ModelRc::new(slint::VecModel::from(vec![
+            crate::PaletteEntry {
+                kind: 0,
+                label: "Delay".into(),
+                icon: slint::Image::default(),
+                tip: "".into(),
+                action: "insert.delay".into(),
+                menu_height: 0,
+                menu_width: 0,
+                top_offset: 0,
+                spec_index: 0,
+                children: slint::ModelRc::new(slint::VecModel::from(
+                    Vec::<crate::PaletteChild>::new(),
+                )),
+            },
+        ])));
+        win.set_palette_entries_height(31.0);
+        win.window()
+            .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                892.0, 698.0,
+            )));
+        win.show().unwrap();
+        wait(100);
+        win.invoke_focus_command_list();
+        wait(100);
+        // First rail row: caption 32 + menu strip 24 + toolbar 34
+        // puts the rail top at y=90, its column inset 5px, first
+        // 31px row centred ~y=110; the row TouchArea spans
+        // x 9..40 (left resize-border exclusion).
+        let row = slint::LogicalPosition::new(20.0, 110.0);
+        let press = |win: &crate::MainWindow| {
+            win.window().dispatch_event(WindowEvent::PointerPressed {
+                position: row,
+                button: PointerEventButton::Left,
+            });
+            wait(60);
+        };
+        let release = |win: &crate::MainWindow| {
+            win.window().dispatch_event(WindowEvent::PointerReleased {
+                position: row,
+                button: PointerEventButton::Left,
+            });
+            wait(60);
+        };
+        // Press, Alt+Tab away and back, release over the rail
+        // button with no fresh press: must not insert.
+        press(&win);
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        wait(60);
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        wait(60);
+        release(&win);
+        assert_eq!(
+            inserts.get(),
+            0,
+            "stale release after deactivation must not insert from the palette rail"
+        );
+        // A fresh press after returning still inserts once, and a
+        // normal click inserts again.
+        press(&win);
+        release(&win);
+        assert_eq!(
+            inserts.get(),
+            1,
+            "fresh press after deactivation must still insert from the palette rail"
+        );
+        press(&win);
+        release(&win);
+        assert_eq!(inserts.get(), 2, "normal palette rail click must insert");
+        win.hide().unwrap();
+    }
 }

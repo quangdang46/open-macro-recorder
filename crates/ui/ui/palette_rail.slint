@@ -66,6 +66,22 @@ export component PaletteRail inherits Rectangle {
 
     in property <[PaletteEntry]> entries;
 
+    // Bumped by the host window on deactivation (main window
+    // `dismiss-on-deactivation`). Rail buttons take no keyboard
+    // focus, so there is no key scope to receive the
+    // deactivation; each row instead records the epoch at press
+    // time and its `clicked` only fires while the epoch is
+    // unchanged — Slint keeps the TouchArea pressed across
+    // deactivation (no pointer cancel is synthesized and the
+    // button-up lands in the other app), so without this a
+    // release over a rail button after Alt+Tab back inserted
+    // its command (or opened its dropdown / the overflow popup)
+    // with no fresh press. The dropdown popups themselves
+    // already dismiss on deactivation, so their rows cannot go
+    // stale this way. See caption_button.slint for the same
+    // latch on the caption buttons.
+    in property <int> press-cancel-epoch: 0;
+
     // Total height of the entry column in px — the clipped column needs
     // an explicit height because layouts can't auto-measure `for`
     // delegates (slint#407). palette.rs computes this via
@@ -185,6 +201,9 @@ export component PaletteRail inherits Rectangle {
                     // the desktop UI keeps the dropdown owner highlighted while
                     // its popup is open (pressed state), not just on hover.
                     property <bool> lit: touch.has-hover || i == root.open-index;
+                    // Epoch at left press (-1 = no live press); see
+                    // `press-cancel-epoch` on the rail.
+                    private property <int> press-epoch: -1;
                     background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
 
                     // Rail icon. Reference ink measures ~21px wide x ~20px
@@ -246,7 +265,22 @@ export component PaletteRail inherits Rectangle {
                         x: 8px;
                         width: parent.width - 8px;
                         height: 100%;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down
+                                    && ev.button == PointerEventButton.left) {
+                                btn.press-epoch = root.press-cancel-epoch;
+                            } else if (ev.kind == PointerEventKind.cancel) {
+                                btn.press-epoch = -1;
+                            }
+                        }
                         clicked => {
+                            // Stale release after deactivation (epoch
+                            // bumped mid-press): require a fresh
+                            // press — see `press-cancel-epoch`.
+                            if (btn.press-epoch != root.press-cancel-epoch) {
+                                return;
+                            }
+                            btn.press-epoch = -1;
                             if (entry.kind == 2) {
                                 // The rail popup and the "»" overflow
                                 // popup are mutually exclusive
@@ -285,6 +319,9 @@ export component PaletteRail inherits Rectangle {
             width: 100%;
             height: 31px;
             property <bool> lit: ov-touch.has-hover || root.overflow-open;
+            // Epoch at left press (-1 = no live press); see
+            // `press-cancel-epoch` on the rail.
+            private property <int> press-epoch: -1;
             background: lit ? (root.high-contrast ? root.hc-highlight : #316ac5) : transparent;
 
             Text {
@@ -316,7 +353,21 @@ export component PaletteRail inherits Rectangle {
                 x: 8px;
                 width: parent.width - 8px;
                 height: 100%;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down
+                            && ev.button == PointerEventButton.left) {
+                        overflow-btn.press-epoch = root.press-cancel-epoch;
+                    } else if (ev.kind == PointerEventKind.cancel) {
+                        overflow-btn.press-epoch = -1;
+                    }
+                }
                 clicked => {
+                    // Stale release after deactivation: require a
+                    // fresh press — see `press-cancel-epoch`.
+                    if (overflow-btn.press-epoch != root.press-cancel-epoch) {
+                        return;
+                    }
+                    overflow-btn.press-epoch = -1;
                     // Mutually exclusive with the rail entry popup —
                     // toggling "»" closes any open PalettePopup.
                     root.open-index = -1;
