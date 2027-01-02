@@ -248,6 +248,17 @@ export component DlgButton inherits Rectangle {
     // enabled — #6d6d6d vs the normal #a6a6a6. Disabled buttons show no
     // default distinction, matching the desktop UI.
     in property <bool> default-button: false;
+    // Explicit press latch, not just `ta.pressed`: Slint keeps
+    // the TouchArea pressed across window deactivation (no
+    // pointer cancel is synthesized and the button-up lands in
+    // the other app), so the face kept painting pressed on
+    // hover after Alt+Tab back and a release over the button
+    // fired it with no fresh press. Set on left press, cleared
+    // on click/cancel and on any focus loss of the key scope
+    // below (the press focuses it, so deactivation and dialog
+    // hide are both delivered there); paint and `clicked` gate
+    // on it, so a fresh press is required after either.
+    private property <bool> press-live: false;
     height: 23px;
 
     // Win7-themed push button: rounded corners, subtle vertical face
@@ -260,10 +271,10 @@ export component DlgButton inherits Rectangle {
         : (!root.enabled ? #c8c8c8
         : (root.default-button ? #6d6d6d : #a6a6a6));
     background: root.high-contrast
-        ? ((ta.pressed || ta.has-hover) && root.enabled ? root.hc-highlight : root.hc-face)
+        ? (((ta.pressed && root.press-live) || ta.has-hover) && root.enabled ? root.hc-highlight : root.hc-face)
         : (!root.enabled
         ? #e1e1e1
-        : (ta.pressed
+        : ((ta.pressed && root.press-live)
             ? @linear-gradient(180deg, #d6d6d6 0%, #c4c4c4 100%)
             : (ta.has-hover
                 ? @linear-gradient(180deg, #f4f9ff 0%, #dce9f7 100%)
@@ -283,6 +294,12 @@ export component DlgButton inherits Rectangle {
         // focused Cancel button cancels instead of firing AcceptButton.
         enter-activates: true;
         space-pressed => { if (root.enabled) { root.clicked(); } }
+        // Focus loss mid-press ends the press (see press-live).
+        changed has-focus => {
+            if (!self.has-focus) {
+                root.press-live = false;
+            }
+        }
 
         Text {
             width: 100%;
@@ -291,7 +308,7 @@ export component DlgButton inherits Rectangle {
             // Disabled button text is SystemColors.GrayText.
             color: root.high-contrast
                 ? (!root.enabled ? root.hc-gray-text
-                    : ((ta.pressed || ta.has-hover) ? root.hc-highlight-text : root.hc-face-text))
+                    : (((ta.pressed && root.press-live) || ta.has-hover) ? root.hc-highlight-text : root.hc-face-text))
                 : (root.enabled ? #000000 : #6d6d6d);
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -305,15 +322,25 @@ export component DlgButton inherits Rectangle {
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
                     kb-scope.focus();
+                    if (ev.button == PointerEventButton.left) {
+                        root.press-live = true;
+                    }
+                } else if (ev.kind == PointerEventKind.cancel) {
+                    root.press-live = false;
                 }
             }
-            clicked => { root.clicked(); }
+            clicked => {
+                if (root.press-live) {
+                    root.press-live = false;
+                    root.clicked();
+                }
+            }
         }
 
         // Themed buttons inset the focus rectangle a few px inside the face.
         fr := WinFocusRect {
             visible: parent.has-focus;
-            line-color: root.high-contrast ? ((ta.pressed || ta.has-hover) && root.enabled ? root.hc-highlight-text : root.hc-face-text) : #000000;
+            line-color: root.high-contrast ? (((ta.pressed && root.press-live) || ta.has-hover) && root.enabled ? root.hc-highlight-text : root.hc-face-text) : #000000;
             inset: 3px;
         }
     }

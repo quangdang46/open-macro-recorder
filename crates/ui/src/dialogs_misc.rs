@@ -5762,6 +5762,99 @@ mod tests {
         form.hide().unwrap();
     }
 
+    /// Deactivation mid button-press must cancel the press:
+    /// Slint keeps the button TouchArea pressed across
+    /// deactivation (no pointer cancel, button-up in the other
+    /// app), so the face kept painting pressed on hover after
+    /// Alt+Tab back and a release over the button fired it
+    /// with no fresh press. The press focuses the button's
+    /// key scope, so deactivation is delivered there. Covers
+    /// the shared DlgButton (Close) and the Welcome Record
+    /// button copy; the pressed paint itself is not readable
+    /// from Rust, so activation is the observable half of the
+    /// same latch.
+    #[test]
+    fn button_press_does_not_survive_deactivation() {
+        crate::ui_test_harness::run_on_ui_thread(
+            button_press_does_not_survive_deactivation_body,
+        );
+    }
+
+    fn button_press_does_not_survive_deactivation_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = WelcomeForm::new().unwrap();
+        let record = std::rc::Rc::new(std::cell::Cell::new(0));
+        let closed = std::rc::Rc::new(std::cell::Cell::new(0));
+        {
+            let record = record.clone();
+            form.on_record(move || record.set(record.get() + 1));
+        }
+        {
+            let closed = closed.clone();
+            form.on_closed(move || closed.set(closed.get() + 1));
+        }
+        form.show().unwrap();
+        pump();
+        // Record button client (12,12) 175x72, Close DlgButton
+        // client (299,102) 75x23; +32px caption.
+        let press = |form: &WelcomeForm, x: f32, y: f32| {
+            form.window().dispatch_event(WindowEvent::PointerPressed {
+                position: slint::LogicalPosition::new(x, y),
+                button: PointerEventButton::Left,
+            });
+            pump();
+        };
+        let release = |form: &WelcomeForm, x: f32, y: f32| {
+            form.window().dispatch_event(WindowEvent::PointerReleased {
+                position: slint::LogicalPosition::new(x, y),
+                button: PointerEventButton::Left,
+            });
+            pump();
+        };
+        let deactivate_cycle = |form: &WelcomeForm| {
+            form.window()
+                .dispatch_event(WindowEvent::WindowActiveChanged(false));
+            pump();
+            form.window()
+                .dispatch_event(WindowEvent::WindowActiveChanged(true));
+            pump();
+        };
+        // Press Record, Alt+Tab away and back, release over it
+        // with no fresh press: must not fire.
+        press(&form, 99.0, 80.0);
+        deactivate_cycle(&form);
+        release(&form, 99.0, 80.0);
+        assert_eq!(
+            record.get(),
+            0,
+            "stale release after deactivation must not fire Record"
+        );
+        // Press Close, deactivate, then a FRESH press after
+        // returning (no intervening release) still clicks once.
+        press(&form, 336.0, 145.0);
+        deactivate_cycle(&form);
+        press(&form, 336.0, 145.0);
+        release(&form, 336.0, 145.0);
+        assert_eq!(
+            closed.get(),
+            1,
+            "fresh press after deactivation must still fire Close"
+        );
+        // Normal press/release is unchanged.
+        press(&form, 99.0, 80.0);
+        release(&form, 99.0, 80.0);
+        assert_eq!(record.get(), 1, "normal Record click must fire");
+        form.hide().unwrap();
+    }
+
     /// The recent-files ListBox must answer native type-ahead:
     /// printable chars typed in quick succession accumulate a
     /// case-insensitive prefix and pick the matching entry
