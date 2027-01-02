@@ -1033,8 +1033,13 @@ export component WinTrackBar inherits Rectangle {
                     root.value = value-from-x(self.mouse-x, parent.width - 10px - root.thumb-w);
                 } else if (ev.kind == PointerEventKind.move && root.dragging) {
                     root.value = value-from-x(self.mouse-x, parent.width - 10px - root.thumb-w);
-                } else if (ev.kind == PointerEventKind.up
-                           && ev.button == PointerEventButton.left) {
+                } else if ((ev.kind == PointerEventKind.up
+                                && ev.button == PointerEventButton.left)
+                            || ev.kind == PointerEventKind.cancel) {
+                    // Cancel delivers no pointer-up: without this
+                    // the drag stayed latched and plain movement
+                    // kept moving the value (deactivation already
+                    // cleared it via the focus scope above).
                     root.dragging = false;
                 }
             }

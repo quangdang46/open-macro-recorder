@@ -121,6 +121,12 @@ export component ImageOverlayForm inherits Window {
                         root.moved ? abs(root.drag-cur-y - root.drag-start-y) / 1px : 0
                     );
                 }
+            } else if (event.kind == PointerEventKind.cancel) {
+                // Cancel delivers no pointer-up: clear the drag
+                // without reporting a region, or the next
+                // button-up in this window reports a stale one
+                // (deactivation/Escape already cleared it).
+                root.dragging = false;
             } else if (event.kind == PointerEventKind.move) {
                 if (root.dragging) {
                     root.moved = true;

@@ -14054,10 +14054,11 @@ mod tests {
             "dialogs/misc_welcome.slint",
         ] {
             let src = read(rel);
+            // 4 zones + the window-deactivation clear.
             assert_eq!(
                 src.matches("sb-repeat-action = 0;").count(),
-                4,
-                "{rel}: expected 4 scrollbar repeat zones"
+                5,
+                "{rel}: expected 4 scrollbar repeat zones + deactivation"
             );
             assert!(
                 src.matches("|| ev.kind == PointerEventKind.cancel")
@@ -14093,6 +14094,69 @@ mod tests {
             misc.matches("|| ev.kind == PointerEventKind.cancel").count() >= 2,
             "WinSpinInt: both spinner halves must clear the repeat \
              state on pointer cancel, not only on release"
+        );
+    }
+
+    /// The calendar popup's nav arrows (« ‹ › ») were the last
+    /// arrow/stepper surface that was click-only: the native
+    /// MonthCalendar repeats while the prev/next button is held
+    /// (comctl32 `MC_PREVNEXTMONTHDELAY` = 350ms), like the
+    /// scrollbar arrows and spinner already do here, so reaching
+    /// a month years away took one click per month. They now
+    /// step on mouse-down and repeat every 350ms while held
+    /// inside the button, clearing on release, pointer cancel
+    /// and focus loss (deactivation / popup close). The two
+    /// remaining drag latches without a cancel branch — the
+    /// TrackBar thumb drag and the image-overlay region drag —
+    /// likewise stayed latched after a pointer cancel (no
+    /// pointer-up follows), so plain pointer movement kept
+    /// moving the slider value / the next button-up reported a
+    /// stale region; both clear on cancel like every other
+    /// latch (deactivation already cleared them).
+    #[test]
+    fn hold_to_repeat_calendar_nav_and_drag_latch_cancel() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let read = |rel: &str| std::fs::read_to_string(ui.join(rel)).unwrap();
+
+        let picker = read("dialogs/win_datetime_picker.slint");
+        assert!(
+            picker.contains("nav-repeat-action")
+                && picker.matches("interval: 350ms").count() >= 2,
+            "calendar nav arrows must hold-to-repeat at the native \
+             350ms MonthCalendar cadence"
+        );
+        assert_eq!(
+            picker.matches("root.nav-arm(").count(),
+            4,
+            "all four calendar nav buttons (« ‹ › ») must arm the \
+             hold-to-repeat on mouse-down"
+        );
+        assert!(
+            picker.matches("|| ev.kind == PointerEventKind.cancel").count() >= 4,
+            "every calendar nav button must clear the repeat on \
+             pointer cancel, not only on release"
+        );
+        assert!(
+            !picker.contains("clicked => { root.nav-"),
+            "calendar nav must step on mouse-down only; a leftover \
+             clicked handler would double-step every press"
+        );
+
+        // Scoped to WinTrackBar so the spinner halves' cancel
+        // branches (earlier in the file) cannot satisfy this pin.
+        let misc = read("dialogs/misc_widgets.slint");
+        let trackbar = misc.split("export component WinTrackBar").nth(1).unwrap();
+        assert!(
+            trackbar.contains("|| ev.kind == PointerEventKind.cancel"),
+            "WinTrackBar drag must clear on pointer cancel, not \
+             only on release/deactivation"
+        );
+
+        let overlay = read("dialogs/misc_image_overlay.slint");
+        assert!(
+            overlay.contains("PointerEventKind.cancel"),
+            "image-overlay region drag must clear on pointer \
+             cancel, not only on release/deactivation/Escape"
         );
     }
 

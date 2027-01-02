@@ -133,6 +133,9 @@ export component WinDateTimePicker inherits Rectangle {
     private property <int> focus-month: root.month;
     private property <int> focus-day: root.day;
     changed popup-open => {
+        if (!root.popup-open) {
+            root.nav-stop();
+        }
         if (root.popup-open) {
             root.view-year = root.year;
             root.view-month = root.month;
@@ -144,7 +147,7 @@ export component WinDateTimePicker inherits Rectangle {
     // Disabling the picker closes its calendar, like disabling a
     // combo closes the dropdown — no clickable popup under a
     // disabled field.
-    changed enabled => { if (!root.enabled) { root.popup-open = false; } }
+    changed enabled => { if (!root.enabled) { root.nav-stop(); root.popup-open = false; } }
 
     // Commit a calendar day (click and accessible action share
     // this): spill cells navigate to their month first, like
@@ -302,6 +305,60 @@ export component WinDateTimePicker inherits Rectangle {
         }
     }
 
+    // Hold-to-repeat for the header nav arrows: the native
+    // MonthCalendar repeats while the prev/next button is held
+    // (comctl32 MC_PREVNEXTMONTHDELAY = 350ms), like the
+    // scrollbar arrows / spinner elsewhere. The step fires on
+    // mouse-down, the first repeat after 350ms, then every
+    // 350ms while held inside the button; moving the pointer
+    // out pauses (capture retained). Action: -2 prev-year,
+    // -1 prev-month, 1 next-month, 2 next-year, 0 = not held.
+    // Cleared on release, pointer cancel, focus loss
+    // (deactivation flips the field's has-focus and closes the
+    // popup, destroying the buttons but not these timers),
+    // popup close and disable.
+    private property <int> nav-repeat-action: 0;
+    private property <bool> nav-inside: false;
+    private property <bool> nav-repeat-live: false;
+    function nav-step() {
+        if (!root.enabled || !root.popup-open) { return; }
+        if (root.nav-repeat-action == -2 && root.can-prev-year) {
+            root.nav-year(-1);
+        } else if (root.nav-repeat-action == -1 && root.can-prev-month) {
+            root.nav-month(-1);
+        } else if (root.nav-repeat-action == 1 && root.can-next-month) {
+            root.nav-month(1);
+        } else if (root.nav-repeat-action == 2 && root.can-next-year) {
+            root.nav-year(1);
+        }
+    }
+    function nav-arm(action: int) {
+        root.nav-repeat-action = action;
+        root.nav-inside = true;
+        root.nav-repeat-live = false;
+        root.nav-step();
+    }
+    function nav-stop() {
+        root.nav-repeat-action = 0;
+        root.nav-inside = false;
+        root.nav-repeat-live = false;
+    }
+    nav-repeat-delay := Timer {
+        interval: 350ms;
+        running: root.nav-repeat-action != 0 && root.nav-inside
+            && !root.nav-repeat-live;
+        triggered => {
+            root.nav-repeat-live = true;
+            root.nav-step();
+        }
+    }
+    nav-repeat-timer := Timer {
+        interval: 350ms;
+        running: root.nav-repeat-action != 0 && root.nav-inside
+            && root.nav-repeat-live;
+        triggered => { root.nav-step(); }
+    }
+
     // ---- editable text -----------------------------------------------------
     // the desktop UI `DateTimePicker` Custom format is a real editable field:
     // the text part accepts typed input and commits on leave/Enter.
@@ -448,6 +505,7 @@ export component WinDateTimePicker inherits Rectangle {
                 // Escape/Enter for as long as the popup is open, so
                 // an open calendar under another focused control
                 // leaves Escape dead entirely.
+                root.nav-stop();
                 root.popup-open = false;
                 root.commit-edit(root.edit-text);
             }
@@ -560,11 +618,23 @@ export component WinDateTimePicker inherits Rectangle {
                 py-touch := TouchArea {
                     enabled: root.enabled && root.can-prev-year;
                     pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down) {
+                        if (ev.kind == PointerEventKind.down
+                                && ev.button == PointerEventButton.left) {
                             edit-input.focus();
+                            root.nav-arm(-2);
+                        } else if (ev.kind == PointerEventKind.move
+                                && root.nav-repeat-action == -2) {
+                            root.nav-inside = self.mouse-x >= 0px
+                                && self.mouse-x < self.width
+                                && self.mouse-y >= 0px
+                                && self.mouse-y < self.height;
+                        } else if (((ev.kind == PointerEventKind.up
+                                    && ev.button == PointerEventButton.left)
+                                    || ev.kind == PointerEventKind.cancel)
+                                && root.nav-repeat-action == -2) {
+                            root.nav-stop();
                         }
                     }
-                    clicked => { root.nav-year(-1); }
                 }
             }
             pm := Rectangle {
@@ -590,11 +660,23 @@ export component WinDateTimePicker inherits Rectangle {
                 pm-touch := TouchArea {
                     enabled: root.enabled && root.can-prev-month;
                     pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down) {
+                        if (ev.kind == PointerEventKind.down
+                                && ev.button == PointerEventButton.left) {
                             edit-input.focus();
+                            root.nav-arm(-1);
+                        } else if (ev.kind == PointerEventKind.move
+                                && root.nav-repeat-action == -1) {
+                            root.nav-inside = self.mouse-x >= 0px
+                                && self.mouse-x < self.width
+                                && self.mouse-y >= 0px
+                                && self.mouse-y < self.height;
+                        } else if (((ev.kind == PointerEventKind.up
+                                    && ev.button == PointerEventButton.left)
+                                    || ev.kind == PointerEventKind.cancel)
+                                && root.nav-repeat-action == -1) {
+                            root.nav-stop();
                         }
                     }
-                    clicked => { root.nav-month(-1); }
                 }
             }
             nm := Rectangle {
@@ -620,11 +702,23 @@ export component WinDateTimePicker inherits Rectangle {
                 nm-touch := TouchArea {
                     enabled: root.enabled && root.can-next-month;
                     pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down) {
+                        if (ev.kind == PointerEventKind.down
+                                && ev.button == PointerEventButton.left) {
                             edit-input.focus();
+                            root.nav-arm(1);
+                        } else if (ev.kind == PointerEventKind.move
+                                && root.nav-repeat-action == 1) {
+                            root.nav-inside = self.mouse-x >= 0px
+                                && self.mouse-x < self.width
+                                && self.mouse-y >= 0px
+                                && self.mouse-y < self.height;
+                        } else if (((ev.kind == PointerEventKind.up
+                                    && ev.button == PointerEventButton.left)
+                                    || ev.kind == PointerEventKind.cancel)
+                                && root.nav-repeat-action == 1) {
+                            root.nav-stop();
                         }
                     }
-                    clicked => { root.nav-month(1); }
                 }
             }
             ny := Rectangle {
@@ -650,11 +744,23 @@ export component WinDateTimePicker inherits Rectangle {
                 ny-touch := TouchArea {
                     enabled: root.enabled && root.can-next-year;
                     pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down) {
+                        if (ev.kind == PointerEventKind.down
+                                && ev.button == PointerEventButton.left) {
                             edit-input.focus();
+                            root.nav-arm(2);
+                        } else if (ev.kind == PointerEventKind.move
+                                && root.nav-repeat-action == 2) {
+                            root.nav-inside = self.mouse-x >= 0px
+                                && self.mouse-x < self.width
+                                && self.mouse-y >= 0px
+                                && self.mouse-y < self.height;
+                        } else if (((ev.kind == PointerEventKind.up
+                                    && ev.button == PointerEventButton.left)
+                                    || ev.kind == PointerEventKind.cancel)
+                                && root.nav-repeat-action == 2) {
+                            root.nav-stop();
                         }
                     }
-                    clicked => { root.nav-year(1); }
                 }
             }
             Text {
