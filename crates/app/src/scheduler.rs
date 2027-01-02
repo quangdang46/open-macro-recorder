@@ -1049,18 +1049,37 @@ impl<'de> Deserialize<'de> for Frequency {
         // plain-English synonyms a hand editor writes instead
         // of the stored token: "once" for `OneTime` and
         // "every day/week/month/hour" for the cadence they
-        // name. Anything else unrecognized still falls
-        // through to Daily, and the lossy predicate
-        // `.bak`-preserves the label spelling the next save
-        // heals to canonical.
-        Ok(match s.as_deref().map(str::trim) {
+        // name — as are the bare cadence nouns ("week",
+        // "month", "hour"; "day" landed on Daily only by
+        // accident) and their "per week"/"each month" forms,
+        // which previously fell through to Daily and fired a
+        // weekly/monthly/hourly macro every day. Inner
+        // spacing is collapsed first, so "every  week" names
+        // the same cadence. A bare plural ("weeks" — how
+        // many?) or an unsupported cadence ("biweekly")
+        // names no stored frequency. Anything else
+        // unrecognized still falls through to Daily, and the
+        // lossy predicate `.bak`-preserves the label spelling
+        // the next save heals to canonical.
+        let normalized = s
+            .as_deref()
+            .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "));
+        Ok(match normalized.as_deref() {
             Some(v)
-                if v.eq_ignore_ascii_case("Weekly") || v.eq_ignore_ascii_case("Every week") =>
+                if v.eq_ignore_ascii_case("Weekly")
+                    || v.eq_ignore_ascii_case("Every week")
+                    || v.eq_ignore_ascii_case("Week")
+                    || v.eq_ignore_ascii_case("Per week")
+                    || v.eq_ignore_ascii_case("Each week") =>
             {
                 Self::Weekly
             }
             Some(v)
-                if v.eq_ignore_ascii_case("Monthly") || v.eq_ignore_ascii_case("Every month") =>
+                if v.eq_ignore_ascii_case("Monthly")
+                    || v.eq_ignore_ascii_case("Every month")
+                    || v.eq_ignore_ascii_case("Month")
+                    || v.eq_ignore_ascii_case("Per month")
+                    || v.eq_ignore_ascii_case("Each month") =>
             {
                 Self::Monthly
             }
@@ -1076,12 +1095,16 @@ impl<'de> Deserialize<'de> for Frequency {
             Some(v)
                 if v.eq_ignore_ascii_case("Hourly")
                     || v.eq_ignore_ascii_case("Every")
-                    || v.eq_ignore_ascii_case("Every hour") =>
+                    || v.eq_ignore_ascii_case("Every hour")
+                    || v.eq_ignore_ascii_case("Hour")
+                    || v.eq_ignore_ascii_case("Per hour")
+                    || v.eq_ignore_ascii_case("Each hour") =>
             {
                 Self::Hourly
             }
-            // "Daily" itself and "every day" name the default
-            // cadence; both land here with everything else.
+            // "Daily" itself, "day", "per/each day" and
+            // "every day" name the default cadence; all land
+            // here with everything else.
             _ => Self::Daily,
         })
     }
@@ -18895,6 +18918,75 @@ mod tests {
         assert!(disk.contains(r#""DayOfMonth":"15st""#), "{disk}");
         assert!(!disk.contains("Tues"), "variant spelling healed: {disk}");
         assert!(!disk.contains("15th"), "ordinal spelling healed: {disk}");
+        assert_eq!(
+            fs::read(dir.join("scheduled.json.bak")).unwrap(),
+            original.as_bytes(),
+            "lossy spelling preserved as .bak"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_noun_and_per_frequency_spellings_load() {
+        // Bare cadence nouns a hand editor writes instead of
+        // the stored token (`"week"`, `"month"`, `"hour"`)
+        // fell through to Daily, so a weekly/monthly/hourly
+        // macro fired every day; `"day"` only landed right by
+        // accident. The `per`/`each` forms of the same nouns
+        // (`"per week"`, `"each month"`) and irregular inner
+        // spacing (`"every  week"`) did the same. Each names
+        // exactly one cadence, so load as picked and heal to
+        // canonical on save, `.bak`-preserved. A bare plural
+        // (`"weeks"` — how many?) and an unsupported cadence
+        // (`"biweekly"`) name no stored frequency and keep
+        // the existing unknown-frequency Daily fallback.
+        let dir = tmpdir("barefreq");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        let original = r#"[{"File":"/tmp/a.mcr","Frequency":"day"},
+                {"File":"/tmp/b.mcr","Frequency":"Week"},
+                {"File":"/tmp/c.mcr","Frequency":" month "},
+                {"File":"/tmp/d.mcr","Frequency":"HOUR"},
+                {"File":"/tmp/e.mcr","Frequency":"per day"},
+                {"File":"/tmp/f.mcr","Frequency":"Per Week"},
+                {"File":"/tmp/g.mcr","Frequency":"per month"},
+                {"File":"/tmp/h.mcr","Frequency":"per hour"},
+                {"File":"/tmp/i.mcr","Frequency":"each week"},
+                {"File":"/tmp/j.mcr","Frequency":"each month"},
+                {"File":"/tmp/k.mcr","Frequency":"every  week"},
+                {"File":"/tmp/l.mcr","Frequency":"weeks"},
+                {"File":"/tmp/m.mcr","Frequency":"biweekly"}]"#;
+        fs::write(&path, original).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 13, "unparsed: {:?}", store.unparsed);
+        let want = [
+            Frequency::Daily,
+            Frequency::Weekly,
+            Frequency::Monthly,
+            Frequency::Hourly,
+            Frequency::Daily,
+            Frequency::Weekly,
+            Frequency::Monthly,
+            Frequency::Hourly,
+            Frequency::Weekly,
+            Frequency::Monthly,
+            Frequency::Weekly,
+            Frequency::Daily,
+            Frequency::Daily,
+        ];
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(store.all[i].frequency, *w, "entry {i}");
+        }
+        assert!(store.unparsed.is_empty());
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""Frequency":"Weekly""#), "{disk}");
+        assert!(disk.contains(r#""Frequency":"Monthly""#), "{disk}");
+        assert!(disk.contains(r#""Frequency":"Hourly""#), "{disk}");
+        assert!(!disk.contains("per week"), "spelling healed: {disk}");
+        assert!(!disk.contains(r#""Frequency":"week""#), "{disk}");
         assert_eq!(
             fs::read(dir.join("scheduled.json.bak")).unwrap(),
             original.as_bytes(),
