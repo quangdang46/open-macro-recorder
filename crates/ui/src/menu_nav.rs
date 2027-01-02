@@ -3411,6 +3411,119 @@ mod tests {
         win.hide().unwrap();
     }
 
+    /// Deactivation mid thumb-drag on the command-list scrollbar
+    /// must end the drag: the button-up lands in the other app,
+    /// so plain pointer movement after Alt+Tab back must not
+    /// keep dragging the thumb with no button held.
+    #[test]
+    fn scrollbar_thumb_drag_stops_on_window_deactivation() {
+        crate::ui_test_harness::run_on_ui_thread(
+            scrollbar_thumb_drag_stops_on_window_deactivation_body,
+        );
+    }
+
+    fn scrollbar_thumb_drag_stops_on_window_deactivation_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn wait(ms: u64) {
+            let step = 20;
+            for _ in 0..(ms / step) {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(step));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let win = crate::MainWindow::new().unwrap();
+        win.on_chord_action(|_, _, _, _, _| "".into());
+        let rows: Vec<crate::CommandRow> = (0..200)
+            .map(|i| crate::CommandRow {
+                name: format!("DELAY {i}").into(),
+                col2: Default::default(),
+                col3: Default::default(),
+                col4: Default::default(),
+                icon: slint::Image::default(),
+                color: slint::Color::from_rgb_u8(0, 0, 0),
+                detail_color: slint::Color::from_rgb_u8(0, 0, 0),
+                indent: 0,
+                selected: false,
+            })
+            .collect();
+        win.set_command_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+        win.window()
+            .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                892.0, 698.0,
+            )));
+        win.show().unwrap();
+        wait(100);
+        win.invoke_focus_command_list();
+        wait(100);
+        // Thumb at the top of the track (see the arrow geometry
+        // above): track x 867..884, thumb y ~133..232.
+        let press = |win: &crate::MainWindow, y: f32| {
+            win.window().dispatch_event(WindowEvent::PointerPressed {
+                position: slint::LogicalPosition::new(871.0, y),
+                button: PointerEventButton::Left,
+            });
+        };
+        let release = |win: &crate::MainWindow, y: f32| {
+            win.window().dispatch_event(WindowEvent::PointerReleased {
+                position: slint::LogicalPosition::new(871.0, y),
+                button: PointerEventButton::Left,
+            });
+        };
+        let moved = |win: &crate::MainWindow, y: f32| {
+            win.window().dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(871.0, y),
+            });
+        };
+        press(&win, 150.0);
+        wait(60);
+        moved(&win, 400.0);
+        wait(60);
+        let dragged = win.get_command_list_scroll_y();
+        assert!(
+            dragged > 100.0,
+            "thumb drag must scroll, scroll-y={dragged}"
+        );
+        // Deactivate mid-drag; the button-up is never delivered.
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        wait(100);
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        wait(100);
+        moved(&win, 180.0);
+        wait(60);
+        assert_eq!(
+            win.get_command_list_scroll_y(),
+            dragged,
+            "thumb drag must not resume on plain movement after deactivation"
+        );
+        release(&win, 180.0);
+        wait(60);
+        // A fresh thumb drag still scrolls, and releasing ends it.
+        // The thumb now sits at the dragged offset (y ~383..482).
+        press(&win, 400.0);
+        wait(60);
+        moved(&win, 200.0);
+        wait(60);
+        let fresh = win.get_command_list_scroll_y();
+        assert!(
+            fresh < dragged - 100.0,
+            "fresh thumb drag must scroll back, scroll-y={fresh} dragged={dragged}"
+        );
+        release(&win, 200.0);
+        wait(60);
+        moved(&win, 400.0);
+        wait(60);
+        assert_eq!(
+            win.get_command_list_scroll_y(),
+            fresh,
+            "release must end the thumb drag"
+        );
+        win.hide().unwrap();
+    }
+
     /// Caption drag latch on deactivation: a left press on the
     /// caption arms `cap-press-armed`, and the first move while
     /// armed hands the window drag to the platform. Alt+Tab

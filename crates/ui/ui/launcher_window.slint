@@ -472,6 +472,13 @@ export component LauncherWindow inherits DialogWindow {
             private property <length> thumb-range: max(listview.track-h - listview.thumb-h, 0px);
             private property <length> thumb-y: listview.thumb-range == 0px ? 0px :
                 (-flick.content-y / listview.max-scroll) * listview.thumb-range;
+            // Explicit thumb-drag latch, not just `thumb-ta.pressed`:
+            // Slint keeps the TouchArea pressed across window
+            // deactivation (no pointer cancel, button-up in the
+            // other app), so plain movement after Alt+Tab back
+            // kept dragging the thumb with no button held.
+            // Cleared on release/cancel and on deactivation below.
+            private property <bool> sb-thumb-drag: false;
             private property <length> drag-start-y: 0px;
             private property <length> drag-start-scroll: 0px;
             // lstHotKeys never sets ScrollBars -> the desktop UI default Both:
@@ -1277,9 +1284,9 @@ export component LauncherWindow inherits DialogWindow {
                     // fill, #a4a4a4 top edge, square corners (the old
                     // rounded #d4d4d4 + #c5c5c5 border was off-reference).
                     border-width: 0px;
-                    background: root.chrome-high-contrast ? ((thumb-ta.has-hover || thumb-ta.pressed) ? root.chrome-client-hc-highlight : root.chrome-client-hc-face)
+                    background: root.chrome-high-contrast ? ((thumb-ta.has-hover || (thumb-ta.pressed && listview.sb-thumb-drag)) ? root.chrome-client-hc-highlight : root.chrome-client-hc-face)
                         : (!listview.scroll-enabled ? #fefefe
-                        : thumb-ta.pressed ? #dcdcdc
+                        : (thumb-ta.pressed && listview.sb-thumb-drag) ? #dcdcdc
                         : thumb-ta.has-hover ? #e8e8e8 : #f3f3f3);
                     Rectangle {
                         visible: listview.scroll-enabled;
@@ -1298,9 +1305,16 @@ export component LauncherWindow inherits DialogWindow {
                         width: parent.width - 7px;
                         height: 100%;
                         pointer-event(ev) => {
+                            if ((ev.kind == PointerEventKind.up
+                                        && ev.button == PointerEventButton.left)
+                                    || ev.kind == PointerEventKind.cancel) {
+                                listview.sb-thumb-drag = false;
+                                return;
+                            }
                             if (!listview.scroll-enabled) { return; }
                             if (ev.kind == PointerEventKind.down
                                 && ev.button == PointerEventButton.left) {
+                                listview.sb-thumb-drag = true;
                                 // Pointer y in bar coords (thumb-
                                 // local mouse-y would subtract the
                                 // moving thumb's own travel:
@@ -1309,7 +1323,8 @@ export component LauncherWindow inherits DialogWindow {
                                     + listview.thumb-y + thumb-ta.mouse-y;
                                 listview.drag-start-scroll = -flick.content-y;
                             } else if (ev.kind == PointerEventKind.move
-                                       && thumb-ta.pressed) {
+                                       && thumb-ta.pressed
+                                       && listview.sb-thumb-drag) {
                                 let dy = listview.arrow-h + listview.thumb-y
                                     + thumb-ta.mouse-y - listview.drag-start-y;
                                 if (listview.thumb-range > 0px) {
@@ -1437,6 +1452,7 @@ export component LauncherWindow inherits DialogWindow {
                 // this scope, so it is the deactivation holder.
                 focus-lost(reason) => {
                     if (reason == FocusReason.window-activation) {
+                        listview.sb-thumb-drag = false;
                         listview.sb-repeat-action = 0;
                         listview.sb-inside = false;
                         listview.sb-repeat-live = false;
