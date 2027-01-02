@@ -2743,7 +2743,7 @@ fn recent_document_is_lossy_within(
 /// away, and a case-variant spelling (`autostart`) load
 /// recognized is removed by the heal to the canonical key,
 /// like settings. The value-preserving spellings load coerces
-/// (`1`, `1.0`, `"true"`, `"1"` — the same set the launcher
+/// (`1`, `1.0`, `"true"`, `"1"`, `"yes"` — the same set the launcher
 /// entries and settings booleans accept) are NOT lossy.
 /// Genuinely foreign/future keys are NOT lossy either: the ui
 /// save merges them verbatim from the current document, like
@@ -2841,8 +2841,10 @@ fn decimal_string_i64(text: &str) -> Option<i64> {
 /// and `enabled`/`disabled` (trimmed, ASCII case-insensitive)
 /// — the boolean words the macro flag slots already treat as
 /// flag spellings. Single letters (`y`/`n`/`t`/`f`) stay
-/// ambiguous in a persisted field and yield `None`.
-fn word_bool(text: &str) -> Option<bool> {
+/// ambiguous in a persisted field and yield `None`. `pub` so
+/// the sibling boolean surfaces (the ui launcher load, the
+/// compile CLI's `--flag=value`) share the one grammar.
+pub fn word_bool(text: &str) -> Option<bool> {
     match text.trim().to_ascii_lowercase().as_str() {
         "yes" | "on" | "enabled" => Some(true),
         "no" | "off" | "disabled" => Some(false),
@@ -2852,15 +2854,11 @@ fn word_bool(text: &str) -> Option<bool> {
 
 /// Unambiguous boolean coercion the launcher load applies: a
 /// JSON bool, a registry-DWORD-style integer, an integral
-/// float, or a true/false/integer string. The load itself
-/// coerces through `f64`; the lossy predicates judge the
-/// same spellings exactly via [`exact_coerce_bool`]. The
-/// settings load additionally accepts the [`word_bool`]
-/// spellings, so this form — which judges whether a stored
-/// settings spelling preserved its value — accepts them too;
-/// [`exact_coerce_bool`] deliberately does not, keeping a
-/// word spelling in the launcher store (whose load does not
-/// accept one yet) lossy and `.bak`-preserved there.
+/// float, or a true/false/integer/word string. The load
+/// itself coerces through `f64`; the lossy predicates judge
+/// the same spellings exactly via [`exact_coerce_bool`].
+/// This form judges whether a stored settings spelling
+/// preserved its value, so it accepts the same set.
 fn launcher_coerce_bool(value: &serde_json::Value) -> Option<bool> {
     if let Some(b) = value.as_bool() {
         return Some(b);
@@ -2960,7 +2958,7 @@ fn exact_coerce_bool(value: &serde_json::Value) -> Option<bool> {
     match value.as_str()?.trim() {
         s if s.eq_ignore_ascii_case("true") => Some(true),
         s if s.eq_ignore_ascii_case("false") => Some(false),
-        s => decimal_string_i32(s).map(|n| n != 0),
+        s => word_bool(s).or_else(|| decimal_string_i32(s).map(|n| n != 0)),
     }
 }
 
@@ -3397,7 +3395,7 @@ fn coerce_stored_spelling(
             "WindowTop" | "WindowLeft" | "WindowWidth" | "WindowHeight"
         );
     if is_bool_field {
-        if let Some(b) = exact_coerce_bool(&value).or_else(|| value.as_str().and_then(word_bool)) {
+        if let Some(b) = exact_coerce_bool(&value) {
             return serde_json::json!(b);
         }
         // A fraction rounding onto a nonzero integer through
@@ -13360,6 +13358,36 @@ mod tests {
         let s = load_settings_from(&path);
         assert!(!s.spy_mode);
         assert!(!s.pause_on_mouse);
+    }
+
+    /// The same word spellings in the launcher stores
+    /// (`Enabled`/`StartLauncherMinimized`/`AutoStart`) are
+    /// value-preserving there too: the ui load coerces them
+    /// (see `launcher::coerce_bool`), so the lossy predicates
+    /// must not `.bak`-preserve a document whose only offence
+    /// is `Enabled: "no"`. A non-word string stays lossy.
+    #[test]
+    fn word_bool_spellings_are_value_preserving_in_launcher_stores() {
+        for spelling in ["yes", "no", "on", "off", "enabled", "disabled", " YES "] {
+            assert!(
+                !launcher_document_is_lossy(&format!(
+                    r#"{{"Hotkeys":[{{"Key":88,"Modifier":2,"Path":"a.mcr","Enabled":"{spelling}"}}],"StartLauncherMinimized":"{spelling}"}}"#
+                )),
+                "Enabled/StartLauncherMinimized {spelling:?}"
+            );
+            assert!(
+                !launcher_settings_document_is_lossy(&format!(
+                    r#"{{"AutoStart":"{spelling}"}}"#
+                )),
+                "AutoStart {spelling:?}"
+            );
+        }
+        assert!(launcher_document_is_lossy(
+            r#"{"Hotkeys":[{"Key":88,"Enabled":"y"}]}"#
+        ));
+        assert!(launcher_settings_document_is_lossy(
+            r#"{"AutoStart":"maybe"}"#
+        ));
     }
 
     /// The modifier names the UI itself shows (`Ctrl+Q`,
