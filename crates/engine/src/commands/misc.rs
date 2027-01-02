@@ -1834,6 +1834,11 @@ impl CommandParser for MiscCommandParser {
             "DIAL-UP/VPN",
             "CLOSE WINDOW",
             "SWITCH TO WINDOW",
+            // Both displayed text columns blank (see
+            // `blank_second_column_and_unnamed_vk_describe_copies_load`
+            // in command_parsers).
+            "OPEN FILE",
+            "COPY FILE",
         ]
     }
 
@@ -1881,6 +1886,15 @@ impl CommandParser for MiscCommandParser {
                 "SWITCH TO WINDOW" => mcr::shared_command(SwitchToWindowCommand {
                     window_caption: String::new(),
                     treat_as_regex: false,
+                }),
+                "OPEN FILE" => mcr::shared_command(FileOpenCommand {
+                    filename: String::new(),
+                    arguments: String::new(),
+                    run_as_administrator: false,
+                }),
+                "COPY FILE" => mcr::shared_command(CopyFileCommand {
+                    from_filename: String::new(),
+                    to_filename: String::new(),
                 }),
                 _ => return Err(format!("no parser for bare `{keyword}`")),
             });
@@ -2002,14 +2016,20 @@ impl CommandParser for MiscCommandParser {
             // The destination is the raw last field: re-join its
             // tail so a destination path containing `" : "` is
             // written in full instead of truncating at
-            // `fields[2]`.
-            "COPY FILE" => {
-                field(&fields, 2)?;
-                mcr::shared_command(CopyFileCommand {
-                    from_filename: field(&fields, 1)?.to_string(),
-                    to_filename: fields[2..].join(" : "),
-                })
-            }
+            // `fields[2]`. A missing destination is the blank
+            // second displayed column copied without its
+            // invisible trailing separator (`COPY FILE :
+            // from.txt`), loading empty like OPEN FILE's
+            // missing arguments; a missing source (`COPY FILE :`
+            // with its payload absent) stays a parse error.
+            "COPY FILE" => mcr::shared_command(CopyFileCommand {
+                from_filename: field(&fields, 1)?.to_string(),
+                to_filename: if fields.len() > 2 {
+                    fields[2..].join(" : ")
+                } else {
+                    String::new()
+                },
+            }),
             "SHUTDOWN" => mcr::shared_command(ShutdownCommand {
                 shut_type: parse_shutdown_type(field(&fields, 1)?)?,
             }),

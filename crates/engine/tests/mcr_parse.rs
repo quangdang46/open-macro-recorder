@@ -384,8 +384,11 @@ fn short_field_lines_error() {
         // displayed columns); WAIT FOR PROCESS shows the name
         // alone, so its name-only form loads and is absent here.
         "WAIT FOR : cap",
-        // COPY FILE needs source + destination.
-        "COPY FILE : a",
+        // COPY FILE with a blank destination column loads (the
+        // displayed row copied without its invisible trailing
+        // separator), so it is absent here; a separator with
+        // the source missing still errors.
+        "COPY FILE :",
         // IF PIXEL COLOR EQUALS missing array[3] color.
         "IF PIXEL COLOR EQUALS : 10 : 20",
         // FIND IMAGE malformed L;T;W;H region (3 or empty fields).
@@ -421,14 +424,14 @@ fn short_field_lines_error() {
     // that immediately indexes array[1]/array[2] -> ParseError. FIND
     // IMAGE / IF IMAGE / RUN CSHARP are absent: their displayed row is
     // the bare name alone, so that copy loads with an empty payload.
+    // OPEN FILE / COPY FILE are likewise absent: both displayed
+    // text columns blank copies as the bare name.
     for line in [
         "TYPE TEXT",
         "MESSAGE BOX",
         "SET CLIPBOARD",
         "OPEN WEBSITE",
-        "OPEN FILE",
         "DELETE FILE",
-        "COPY FILE",
         "SHUTDOWN",
         "RASCONNECT",
         "IF FILE EXISTS",

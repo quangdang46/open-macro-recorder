@@ -795,7 +795,11 @@ impl CommandParser for InputParser {
 /// (including a truncated canonical line, whose second field is
 /// the modifier mask) is left to the canonical parse, as is any
 /// unknown chord — both keep their existing errors. A recognised
-/// chord with a malformed timeout is still a parse error.
+/// chord with a malformed timeout is still a parse error. A
+/// resume key with no `Keys` member name displays as the
+/// modifier prefix alone (`Ctrl+Alt+`, blank with no
+/// modifiers): that trailing empty part loads as the unbound
+/// key 0, like the displayed `None`, keeping the modifiers.
 fn parse_wait_for_user_describe_columns(
     fields: &[&str],
 ) -> Option<Result<WaitForUserCommand, String>> {
@@ -809,9 +813,17 @@ fn parse_wait_for_user_describe_columns(
     let mut c = WaitForUserCommand::new();
     if chord.eq_ignore_ascii_case("any") {
         c.wait_for_anything = true;
+    } else if chord.is_empty() {
+        // Unnamed key, no modifiers: the chord column is blank.
+        c.wait_for_anything = false;
+        c.key = 0;
+        c.modifiers = HotkeyModifiers::NONE;
     } else {
         let parts: Vec<&str> = chord.split('+').map(str::trim).collect();
-        if parts.iter().any(|p| p.is_empty()) {
+        // Only the final part may be empty (the unnamed key
+        // behind its modifier prefix); an empty part anywhere
+        // else is not a displayed chord.
+        if parts[..parts.len() - 1].iter().any(|p| p.is_empty()) {
             return None;
         }
         let mut modifiers = HotkeyModifiers::NONE;
@@ -831,12 +843,16 @@ fn parse_wait_for_user_describe_columns(
                 };
         }
         let key_name = parts[parts.len() - 1];
-        let key = if is_unbound_key_name(key_name) {
+        // An empty final part is the unnamed key (above); it
+        // loads as the unbound key 0. A lone modifier word with
+        // no trailing `+` is not that display and keeps its
+        // existing reading through the name lookup.
+        let key = if key_name.is_empty() && parts.len() > 1 || is_unbound_key_name(key_name) {
             0
         } else {
             vk_by_key_name(key_name)
         };
-        if key == 0 && !is_unbound_key_name(key_name) {
+        if key == 0 && !key_name.is_empty() && !is_unbound_key_name(key_name) {
             return None;
         }
         c.wait_for_anything = false;
@@ -2849,6 +2865,76 @@ mod tests {
             "WAIT FOR USER : Banana : 5000",
             "WAIT FOR USER : any : garbage",
             "WAIT FOR USER : Ctrl+Alt+X : garbage",
+        ] {
+            assert!(crate::mcr::parse_commands(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn blank_second_column_and_unnamed_vk_describe_copies_load() {
+        // COPY FILE / OPEN FILE show two text columns (source +
+        // destination, filename + arguments). When the second
+        // column is blank the copied row carries nothing after
+        // the first column — the trailing blank is invisible —
+        // and when both are blank it is the bare name. The
+        // OPEN FILE form already loaded (missing arguments
+        // default empty), but COPY FILE aborted the whole load
+        // on the missing destination field, as did both bare
+        // names, even though the same states written canonically
+        // (`COPY FILE : from.txt : `, `OPEN FILE : tool.exe :  : 0`)
+        // load. Likewise a WAIT FOR USER resume key with no
+        // `Keys` member name displays as the modifier prefix
+        // alone (`Ctrl+Alt+`, or blank with no modifiers) plus
+        // the timeout; copying that aborted on the empty key
+        // part. The unnamed key itself is not recoverable from
+        // the display, so it loads as the unbound key 0 — the
+        // same reading the displayed `None` already gets —
+        // keeping the modifiers, hotkey mode and timeout.
+        let cases = [
+            // Blank second column: only the first column copied.
+            ("COPY FILE : from.txt", "COPY FILE : from.txt : "),
+            ("COPY FILE : from.txt :", "COPY FILE : from.txt : "),
+            ("copy file : from.txt", "COPY FILE : from.txt : "),
+            ("OPEN FILE : tool.exe", "OPEN FILE : tool.exe :  : 0"),
+            // The untrimmed copies already loaded; pin them.
+            ("COPY FILE : from.txt : ", "COPY FILE : from.txt : "),
+            ("OPEN FILE : tool.exe : ", "OPEN FILE : tool.exe :  : 0"),
+            // Both columns blank: the bare displayed name.
+            ("COPY FILE", "COPY FILE :  : "),
+            ("OPEN FILE", "OPEN FILE :  :  : 0"),
+            // Unnamed resume key: modifier prefix alone / blank.
+            (
+                "WAIT FOR USER : Ctrl+Alt+ : 5000",
+                "WAIT FOR USER : 0 : 3 : 0 : 5000",
+            ),
+            (
+                "WAIT FOR USER : Shift+Ctrl+Alt+Windows+ : 100",
+                "WAIT FOR USER : 0 : 15 : 0 : 100",
+            ),
+            (
+                "WAIT FOR USER :  : 2500",
+                "WAIT FOR USER : 0 : 0 : 0 : 2500",
+            ),
+        ];
+        for (line, canonical) in cases {
+            let commands =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
+            let reloaded = crate::mcr::parse_commands(canonical)
+                .unwrap_or_else(|e| panic!("reparse `{canonical}`: {e}"));
+            assert_eq!(reloaded[0].lock().unwrap().to_line(), canonical);
+        }
+        // Malformed neighbours keep their parse errors: an
+        // unknown key/modifier part, an empty part that is not
+        // the trailing unnamed key, a malformed timeout, and a
+        // separator with its payload missing (not the bare row).
+        for line in [
+            "WAIT FOR USER : Ctrl+Banana : 5000",
+            "WAIT FOR USER : Ctrl++X : 5000",
+            "WAIT FOR USER : Ctrl+Alt+ : garbage",
+            "COPY FILE :",
+            "OPEN FILE :",
         ] {
             assert!(crate::mcr::parse_commands(line).is_err(), "{line}");
         }
