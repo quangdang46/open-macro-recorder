@@ -1888,33 +1888,60 @@ impl CommandParser for MiscCommandParser {
                 // exactly as before; an arguments segment that
                 // itself looks like the flag resolves
                 // positionally, as with the clipboard anchoring.
+                //
+                // The command list shows only the filename and
+                // arguments — the flag is not a displayed column
+                // — and the dialog accepts `" : "` in the
+                // arguments (the canonical line anchors it, as
+                // above) while refusing it in the filename.
+                // Copying those displayed columns into a `.mcr`
+                // therefore splits separator-bearing arguments
+                // into extra fields with no flag at all, and
+                // the positional flag read an arguments segment
+                // as the flag, truncating the arguments. With
+                // no flag-like or colon-merged flag field after
+                // the filename there is no canonical tail to
+                // anchor, so re-join the whole tail as the
+                // arguments with the unshown flag off, like
+                // the caption describe copies. At the canonical
+                // four-field length a flag-attempt spelling in
+                // the flag slot (`yes`, `2`, `00`, …) keeps its
+                // reading: there it is indistinguishable from
+                // an arguments segment, and hand-authored lines
+                // carry it as the flag.
                 let flag_like = |f: &str| flag_value(f).is_some();
                 let colon_flag = colon_flag_value;
                 let last = fields[fields.len() - 1];
-                let (arguments, run_as_administrator) =
-                    if fields.len() == 4 && colon_flag(last).is_some() {
-                        (format!("{} :", fields[2]), colon_flag(last).unwrap())
-                    } else if fields.len() > 4
-                        && !flag_like(fields[3])
-                        && colon_flag(fields[3]).is_none()
-                        && (flag_like(last) || colon_flag(last).is_some())
-                    {
-                        let mut arguments = fields[2..fields.len() - 1].join(" : ");
-                        if colon_flag(last).is_some() {
-                            arguments.push_str(" :");
-                        }
-                        (
-                            arguments,
-                            colon_flag(last)
-                                .or_else(|| flag_value(last))
-                                .unwrap_or(false),
-                        )
-                    } else {
-                        (
-                            fields.get(2).copied().unwrap_or("").to_string(),
-                            flag_field(&fields, 3),
-                        )
-                    };
+                let (arguments, run_as_administrator) = if fields.len() >= 4
+                    && fields[3..]
+                        .iter()
+                        .all(|f| !flag_like(f) && colon_flag(f).is_none())
+                    && (fields.len() > 4 || !flag_attempt_spelling(fields[3]))
+                {
+                    (fields[2..].join(" : "), false)
+                } else if fields.len() == 4 && colon_flag(last).is_some() {
+                    (format!("{} :", fields[2]), colon_flag(last).unwrap())
+                } else if fields.len() > 4
+                    && !flag_like(fields[3])
+                    && colon_flag(fields[3]).is_none()
+                    && (flag_like(last) || colon_flag(last).is_some())
+                {
+                    let mut arguments = fields[2..fields.len() - 1].join(" : ");
+                    if colon_flag(last).is_some() {
+                        arguments.push_str(" :");
+                    }
+                    (
+                        arguments,
+                        colon_flag(last)
+                            .or_else(|| flag_value(last))
+                            .unwrap_or(false),
+                    )
+                } else {
+                    (
+                        fields.get(2).copied().unwrap_or("").to_string(),
+                        flag_field(&fields, 3),
+                    )
+                };
                 mcr::shared_command(FileOpenCommand {
                     filename: field(&fields, 1)?.to_string(),
                     arguments,
