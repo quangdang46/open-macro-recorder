@@ -508,11 +508,13 @@ fn scheduled_path_from_spelling_key(key: &str) -> PathBuf {
 /// string, oversize integer clamped to the `i32` bound so the
 /// backend's own range rule applies) load as the value they
 /// denote instead of failing the whole entry — an unparsed
-/// entry never runs. So does a weekday name for `DayOfWeek`
-/// (`"Monday"`, `"MON"` — the name the dialog/describe line
-/// shows and the schtasks/cron forms emit; see
-/// [`weekday_name_day_of_week`]). Ambiguous values (`3.5`,
-/// `"Funday"`, `"T"`) still fail the entry and are preserved
+/// entry never runs. So do a weekday name for `DayOfWeek`
+/// (`"Monday"`, `"MON"`, `"Tues"`, `"Mon."` — the name the
+/// dialog/describe line shows and the schtasks/cron forms
+/// emit; see [`weekday_name_day_of_week`]) and an ordinal
+/// `DayOfMonth` (`"15th"`; see [`ordinal_day_of_month`]).
+/// Ambiguous values (`3.5`, `"Funday"`, `"T"`, `"15st"`)
+/// still fail the entry and are preserved
 /// verbatim, never defaulted into a schedule the user did
 /// not pick.
 fn parse_scheduled_entry(entry: &serde_json::Value) -> Result<ScheduledMacro, serde_json::Error> {
@@ -568,6 +570,15 @@ fn parse_scheduled_entry(entry: &serde_json::Value) -> Result<ScheduledMacro, se
     {
         normalized.insert("DayOfWeek".to_string(), serde_json::json!(day));
     }
+    // Likewise an ordinal `DayOfMonth` (`"15th"`); see
+    // [`ordinal_day_of_month`].
+    if let Some(day) = normalized
+        .get("DayOfMonth")
+        .and_then(|value| value.as_str())
+        .and_then(ordinal_day_of_month)
+    {
+        normalized.insert("DayOfMonth".to_string(), serde_json::json!(day));
+    }
     for key in [
         "DayOfWeek",
         "DayOfMonth",
@@ -585,28 +596,68 @@ fn parse_scheduled_entry(entry: &serde_json::Value) -> Result<ScheduledMacro, se
 
 /// The stored `DayOfWeek` (0=Sunday .. 6=Saturday) a weekday
 /// name denotes: the full English name the schedule dialog
-/// and describe line show, or the 3-letter form the
-/// schtasks/cron backends emit (`MON`..`SUN`), case- and
-/// padding-insensitive like the other hand-edited spellings.
-/// Anything else (`"T"` could be Tuesday or Thursday, an
-/// unknown name) is `None` and keeps the entry unparsed.
+/// and describe line show, the 3-letter form the
+/// schtasks/cron backends emit (`MON`..`SUN`), the 4-letter
+/// `Tues`/`Thur`/`Thurs` abbreviations calendars print, or
+/// any of those with the trailing dot of an abbreviation
+/// (`Mon.`, `Tue.`), case- and padding-insensitive like the
+/// other hand-edited spellings. Anything else (`"T"`/`"Th"`
+/// could be Tuesday or Thursday, an unknown name) is `None`
+/// and keeps the entry unparsed.
 fn weekday_name_day_of_week(text: &str) -> Option<i32> {
-    const NAMES: [(&str, &str); 7] = [
-        ("Sunday", "Sun"),
-        ("Monday", "Mon"),
-        ("Tuesday", "Tue"),
-        ("Wednesday", "Wed"),
-        ("Thursday", "Thu"),
-        ("Friday", "Fri"),
-        ("Saturday", "Sat"),
+    const NAMES: [(&str, &[&str]); 7] = [
+        ("Sunday", &["Sun"]),
+        ("Monday", &["Mon"]),
+        ("Tuesday", &["Tue", "Tues"]),
+        ("Wednesday", &["Wed"]),
+        ("Thursday", &["Thu", "Thur", "Thurs"]),
+        ("Friday", &["Fri"]),
+        ("Saturday", &["Sat"]),
     ];
     let text = text.trim();
+    let text = text.strip_suffix('.').unwrap_or(text);
     NAMES
         .iter()
-        .position(|(full, short)| {
-            text.eq_ignore_ascii_case(full) || text.eq_ignore_ascii_case(short)
+        .position(|(full, shorts)| {
+            text.eq_ignore_ascii_case(full)
+                || shorts.iter().any(|short| text.eq_ignore_ascii_case(short))
         })
         .map(|day| day as i32)
+}
+
+/// The stored `DayOfMonth` an ordinal string denotes
+/// (`"15th"`, `"1st"`, `"2nd"`, `"3rd"` — the form the
+/// monthly picker and describe line show), padding- and
+/// suffix-case-insensitive. The suffix must be the correct
+/// English ordinal for the number (`"15st"` is `None` and
+/// keeps the entry unparsed, never guessed); the number
+/// itself is not range-checked here, like the plain numeric
+/// string `"99"`, so the backend's own range rule applies.
+fn ordinal_day_of_month(text: &str) -> Option<i32> {
+    let text = text.trim();
+    let split = text.find(|c: char| !c.is_ascii_digit())?;
+    let (digits, suffix) = text.split_at(split);
+    if digits.is_empty() {
+        return None;
+    }
+    // Bound the digit run like the other numeric spellings:
+    // a longer run clamps to the `i32` bound instead of
+    // overflowing the parse.
+    let n: i64 = if digits.len() > 18 {
+        i64::from(i32::MAX)
+    } else {
+        digits.parse().ok()?
+    };
+    let expected = match (n % 100, n % 10) {
+        (11..=13, _) => "th",
+        (_, 1) => "st",
+        (_, 2) => "nd",
+        (_, 3) => "rd",
+        _ => "th",
+    };
+    suffix
+        .eq_ignore_ascii_case(expected)
+        .then(|| n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
 }
 
 /// [`parse_scheduled_entry`]'s numeric coercion: `Some` only for
@@ -994,24 +1045,43 @@ impl<'de> Deserialize<'de> for Frequency {
         // and "Every" (stored `Hourly`, the interval mode).
         // Copying either label into a hand-edited store
         // previously fell through to Daily — a one-off macro
-        // firing every day. Anything else unrecognized still
-        // falls through to Daily, and the lossy predicate
+        // firing every day. The same goes for the unambiguous
+        // plain-English synonyms a hand editor writes instead
+        // of the stored token: "once" for `OneTime` and
+        // "every day/week/month/hour" for the cadence they
+        // name. Anything else unrecognized still falls
+        // through to Daily, and the lossy predicate
         // `.bak`-preserves the label spelling the next save
         // heals to canonical.
         Ok(match s.as_deref().map(str::trim) {
-            Some(v) if v.eq_ignore_ascii_case("Weekly") => Self::Weekly,
-            Some(v) if v.eq_ignore_ascii_case("Monthly") => Self::Monthly,
+            Some(v)
+                if v.eq_ignore_ascii_case("Weekly") || v.eq_ignore_ascii_case("Every week") =>
+            {
+                Self::Weekly
+            }
+            Some(v)
+                if v.eq_ignore_ascii_case("Monthly") || v.eq_ignore_ascii_case("Every month") =>
+            {
+                Self::Monthly
+            }
             Some(v)
                 if v.eq_ignore_ascii_case("OneTime")
                     || v.eq_ignore_ascii_case("One time")
                     || v.eq_ignore_ascii_case("One-time")
-                    || v.eq_ignore_ascii_case("One_time") =>
+                    || v.eq_ignore_ascii_case("One_time")
+                    || v.eq_ignore_ascii_case("Once") =>
             {
                 Self::OneTime
             }
-            Some(v) if v.eq_ignore_ascii_case("Hourly") || v.eq_ignore_ascii_case("Every") => {
+            Some(v)
+                if v.eq_ignore_ascii_case("Hourly")
+                    || v.eq_ignore_ascii_case("Every")
+                    || v.eq_ignore_ascii_case("Every hour") =>
+            {
                 Self::Hourly
             }
+            // "Daily" itself and "every day" name the default
+            // cadence; both land here with everything else.
             _ => Self::Daily,
         })
     }
@@ -18744,6 +18814,87 @@ mod tests {
         assert!(disk.contains(r#""DayOfWeek":1"#), "{disk}");
         assert!(disk.contains(r#""DayOfWeek":0"#), "{disk}");
         assert!(disk.contains(r#""DayOfWeek":"Funday""#), "{disk}");
+        assert_eq!(
+            fs::read(dir.join("scheduled.json.bak")).unwrap(),
+            original.as_bytes(),
+            "lossy spelling preserved as .bak"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weekday_variant_ordinal_and_frequency_synonym_spellings_load() {
+        // Residual hand-edited spellings of the weekday-name
+        // slice: the 4-letter `Tues`/`Thurs` (and `Thur`)
+        // abbreviations and the dotted forms (`Mon.`, `Tue.`)
+        // calendars print, a `DayOfMonth` written as the
+        // ordinal the monthly picker shows (`"15th"`), and the
+        // unambiguous `Frequency` synonyms (`"once"`,
+        // `"every week"`) — each previously failed the entry
+        // (weekday/ordinal) or fell through to Daily
+        // (frequency), so the schedule never ran or ran on
+        // the wrong cadence. They load as picked and heal to
+        // canonical on save, `.bak`-preserved. Ambiguous or
+        // malformed forms stay as they were: `"Th"` (Tuesday
+        // or Thursday) unparsed, a wrong ordinal suffix
+        // (`"15st"`) unparsed, an unknown frequency
+        // (`"fortnightly"`) still defaults to Daily.
+        let dir = tmpdir("dowvariant");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        let original = r#"[{"File":"/tmp/a.mcr","Frequency":"Weekly","DayOfWeek":"Tues"},
+                {"File":"/tmp/b.mcr","Frequency":"Weekly","DayOfWeek":"Thurs"},
+                {"File":"/tmp/c.mcr","Frequency":"Weekly","DayOfWeek":"Thur"},
+                {"File":"/tmp/d.mcr","Frequency":"Weekly","DayOfWeek":"Mon."},
+                {"File":"/tmp/e.mcr","Frequency":"Weekly","DayOfWeek":"Tue."},
+                {"File":"/tmp/f.mcr","Frequency":"Monthly","DayOfMonth":"15th"},
+                {"File":"/tmp/g.mcr","Frequency":"Monthly","DayOfMonth":"1st"},
+                {"File":"/tmp/h.mcr","Frequency":"Monthly","DayOfMonth":"2nd"},
+                {"File":"/tmp/i.mcr","Frequency":"Monthly","DayOfMonth":"3rd"},
+                {"File":"/tmp/j.mcr","Frequency":"Monthly","DayOfMonth":" 23rd "},
+                {"File":"/tmp/k.mcr","Frequency":"once"},
+                {"File":"/tmp/l.mcr","Frequency":"every day"},
+                {"File":"/tmp/m.mcr","Frequency":"Every Week"},
+                {"File":"/tmp/n.mcr","Frequency":"every month"},
+                {"File":"/tmp/o.mcr","Frequency":"every hour"},
+                {"File":"/tmp/p.mcr","Frequency":"Weekly","DayOfWeek":"Th"},
+                {"File":"/tmp/q.mcr","Frequency":"Monthly","DayOfMonth":"15st"},
+                {"File":"/tmp/r.mcr","Frequency":"fortnightly"}]"#;
+        fs::write(&path, original).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 16, "unparsed: {:?}", store.unparsed);
+        assert_eq!(store.all[0].day_of_week, 2, "Tues");
+        assert_eq!(store.all[1].day_of_week, 4, "Thurs");
+        assert_eq!(store.all[2].day_of_week, 4, "Thur");
+        assert_eq!(store.all[3].day_of_week, 1, "Mon.");
+        assert_eq!(store.all[4].day_of_week, 2, "Tue.");
+        assert_eq!(store.all[5].day_of_month, 15, "15th");
+        assert_eq!(store.all[6].day_of_month, 1, "1st");
+        assert_eq!(store.all[7].day_of_month, 2, "2nd");
+        assert_eq!(store.all[8].day_of_month, 3, "3rd");
+        assert_eq!(store.all[9].day_of_month, 23, "padded 23rd");
+        assert_eq!(store.all[10].frequency, Frequency::OneTime, "once");
+        assert_eq!(store.all[11].frequency, Frequency::Daily, "every day");
+        assert_eq!(store.all[12].frequency, Frequency::Weekly, "every week");
+        assert_eq!(store.all[13].frequency, Frequency::Monthly, "every month");
+        assert_eq!(store.all[14].frequency, Frequency::Hourly, "every hour");
+        assert_eq!(
+            store.all[15].frequency,
+            Frequency::Daily,
+            "unknown frequency still defaults"
+        );
+        assert_eq!(store.unparsed.len(), 2, "ambiguous/malformed kept verbatim");
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""DayOfWeek":2"#), "{disk}");
+        assert!(disk.contains(r#""DayOfMonth":15"#), "{disk}");
+        assert!(disk.contains(r#""Frequency":"OneTime""#), "{disk}");
+        assert!(disk.contains(r#""DayOfWeek":"Th""#), "{disk}");
+        assert!(disk.contains(r#""DayOfMonth":"15st""#), "{disk}");
+        assert!(!disk.contains("Tues"), "variant spelling healed: {disk}");
+        assert!(!disk.contains("15th"), "ordinal spelling healed: {disk}");
         assert_eq!(
             fs::read(dir.join("scheduled.json.bak")).unwrap(),
             original.as_bytes(),
