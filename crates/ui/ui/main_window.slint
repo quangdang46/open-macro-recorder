@@ -603,6 +603,13 @@ export component MainWindow inherits Window {
     in-out property <int> menu-sel-leaf: -1;
     in-out property <int> menu-sub1: -1;
     in-out property <int> menu-sub2: -1;
+    // Bare Alt pressed, awaiting release to toggle menu mode (see
+    // `kb.key-pressed`). Root-level, not `kb`-local, so every
+    // pointer path below can cancel it: mouse input while Alt is
+    // held (click, wheel) is intervening input exactly like another
+    // key, and the desktop UI only activates the menu bar on a bare
+    // Alt press+release with nothing in between.
+    private property <bool> alt-menu-pending: false;
     // Bumped by Rust on every menu/context navigation key and
     // type-ahead character so the open panel reveals its
     // highlighted row even when the key was clamped at an edge
@@ -665,6 +672,9 @@ export component MainWindow inherits Window {
     // / `popup_nav` property writes. Toggle-close (setting the owner
     // index back to -1) skips the `>= 0`/`true` branches, so clicking
     // the open owner still just closes it.
+    changed command-list-scroll-y => {
+        root.alt-menu-pending = false;
+    }
     changed menu-open-index => {
         root.dropdown-open-state-changed(0);
         if (root.menu-open-index >= 0) {
@@ -798,18 +808,21 @@ export component MainWindow inherits Window {
         // Modified keys (Ctrl+Arrow shortcuts etc.) fall through to the
         // KeyBindings below.
         // Alt activates the menu bar on RELEASE, and only if no
-        // other key was pressed while it was held: Alt is a
+        // other key or mouse input intervened while it was held
+        // (pointer paths clear `alt-menu-pending` — see
+        // `reset-menu-mode`, the command-list `pointer-down` /
+        // `pointer-wheel` handlers and the click-catcher's
+        // `scroll-event`): Alt is a
         // modifier first, so Alt+Tab / a configured Alt+hotkey
         // chord must not leave menu mode stuck on (arrows would
         // navigate the menu instead of the command list), and
         // holding Alt must not auto-repeat the toggle. F10 keeps
         // its press-side toggle but latches until release for the
         // same repeat reason.
-        private property <bool> alt-menu-pending: false;
         private property <bool> f10-down: false;
         key-pressed(event) => {
             if (event.text != Key.Alt) {
-                self.alt-menu-pending = false;
+                root.alt-menu-pending = false;
             }
             // `ShortcutKeys` on the Record/Play/Step menu items — the
             // configured hotkeys fire as menu shortcuts whenever the
@@ -838,7 +851,7 @@ export component MainWindow inherits Window {
                 && !event.modifiers.control && !event.modifiers.meta
                 && !event.modifiers.shift) {
                 // Defer to key-released (see `alt-menu-pending`).
-                self.alt-menu-pending = true;
+                root.alt-menu-pending = true;
                 return accept;
             }
             if (!root.context-menu-visible && !root.toolstrip-popup-open
@@ -1072,8 +1085,8 @@ export component MainWindow inherits Window {
                 self.f10-down = false;
                 return accept;
             }
-            if (event.text == Key.Alt && self.alt-menu-pending) {
-                self.alt-menu-pending = false;
+            if (event.text == Key.Alt && root.alt-menu-pending) {
+                root.alt-menu-pending = false;
                 // A popup that opened while Alt was held (e.g. a
                 // right-click context menu) owns the keyboard now;
                 // menu mode must not toggle underneath it.
@@ -1106,6 +1119,15 @@ export component MainWindow inherits Window {
                 if (ev.kind == PointerEventKind.down) {
                     root.dismiss-popup-chrome();
                 }
+            }
+            // Wheel over chrome with no scroller above this catcher
+            // (caption/menu strip/toolbar/rail/list header) reaches
+            // here; wheel over the list client area is reported by
+            // the list's own `pointer-wheel`. Reject so the event
+            // keeps falling through exactly as before.
+            scroll-event(event) => {
+                root.alt-menu-pending = false;
+                reject
             }
         }
 
@@ -1266,6 +1288,7 @@ export component MainWindow inherits Window {
                 // Mouse-driven open/close/switch resets the keyboard
                 // selection state (Rust `menu_nav` owns it otherwise).
                 index-changed(i) => {
+                    root.alt-menu-pending = false;
                     root.menu-sel-top = -1;
                     root.menu-sel-drop = -1;
                     root.menu-sel-mid = -1;
@@ -1722,6 +1745,7 @@ export component MainWindow inherits Window {
                             if (!root.menu-owns-keys) { root.command-activate(-1); }
                         }
                         pointer-down() => {
+                            root.alt-menu-pending = false;
                             // ToolStripManager: a click outside the menu
                             // strip ends keyboard menu mode (the list is
                             // outside it). Mirrors the `dismissed` reset.
@@ -1734,6 +1758,9 @@ export component MainWindow inherits Window {
                                 root.menu-sub1 = -1;
                                 root.menu-sub2 = -1;
                             }
+                        }
+                        pointer-wheel() => {
+                            root.alt-menu-pending = false;
                         }
                         delete-request() => {
                             if (!root.menu-owns-keys) { root.command-delete-request(); }
@@ -2001,6 +2028,7 @@ export component MainWindow inherits Window {
             // Outside press / item activation closed the menu — leave
             // keyboard menu mode (MainForm: Esc-equivalent dismissal).
             dismissed => {
+                root.alt-menu-pending = false;
                 root.menu-kb = false;
                 root.menu-sel-top = -1;
                 root.menu-sel-drop = -1;
@@ -2145,6 +2173,11 @@ export component MainWindow inherits Window {
     /// MenuStrip keyboard mode — the desktop UI clears the menu's keyboard
     /// selection state on the outside interaction that opened them.
     function reset-menu-mode() {
+        // Pointer-driven resets also cancel a pending bare-Alt
+        // toggle: the click that opened/closed this popup is
+        // intervening mouse input, so releasing Alt afterwards
+        // must not enter menu mode.
+        root.alt-menu-pending = false;
         root.menu-kb = false;
         root.menu-sel-top = -1;
         root.menu-sel-drop = -1;

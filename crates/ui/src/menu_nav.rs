@@ -2974,6 +2974,54 @@ mod tests {
             &[] as &[i32],
             "Alt+Tab must not toggle menu mode"
         );
+        // Mouse input while Alt is held is also intervening input:
+        // Alt+click (here over the command list) must not enter
+        // menu mode when Alt is then released, and neither may
+        // Alt+wheel or Alt+another modifier (Shift).
+        fn click(win: &crate::MainWindow) {
+            use slint::platform::PointerEventButton;
+            let position = slint::LogicalPosition::new(200.0, 300.0);
+            win.window().dispatch_event(WindowEvent::PointerPressed {
+                position,
+                button: PointerEventButton::Left,
+            });
+            win.window().dispatch_event(WindowEvent::PointerReleased {
+                position,
+                button: PointerEventButton::Left,
+            });
+        }
+        press(&win, Key::Alt.into());
+        click(&win);
+        release(&win, Key::Alt.into());
+        pump();
+        assert_eq!(
+            codes.borrow().as_slice(),
+            &[] as &[i32],
+            "Alt+click must not toggle menu mode on Alt release"
+        );
+        press(&win, Key::Alt.into());
+        win.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(200.0, 300.0),
+            delta_x: 0.0,
+            delta_y: -120.0,
+        });
+        release(&win, Key::Alt.into());
+        pump();
+        assert_eq!(
+            codes.borrow().as_slice(),
+            &[] as &[i32],
+            "Alt+wheel must not toggle menu mode on Alt release"
+        );
+        press(&win, Key::Alt.into());
+        press(&win, Key::Shift.into());
+        release(&win, Key::Shift.into());
+        release(&win, Key::Alt.into());
+        pump();
+        assert_eq!(
+            codes.borrow().as_slice(),
+            &[] as &[i32],
+            "Alt+Shift must not toggle menu mode on Alt release"
+        );
         // Bare Alt press+release toggles exactly once, even with
         // auto-repeat presses while held.
         press(&win, Key::Alt.into());
@@ -2985,9 +3033,11 @@ mod tests {
             &[6],
             "bare Alt must toggle menu mode once, on release"
         );
-        // F10 toggles on press but auto-repeat must not re-toggle;
-        // a fresh press after release toggles again.
+        // F10 toggles on press but auto-repeat must not re-toggle
+        // (a mouse click while F10 is held must not clear the
+        // latch either); a fresh press after release toggles again.
         press(&win, Key::F10.into());
+        click(&win);
         press(&win, Key::F10.into());
         release(&win, Key::F10.into());
         pump();
