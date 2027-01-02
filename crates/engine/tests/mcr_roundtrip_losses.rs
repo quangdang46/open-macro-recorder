@@ -231,15 +231,21 @@ fn raw_field_separator_rejoins_on_load() {
 /// file load: a raw interior " : " re-joins at parse time, and
 /// serialize -> re-parse is then stable. A raw LAST field of exactly ":" (or ending in
 /// " :") is stored with the writer's sacrificial " :" suffix and
-/// reloads exactly; only a hand-written line without the suffix
-/// still vanishes, as pinned below. A lone ":" in a MIDDLE field
+/// reloads exactly; a hand-written line without the suffix loads
+/// as that lone ":" too and re-saves with the suffix. A lone ":"
+/// in a MIDDLE field
 /// re-splits to itself.
 #[test]
 fn lone_colon_raw_field_and_paste_import_parse_stability() {
-    // Trailing lone ":" vanishes at parse (unknown line, skipped).
+    // Hand-written trailing lone ":" loads as the ":" value and
+    // re-saves in the canonical sacrificial-suffix spelling.
     for line in ["DELETE FILE : :", "GOTO : :", "TYPE DATE : :"] {
-        let cmds = mcr::parse_commands(line).unwrap();
-        assert_eq!(cmds.len(), 0, "{line:?} must parse to no command");
+        let cmd = parse_one(line);
+        assert_eq!(
+            cmd.lock().unwrap().to_line(),
+            format!("{line} :"),
+            "{line:?}"
+        );
     }
     // The canonical sacrificial-suffix spelling of a lone ":" /
     // trailing " :" in each raw last field round-trips.

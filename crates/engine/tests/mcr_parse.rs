@@ -186,9 +186,12 @@ fn parse_error_edges_fixture_aborts_at_line_1() {
 }
 
 /// Every line of `59-parse-error-edges.mcr` except the bare
-/// `RUN CSHARP` name-only displayed row (which loads with empty
-/// code) and the `0xFF` hex-colour spelling (which loads as that
-/// colour) independently produces a `ParseError` via single-line
+/// blank-detail displayed rows (`SWITCH TO WINDOW`, the IF
+/// WINDOW/PROCESS rows, `OPEN FILE`, `PLAY MACRO`, `TYPE TEXT`,
+/// `RUN CSHARP` — all load at their empty defaults), the `0xFF`
+/// hex-colour spelling (which loads as that colour) and the
+/// trailing-blank-column `DELAY : 100 : :` independently produces
+/// a `ParseError` via single-line
 /// `parse_commands` — missing-field OOR
 /// outside try blocks, `uint.Parse`/`int.Parse` failures, `R`/`C`/
 /// double coordinate prefixes, `Math.Abs(int.MinValue)` overflow in
@@ -200,7 +203,19 @@ fn parse_error_edge_lines_all_error() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 29);
     for line in lines {
-        if line == "RUN CSHARP" || line == "IF PIXEL COLOR EQUALS : 1 : 2 : 0xFF : 0" {
+        if matches!(
+            line,
+            "SWITCH TO WINDOW"
+                | "IF WINDOW EXISTS"
+                | "IF WINDOW IN FOCUS"
+                | "IF PROCESS EXISTS"
+                | "OPEN FILE"
+                | "PLAY MACRO"
+                | "TYPE TEXT"
+                | "RUN CSHARP"
+                | "IF PIXEL COLOR EQUALS : 1 : 2 : 0xFF : 0"
+                | "DELAY : 100 : :"
+        ) {
             assert_eq!(mcr::parse_commands(line).unwrap().len(), 1);
         } else {
             assert!(mcr::parse_commands(line).is_err(), "{line} should error");
@@ -321,9 +336,12 @@ fn malformed_lines_behave_per_manifest() {
         );
     }
 
-    // Bare keywords routed to factories that need fields -> ParseError.
-    for line in ["DELAY", "LABEL", "COMMENT", "GOTO"] {
-        assert!(mcr::parse_commands(line).is_err(), "{line} should error");
+    // Bare DELAY still errors (its detail column is never blank);
+    // bare LABEL/COMMENT/GOTO are blank-detail displayed rows and
+    // load at their empty defaults.
+    assert!(mcr::parse_commands("DELAY").is_err(), "DELAY should error");
+    for line in ["LABEL", "COMMENT", "GOTO"] {
+        assert_eq!(mcr::parse_commands(line).unwrap().len(), 1, "{line}");
     }
 
     // Factory-level int.Parse / missing-field errors.
@@ -420,41 +438,24 @@ fn short_field_lines_error() {
         assert_eq!(err.line_text, line, "{line}");
     }
 
-    // Bare field-keywords (no ` : ` separator): each routes to a factory
-    // that immediately indexes array[1]/array[2] -> ParseError. FIND
-    // IMAGE / IF IMAGE / RUN CSHARP are absent: their displayed row is
-    // the bare name alone, so that copy loads with an empty payload.
-    // OPEN FILE / COPY FILE are likewise absent: both displayed
-    // text columns blank copies as the bare name.
+    // Bare field-keywords whose detail column is never blank (no
+    // ` : ` separator): each routes to a factory that immediately
+    // indexes array[1]/array[2] -> ParseError. The blank-detail
+    // displayed rows (TYPE TEXT, MESSAGE BOX, SET CLIPBOARD, the
+    // caption/name commands, FIND/IF IMAGE, RUN CSHARP, OPEN/COPY
+    // FILE, …) are absent: the bare name loads at empty defaults.
     for line in [
-        "TYPE TEXT",
-        "MESSAGE BOX",
-        "SET CLIPBOARD",
-        "OPEN WEBSITE",
-        "DELETE FILE",
         "SHUTDOWN",
-        "RASCONNECT",
-        "IF FILE EXISTS",
-        "IF MESSAGE",
         "IF CLIPBOARD EQUALS",
-        "IF WINDOW EXISTS",
-        "IF WINDOW IN FOCUS",
-        "IF PROCESS EXISTS",
         "IF ITERATION EQUALS",
         "IF PIXEL FOUND",
         "IF PIXEL COLOR EQUALS",
         "FIND PIXEL",
         "INCREMENT CLIPBOARD",
-        "TYPE DATE",
-        "TYPE ENVIRONMENT",
-        "CLOSE WINDOW",
-        "SWITCH TO WINDOW",
         "MOVE WINDOW",
         "WAIT FOR",
-        "WAIT FOR PROCESS",
         "WAIT FOR USER",
         "REPEAT",
-        "PLAY MACRO",
     ] {
         let err = match mcr::parse_commands(line) {
             Err(e) => e,
@@ -1920,14 +1921,14 @@ fn comment_and_blank_lines_round_trip_without_loss_or_duplication() {
         // prefixes are consumed with no delay emitted, a positive
         // one becomes a real DELAY row before the comment, and
         // surrounding whitespace on the number is accepted. A
-        // missing space before the colon makes the whole line
-        // unknown (comment dropped, no delay invented); a doubled
+        // missing space before the colon is the hand-authored
+        // separator spelling and loads the same; a doubled
         // space after it is keyword padding, comment kept.
         ("0 : COMMENT : x\n", "COMMENT : x\n"),
         ("-5 : COMMENT : x\n", "COMMENT : x\n"),
         (" 100 : COMMENT : x\n", "DELAY : 100\nCOMMENT : x\n"),
         ("\t100 : COMMENT : x\n", "DELAY : 100\nCOMMENT : x\n"),
-        ("100: COMMENT : x\n", ""),
+        ("100: COMMENT : x\n", "DELAY : 100\nCOMMENT : x\n"),
         ("100 :  COMMENT : x\n", "DELAY : 100\nCOMMENT : x\n"),
         // Unicode line/paragraph separators inside a payload are
         // not line terminators and survive verbatim.
@@ -1947,13 +1948,15 @@ fn comment_and_blank_lines_round_trip_without_loss_or_duplication() {
         assert_eq!(names(&reloaded), names(&cmds), "rows changed for {src:?}");
     }
 
-    // A bare/short COMMENT after a delay prefix is the same
-    // substring-out-of-range error as a bare COMMENT line: the
-    // whole load fails loudly instead of silently dropping the
-    // comment (or the delay) and saving over the file.
-    for src in ["100 : COMMENT\n", "100 : COMMENT:x\n"] {
-        assert!(mcr::parse_commands(src).is_err(), "{src:?}");
-    }
+    // A bare COMMENT after a delay prefix is the blank-detail
+    // displayed row and loads empty; the short `COMMENT:x` form
+    // is still the substring-out-of-range error, failing loudly
+    // instead of silently dropping the comment (or the delay).
+    assert_eq!(
+        names(&mcr::parse_commands("100 : COMMENT\n").unwrap()),
+        vec!["DELAY", "COMMENT"]
+    );
+    assert!(mcr::parse_commands("100 : COMMENT:x\n").is_err());
 
     // The delay-folding serializer folds a DELAY row into the
     // following COMMENT line, and that folded form reloads as

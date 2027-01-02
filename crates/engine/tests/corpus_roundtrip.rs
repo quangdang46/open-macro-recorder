@@ -562,7 +562,9 @@ fn every_fixture_command_count_is_pinned() {
         ("22-wait-window-process.mcr", 15),
         ("22-wait-window-timeouts.mcr", 16),
         ("22-wait-window-titles.mcr", 10),
-        ("22-wait-window-user-cursor.mcr", 15),
+        // 16, not 15: the `WAIT FOR WINDOW` displayed-name line
+        // loads as WAIT FOR instead of being dropped.
+        ("22-wait-window-user-cursor.mcr", 16),
         ("23-wait-for-cursor-edge.mcr", 9),
         ("23-wait-for-user-anything.mcr", 9),
         ("23-wait-for-user-hotkey.mcr", 17),
@@ -639,7 +641,9 @@ fn every_fixture_command_count_is_pinned() {
         ("55-label-goto-colon-space.mcr", 7),
         ("56-trailing-colon-quirks.mcr", 5),
         ("57-raw-fields-more.mcr", 8),
-        ("58-alt-keywords-null.mcr", 3),
+        // 7, not 3: displayed names END IF / END REPEAT / OPEN URL
+        // load (bare and with payload); suffixed forms still drop.
+        ("58-alt-keywords-null.mcr", 7),
         ("60-nonidempotent-trailing-colon.mcr", 2),
         ("61-wait-for-partial-tail.mcr", 8),
         // W4 fuzz fixtures that parse cleanly (proposals 73/74/79).

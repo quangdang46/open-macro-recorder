@@ -108,6 +108,10 @@ struct Rig {
     fg_title: Arc<Mutex<Option<String>>>,
     fg_special: Arc<AtomicBool>,
     window_exists_result: Arc<AtomicBool>,
+    /// Per-title `window_exists` overrides, checked before the
+    /// global result (fixtures mixing timeout-0 appear and
+    /// disappear waits need both answers at once).
+    window_exists_by_title: Arc<Mutex<Vec<(String, bool)>>>,
     process_exists_result: Arc<AtomicBool>,
     wait_cursor: Arc<AtomicBool>,
     buttons_swapped: Arc<AtomicBool>,
@@ -135,6 +139,7 @@ impl Rig {
             fg_title: Arc::new(Mutex::new(None)),
             fg_special: Arc::new(AtomicBool::new(false)),
             window_exists_result: Arc::new(AtomicBool::new(false)),
+            window_exists_by_title: Arc::new(Mutex::new(Vec::new())),
             process_exists_result: Arc::new(AtomicBool::new(false)),
             wait_cursor: Arc::new(AtomicBool::new(false)),
             buttons_swapped: Arc::new(AtomicBool::new(false)),
@@ -349,6 +354,15 @@ impl PlatformHost for Rig {
             "window_exists",
             format!("({title:?}, regex={treat_as_regex})"),
         );
+        if let Some((_, result)) = self
+            .window_exists_by_title
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(t, _)| t == title)
+        {
+            return *result;
+        }
         self.window_exists_result.load(Ordering::SeqCst)
     }
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
@@ -838,7 +852,9 @@ fn image_fixture_empty_capture_takes_failure_path() {
 fn run_csharp_fixture_reports_unsupported() {
     let _no_dotnet = NoDotnetGuard::new();
     let f = play_fixture("13-run-csharp.mcr");
-    assert!(wait_finished(&f, 5000), "run csharp did not finish");
+    // Each missing-dotnet probe is bounded by the 2s supervisor
+    // reap on Linux, so three commands need >6s, not 5s.
+    assert!(wait_finished(&f, 20_000), "run csharp did not finish");
     assert_eq!(finished_count(&f.events), 1);
     assert_eq!(f.rig.call_count("show_message"), 3);
     assert!(f
@@ -1489,17 +1505,19 @@ fn pixel_and_image_edge_fixtures_play_to_completion() {
         // moves the cursor.
         assert!(!f.rig.has_call("set_cursor_pos"), "{name}");
         match name {
-            // Eight FIND PIXEL commands, no IFs: all run; the 0x0
-            // screen makes find_pixel bail right after the dimension
-            // probes — no capture, no pixel reads.
+            // Eight FIND PIXEL commands, no IFs: all run. The two
+            // foreground-only ones resolve the foreground window
+            // first and bail (no fg window) before any dimension
+            // probe; the other six bail on the 0x0 screen right
+            // after the dimension probes — no capture, no reads.
             "24-if-pixel-find-pixel.mcr" => {
                 assert_eq!(
                     progress_count(&f.events),
                     parse(&fixture_text(name)).len(),
                     "{name}"
                 );
-                assert_eq!(f.rig.call_count("screen_width"), 8, "{name}");
-                assert_eq!(f.rig.call_count("screen_height"), 8, "{name}");
+                assert_eq!(f.rig.call_count("screen_width"), 6, "{name}");
+                assert_eq!(f.rig.call_count("screen_height"), 6, "{name}");
                 assert!(!f.rig.has_call("capture_screen_rgb24"), "{name}");
             }
             // First IF PIXEL COLOR EQUALS fails and scans off the end:
@@ -1520,29 +1538,25 @@ fn pixel_and_image_edge_fixtures_play_to_completion() {
                 assert!(!f.rig.has_call("capture_screen_rgb24"), "{name}");
             }
             // 25-if-image-*: IF IMAGE captures BEFORE checking its
-            // payload (documented quirk). FIND IMAGE now also runs the
-            // `GetScreenshotFromRect` side-effects (park check +
-            // capture attempt on the UNCLAMPED rect) even when the
-            // region clamps empty on the 0x0 screen — only the bitmap
-            // search is skipped. Counts = FIND IMAGEs that reach the
-            // capture (fg-window FIND IMAGEs with no fg window still
-            // early-out; the empty-payload FIND IMAGE never gets that
-            // far) + the first IF IMAGE's capture before its false
-            // condition scans off the end.
+            // payload (documented quirk). FIND IMAGE whose search
+            // region resolves empty on the 0x0 screen (full-screen
+            // or fg-window with no fg window) no longer attempts a
+            // capture for it; an explicit non-empty region still
+            // captures. The false IF IMAGE condition then scans
+            // off the end.
             "25-if-image-basics.mcr" => {
-                // 2 non-fg FIND IMAGEs + 1 IF IMAGE.
-                assert_eq!(f.rig.call_count("capture_screen_rgb24"), 3, "{name}");
-                assert!(f.rig.has_call("screen_width"), "{name}");
-            }
-            "25-if-image-field-edges.mcr" => {
-                // 6 non-fg FIND IMAGEs + 1 IF IMAGE.
-                assert_eq!(f.rig.call_count("capture_screen_rgb24"), 7, "{name}");
+                // Only the first IF IMAGE captures.
+                assert_eq!(f.rig.call_count("capture_screen_rgb24"), 1, "{name}");
                 assert!(f.rig.has_call("screen_width"), "{name}");
             }
             "25-if-image-payload-quirks.mcr" => {
-                // 1 non-fg FIND IMAGE + 1 IF IMAGE (the false IF IMAGE
-                // scans off the end before the later commands run).
-                assert_eq!(f.rig.call_count("capture_screen_rgb24"), 2, "{name}");
+                // Empty-payload fg IF IMAGE early-outs: no capture.
+                assert_eq!(f.rig.call_count("capture_screen_rgb24"), 0, "{name}");
+                assert!(f.rig.has_call("screen_width"), "{name}");
+            }
+            "25-if-image-field-edges.mcr" => {
+                // 3 explicit-region FIND IMAGEs + 1 IF IMAGE.
+                assert_eq!(f.rig.call_count("capture_screen_rgb24"), 4, "{name}");
                 assert!(f.rig.has_call("screen_width"), "{name}");
             }
             _ => unreachable!("unexpected fixture {name}"),
@@ -1616,16 +1630,18 @@ fn wait_for_user_anything_fixture_releases_on_scripted_input() {
 }
 
 /// `22-wait-window-user-cursor.mcr`: WAIT FOR CURSOR + the WAIT FOR
-/// USER hotkey/anything matrix. NOTE: its `WAIT FOR WINDOW : Notepad`
-/// line is NOT an on-disk token (the file keyword is `WAIT FOR`) — it
-/// parses to None and is skipped, so no `window_exists` call happens.
+/// USER hotkey/anything matrix. Its `WAIT FOR WINDOW : Notepad`
+/// line uses the displayed name and loads as WAIT FOR (appear,
+/// timeout 0), so `window_exists` is scripted true to satisfy it.
 /// The extended wait driver presses the timeout-0 hotkeys (88, 32, 1 —
 /// added to its press list for exactly this fixture) and fires the
 /// anything watches; the tick driver covers the finite timeouts
 /// (7500/2000/30000 ms of mock tick).
 #[test]
 fn wait_window_user_cursor_fixture_releases_on_scripted_input() {
-    let f = play_fixture("22-wait-window-user-cursor.mcr");
+    let f = play_fixture_with("22-wait-window-user-cursor.mcr", |rig| {
+        rig.window_exists_result.store(true, Ordering::SeqCst);
+    });
     let done = Arc::new(AtomicBool::new(false));
     let driver = spawn_wait_driver(&f.rig, &done);
     let ticker = spawn_tick_driver(&f.rig, &done);
@@ -1639,6 +1655,7 @@ fn wait_window_user_cursor_fixture_releases_on_scripted_input() {
     assert_eq!(finished_count(&f.events), 1);
     assert!(f.rig.call_count("watch_any_input") >= 3);
     assert!(f.rig.call_count("try_register_hotkey") >= 8);
+    assert!(f.rig.has_call("window_exists"));
 }
 
 /// `23-wait-for-user-hotkey.mcr`: pure hotkey waits — the timeout-0
@@ -2118,18 +2135,21 @@ fn wait_for_window_match_fixture_plays_to_completion() {
 }
 
 /// `85-wait-for-window-modes.mcr` (audit T7): appear/disappear modes,
-/// timeout-0 waits, `Appear`/`PRESENT`/`gone` case-quirk flags (all
-/// parse as `disappear` — reference `array[2] == "appear"` is ordinal),
-/// `Math.Abs`'d negative ms and partial tails. Scripted
-/// `window_exists = false`: every `disappear` wait — including the
-/// timeout-0 `AlreadyGone`/`CaseFlagAppear`/`zzz.*`/`MissingDisappear`
-/// ones — is satisfied instantly, while the finite `appear` waits
-/// (`NeverArrives` 5000, `NegativeTimeout` 250, `PartialTail` 250) burn
-/// their ms through the tick driver. Completes.
+/// timeout-0 waits, `Appear` (case-insensitive mode word -> appear)
+/// vs unknown `PRESENT`/`gone` (-> disappear), `Math.Abs`'d negative
+/// ms and partial tails. Scripted `window_exists = false` globally
+/// with a per-title true for `CaseFlagAppear`: every timeout-0 wait
+/// is satisfied instantly in its own direction, while the finite
+/// waits (`NeverArrives` 5000, `CaseFlagPresent`/`NegativeTimeout`/
+/// `PartialTail` 250) burn their ms through the tick driver.
 #[test]
 fn wait_for_window_modes_fixture_plays_to_completion() {
     let f = play_fixture_with("85-wait-for-window-modes.mcr", |rig| {
         rig.window_exists_result.store(false, Ordering::SeqCst);
+        rig.window_exists_by_title
+            .lock()
+            .unwrap()
+            .push(("CaseFlagAppear".to_string(), true));
     });
     let done = Arc::new(AtomicBool::new(false));
     let ticker = spawn_tick_driver(&f.rig, &done);
@@ -2140,16 +2160,15 @@ fn wait_for_window_modes_fixture_plays_to_completion() {
     // 11 = COMMENT + 8 WAIT FOR + DELAY + WAIT FOR.
     assert_eq!(progress_count(&f.events), 11);
     // Every WAIT FOR polled the host at least once — the timeout-0
-    // disappear waits exit on the FIRST check (single call each), the
-    // finite appear waits re-poll until the tick timeout elapses.
+    // waits exit on the FIRST check (single call each), the finite
+    // waits re-poll until the tick timeout elapses.
     assert!(f.rig.call_count("window_exists") >= 9);
 }
 
-/// `31-process-cmds-edge.mcr`: `WAIT FOR PROCESS : p : Appear` parses
-/// `Appear` != `appear` -> waits for DISAPPEAR, which `process_exists`
-/// = false satisfies instantly (progress 1); `p : appear : notanum`
-/// then waits for APPEAR forever. The `IF PROCESS EXISTS` tail is
-/// never reached.
+/// `31-process-cmds-edge.mcr`: `WAIT FOR PROCESS : p : Appear` loads
+/// as APPEAR (case-insensitive mode word) with timeout 0, so with
+/// `process_exists` = false the first wait blocks forever and the
+/// rest of the fixture is never reached.
 #[test]
 fn process_cmds_edge_fixture_loops_until_stopped() {
     let f = play_fixture("31-process-cmds-edge.mcr");
@@ -2157,9 +2176,10 @@ fn process_cmds_edge_fixture_loops_until_stopped() {
         wait_until(|| f.engine.worker_alive(), 3000),
         "blocked WAIT FOR PROCESS should still run"
     );
-    assert!(
-        wait_until(|| progress_count(&f.events) >= 1, 3000),
-        "the instantly-satisfied disappear wait should progress"
+    assert_eq!(
+        progress_count(&f.events),
+        0,
+        "the timeout-0 appear wait should block on the first command"
     );
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(finished_count(&f.events), 0);
