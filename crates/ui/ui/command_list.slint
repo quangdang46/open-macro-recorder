@@ -125,6 +125,14 @@ export component CommandList inherits Rectangle {
     /// focused control, so MainWindow gates the keyboard trigger on this.
     out property <bool> focused: fs.has-focus;
 
+    // The window lost activation while the list held keyboard focus
+    // (Alt+Tab / click into another app). Slint delivers the
+    // deactivation only to the current focus item, and the list is
+    // one of the main window's two possible focus holders (the
+    // other is MainWindow's `kb` scope), so MainWindow listens on
+    // both to clear latched menu-mode key state.
+    callback window-deactivated();
+
     // Row click: parent recomputes the selection (ctrl toggles, shift
     // selects the range from the anchor) and rewrites `rows` selected flags.
     callback selection-changed(int, bool, bool);
@@ -1245,6 +1253,12 @@ export component CommandList inherits Rectangle {
         width: 100%;
         height: 100%;
         focus-on-click: false;
+
+        focus-lost(reason) => {
+            if (reason == FocusReason.window-activation) {
+                root.window-deactivated();
+            }
+        }
 
         KeyBinding {
             keys: @keys(Return);
