@@ -811,8 +811,9 @@ export component MainWindow inherits Window {
         // other key or mouse input intervened while it was held
         // (pointer paths clear `alt-menu-pending` — see
         // `reset-menu-mode`, the command-list `pointer-down` /
-        // `pointer-wheel` handlers and the click-catcher's
-        // `scroll-event`): Alt is a
+        // `pointer-wheel` handlers, the click-catcher's
+        // `scroll-event` and the dropdown overlay's
+        // `pointer-wheel`): Alt is a
         // modifier first, so Alt+Tab / a configured Alt+hotkey
         // chord must not leave menu mode stuck on (arrows would
         // navigate the menu instead of the command list), and
@@ -2025,6 +2026,11 @@ export component MainWindow inherits Window {
             reveal-request: root.nav-reveal-request;
             menu-action(a) => { root.menu-action(a); }
             insert-command(a) => { root.insert-command(a); }
+            // Wheel over the dropdown is intervening mouse input
+            // for a pending bare-Alt toggle (see `alt-menu-pending`).
+            pointer-wheel() => {
+                root.alt-menu-pending = false;
+            }
             // Outside press / item activation closed the menu — leave
             // keyboard menu mode (MainForm: Esc-equivalent dismissal).
             dismissed => {

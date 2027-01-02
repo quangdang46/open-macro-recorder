@@ -3050,6 +3050,26 @@ mod tests {
         release(&win, Key::F10.into());
         pump();
         assert_eq!(codes.borrow().as_slice(), &[6, 7, 7]);
+        // Wheel over an OPEN dropdown is intervening mouse input
+        // too: the Edit panel is taller than its clamped height,
+        // so its Flickable consumes the scroll before it can reach
+        // the click-catcher's `scroll-event` — releasing Alt must
+        // not collapse the dropdown into phantom menu mode.
+        win.set_menu_open_index(1);
+        pump();
+        press(&win, Key::Alt.into());
+        win.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(150.0, 150.0),
+            delta_x: 0.0,
+            delta_y: -120.0,
+        });
+        release(&win, Key::Alt.into());
+        pump();
+        assert_eq!(
+            codes.borrow().as_slice(),
+            &[6, 7, 7],
+            "Alt+wheel over an open dropdown must not toggle menu mode"
+        );
         win.hide().unwrap();
     }
 }

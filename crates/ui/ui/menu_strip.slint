@@ -168,6 +168,13 @@ export component MenuLeafPanel inherits Rectangle {
     drop-shadow-blur: 6px;
 
     callback item-activated(string, int);
+    // Wheel over this panel — reported (then rejected so the
+    // Flickable still scrolls) so MainWindow can cancel a
+    // pending bare-Alt menu-mode toggle: the Flickable consumes
+    // the scroll before it reaches the click-catcher's
+    // `scroll-event`, so Alt+wheel over an open dropdown would
+    // otherwise toggle menu mode on Alt release.
+    callback pointer-wheel();
 
     // Scrollable rows (see `content-h`): inset 1px so scrolled rows
     // never paint over the border, same as MenuMidPanel.
@@ -228,6 +235,10 @@ export component MenuLeafPanel inherits Rectangle {
             if item.sep : TouchArea {
                 width: 100%;
                 height: 100%;
+                scroll-event(event) => {
+                    root.pointer-wheel();
+                    reject
+                }
             }
 
             if !item.sep : r := Rectangle {
@@ -309,6 +320,10 @@ export component MenuLeafPanel inherits Rectangle {
                 ta := TouchArea {
                     width: 100%;
                     height: 100%;
+                    scroll-event(event) => {
+                        root.pointer-wheel();
+                        reject
+                    }
                     // No `enabled: item.enabled` — a DISABLED row must
                     // still consume the click as a no-op (the desktop UI keeps
                     // the dropdown open; an unconsumed press would hit
@@ -398,6 +413,13 @@ export component MenuMidPanel inherits Rectangle {
     drop-shadow-blur: 6px;
 
     callback item-activated(string, int);
+    // Wheel over this panel — reported (then rejected so the
+    // Flickable still scrolls) so MainWindow can cancel a
+    // pending bare-Alt menu-mode toggle: the Flickable consumes
+    // the scroll before it reaches the click-catcher's
+    // `scroll-event`, so Alt+wheel over an open dropdown would
+    // otherwise toggle menu mode on Alt release.
+    callback pointer-wheel();
 
     // Scrollable rows (see `content-h`): inset 1px so scrolled rows
     // never paint over the border, same as MenuDropPanel. The leaf
@@ -466,6 +488,10 @@ export component MenuMidPanel inherits Rectangle {
             if item.sep : TouchArea {
                 width: 100%;
                 height: 100%;
+                scroll-event(event) => {
+                    root.pointer-wheel();
+                    reject
+                }
             }
 
             if !item.sep : r := Rectangle {
@@ -566,6 +592,10 @@ export component MenuMidPanel inherits Rectangle {
                 ta := TouchArea {
                     width: 100%;
                     height: 100%;
+                    scroll-event(event) => {
+                        root.pointer-wheel();
+                        reject
+                    }
                     // No `enabled: item.enabled` — a DISABLED row must
                     // still consume the click as a no-op (the desktop UI keeps
                     // the dropdown open; an unconsumed press would hit
@@ -649,6 +679,7 @@ export component MenuMidPanel inherits Rectangle {
         key-sel <=> root.sel-leaf;
         reveal-request: root.reveal-request;
         item-activated(a, k) => { root.item-activated(a, k); }
+        pointer-wheel() => { root.pointer-wheel(); }
     }
 }
 
@@ -695,6 +726,13 @@ export component MenuRecentPanel inherits Rectangle {
     drop-shadow-blur: 6px;
 
     callback item-activated(string, int);
+    // Wheel over this panel — reported (then rejected so the
+    // Flickable still scrolls) so MainWindow can cancel a
+    // pending bare-Alt menu-mode toggle: the Flickable consumes
+    // the scroll before it reaches the click-catcher's
+    // `scroll-event`, so Alt+wheel over an open dropdown would
+    // otherwise toggle menu mode on Alt release.
+    callback pointer-wheel();
 
     vl := VerticalLayout {
         width: 100%;
@@ -734,6 +772,10 @@ export component MenuRecentPanel inherits Rectangle {
                 ta := TouchArea {
                     width: 100%;
                     height: 100%;
+                    scroll-event(event) => {
+                        root.pointer-wheel();
+                        reject
+                    }
                     clicked => {
                         root.item-activated("file.open-recent-index:" + i, 0);
                     }
@@ -794,6 +836,10 @@ export component MenuRecentPanel inherits Rectangle {
                 ta2 := TouchArea {
                     width: 100%;
                     height: 100%;
+                    scroll-event(event) => {
+                        root.pointer-wheel();
+                        reject
+                    }
                     clicked => { root.item-activated("file.clear-recent", 0); }
                     // the desktop UI selects the item under the mouse — the
                     // "Clear" row indexes as files.length + 1.
@@ -884,6 +930,13 @@ export component MenuDropPanel inherits Rectangle {
     drop-shadow-blur: 6px;
 
     callback item-activated(string, int);
+    // Wheel over this panel — reported (then rejected so the
+    // Flickable still scrolls) so MainWindow can cancel a
+    // pending bare-Alt menu-mode toggle: the Flickable consumes
+    // the scroll before it reaches the click-catcher's
+    // `scroll-event`, so Alt+wheel over an open dropdown would
+    // otherwise toggle menu mode on Alt release.
+    callback pointer-wheel();
 
     // DOC-14(b): the tall Edit (656px) / Insert (692px) dropdowns clip
     // at the window bottom — the overlay clamps this panel's height to
@@ -931,6 +984,10 @@ export component MenuDropPanel inherits Rectangle {
                 if item.sep : TouchArea {
                     width: 100%;
                     height: 100%;
+                    scroll-event(event) => {
+                        root.pointer-wheel();
+                        reject
+                    }
                 }
 
                 // DOC-14(b) scroll-into-view (the desktop UI EnsureVisible,
@@ -1072,6 +1129,10 @@ export component MenuDropPanel inherits Rectangle {
                     ta := TouchArea {
                         width: 100%;
                         height: 100%;
+                        scroll-event(event) => {
+                            root.pointer-wheel();
+                            reject
+                        }
                         // No `enabled: item.enabled` — a DISABLED row must
                         // still consume the click as a no-op (the desktop UI keeps
                         // the dropdown open; an unconsumed press would hit
@@ -1168,6 +1229,7 @@ export component MenuDropPanel inherits Rectangle {
         reveal-request: root.reveal-request;
         sel-leaf <=> root.sel-leaf;
         item-activated(a, k) => { root.item-activated(a, k); }
+        pointer-wheel() => { root.pointer-wheel(); }
     }
     // File > Recent — dynamic paths, concrete panel. Same placement
     // (right / flip-left / clamp) and bottom clamp as the submenu
@@ -1203,6 +1265,7 @@ export component MenuDropPanel inherits Rectangle {
         labels: root.recent-file-labels;
         key-sel <=> root.sel-mid;
         item-activated(a, k) => { root.item-activated(a, k); }
+        pointer-wheel() => { root.pointer-wheel(); }
     }
 }
 
@@ -1490,6 +1553,10 @@ export component MenuDropOverlay inherits Rectangle {
     // Fired when the overlay closes the menu itself (outside press or
     // item activation) so MainWindow can reset keyboard menu mode.
     callback dismissed();
+    // Wheel over the open dropdown (see the panels'
+    // `pointer-wheel`) — MainWindow cancels a pending bare-Alt
+    // menu-mode toggle on it.
+    callback pointer-wheel();
 
     // Click-catcher behind the panels — declared first so menu rows
     // (and their submenus) receive input first.
@@ -1501,6 +1568,10 @@ export component MenuDropOverlay inherits Rectangle {
                 root.open-index = -1;
                 root.dismissed();
             }
+        }
+        scroll-event(event) => {
+            root.pointer-wheel();
+            reject
         }
     }
 
@@ -1543,6 +1614,7 @@ export component MenuDropOverlay inherits Rectangle {
             root.open-index = -1;
             root.dismissed();
         }
+        pointer-wheel() => { root.pointer-wheel(); }
     }
 
     // ------------------------------ Edit (idx 1) -----------------------
@@ -1576,6 +1648,7 @@ export component MenuDropOverlay inherits Rectangle {
             root.open-index = -1;
             root.dismissed();
         }
+        pointer-wheel() => { root.pointer-wheel(); }
     }
 
     // ------------------------------ View (idx 2) -----------------------
@@ -1609,6 +1682,7 @@ export component MenuDropOverlay inherits Rectangle {
             root.open-index = -1;
             root.dismissed();
         }
+        pointer-wheel() => { root.pointer-wheel(); }
     }
 
     // ----------------------------- Insert (idx 3) ----------------------
@@ -1645,6 +1719,7 @@ export component MenuDropOverlay inherits Rectangle {
             root.open-index = -1;
             root.dismissed();
         }
+        pointer-wheel() => { root.pointer-wheel(); }
     }
 
     // ---------------------------- Actions (idx 4) ----------------------
@@ -1678,6 +1753,7 @@ export component MenuDropOverlay inherits Rectangle {
             root.open-index = -1;
             root.dismissed();
         }
+        pointer-wheel() => { root.pointer-wheel(); }
     }
 
     // ------------------------------ Tools (idx 5) ----------------------
@@ -1713,6 +1789,7 @@ export component MenuDropOverlay inherits Rectangle {
             root.open-index = -1;
             root.dismissed();
         }
+        pointer-wheel() => { root.pointer-wheel(); }
     }
 
     // ------------------------------ Help (idx 6) -----------------------
@@ -1748,5 +1825,6 @@ export component MenuDropOverlay inherits Rectangle {
             root.open-index = -1;
             root.dismissed();
         }
+        pointer-wheel() => { root.pointer-wheel(); }
     }
 }
