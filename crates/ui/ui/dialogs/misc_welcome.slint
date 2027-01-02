@@ -170,6 +170,20 @@ export component WelcomeForm inherits DialogWindow {
             && root.sb-repeat-live;
         triggered => { root.sb-step(); }
     }
+    // Content-fit mid-hold: the scrollbar element exists only
+    // while the rows overflow, so enlarging the window until
+    // they fit destroys the pressed arrow/page zone and no
+    // pointer-up/cancel reaches it, while this repeat latch and
+    // its timers live on the root. Clear the latch here (the
+    // calendar date-bound exhaustion shape) or shrinking the
+    // window again would resume scrolling with no button held.
+    changed scroll-visible => {
+        if (!root.scroll-visible) {
+            root.sb-repeat-action = 0;
+            root.sb-inside = false;
+            root.sb-repeat-live = false;
+        }
+    }
 
     function wheel-scroll(delta-y: length) -> bool {
         if (!root.scroll-visible || delta-y == 0px) {

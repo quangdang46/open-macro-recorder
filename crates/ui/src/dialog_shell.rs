@@ -14048,16 +14048,19 @@ mod tests {
 
         // Each scrollbar zone that clears the repeat on release must
         // pair that release with a cancel branch in the same handler.
-        for rel in [
-            "command_list.slint",
-            "launcher_window.slint",
-            "dialogs/misc_welcome.slint",
+        for (rel, clears) in [
+            ("command_list.slint", 5),
+            ("launcher_window.slint", 5),
+            // Welcome additionally clears on content-fit (its
+            // conditional scrollbar can vanish mid-hold).
+            ("dialogs/misc_welcome.slint", 6),
         ] {
             let src = read(rel);
-            // 4 zones + the window-deactivation clear.
+            // 4 zones + the window-deactivation clear (+ the
+            // Welcome content-fit clear).
             assert_eq!(
                 src.matches("sb-repeat-action = 0;").count(),
-                5,
+                clears,
                 "{rel}: expected 4 scrollbar repeat zones + deactivation"
             );
             assert!(
@@ -14194,6 +14197,86 @@ mod tests {
                 step.contains(needle),
                 "nav-step must clear the hold latch when the held \
                  direction reaches its date bound, missing: {needle}"
+            );
+        }
+    }
+
+    /// Scrollbar content-fit mid-hold (the calendar date-bound
+    /// exhaustion shape, on the two bars whose press holder can
+    /// vanish while held): the multiline DlgEdit bar's track and
+    /// arrow TouchAreas are `enabled: root.enabled &&
+    /// max-scroll > 0px`, so deleting the code down to fitting
+    /// (Ctrl+A/Delete with the other hand while holding the
+    /// thumb/arrow — the press focused the text input) or
+    /// maximizing EditCSharpForm taller disables the very area
+    /// holding the press; a disabled TouchArea receives no
+    /// pointer-up/cancel, so the thumb-drag and page-repeat
+    /// latches stayed armed after release and regrowing the
+    /// content (undo / restore) resumed dragging/scrolling with
+    /// no button held. The Welcome recent-list bar is conditional
+    /// on `scroll-visible`, so enlarging the window until the
+    /// rows fit destroys the pressed zone while its repeat latch
+    /// and timers live on the root — same stale resume when the
+    /// window shrinks again. Both must clear their latches when
+    /// the content stops overflowing, and DlgEdit must clamp the
+    /// now-stale `scroll-pos` so regrowth cannot jump the view.
+    /// The command-list/launcher/combo bars need no such clear:
+    /// their TouchAreas are not enabled-gated on overflow (the
+    /// press branch checks it, release/cancel always land), and
+    /// the combo latch dies with its conditional component.
+    #[test]
+    fn scrollbar_hold_latches_clear_when_content_fits() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let read = |rel: &str| std::fs::read_to_string(ui.join(rel)).unwrap();
+
+        // Scope to DlgEdit so ComboScrollBar cannot satisfy these.
+        let base = read("edit_dialog_base.slint");
+        let dlg = base
+            .split("export component DlgEdit")
+            .nth(1)
+            .unwrap()
+            .split("export component DlgCheckBox")
+            .next()
+            .unwrap();
+        let fit = dlg
+            .split("changed max-scroll =>")
+            .nth(1)
+            .expect("DlgEdit scrollbar must watch max-scroll for content-fit")
+            .split("accessible-role: slider;")
+            .next()
+            .unwrap();
+        for needle in [
+            "self.max-scroll <= 0px",
+            "root.sb-drag = false;",
+            "self.sb-page-action = 0;",
+            "self.sb-page-inside = false;",
+            "self.sb-page-live = false;",
+            // Stale scroll offset clamps to the shrunken range.
+            "root.scroll-pos = self.max-scroll;",
+        ] {
+            assert!(
+                fit.contains(needle),
+                "DlgEdit content-fit clear missing: {needle}"
+            );
+        }
+
+        let welcome = read("dialogs/misc_welcome.slint");
+        let fit = welcome
+            .split("changed scroll-visible =>")
+            .nth(1)
+            .expect("Welcome scrollbar must watch scroll-visible for content-fit")
+            .split("function wheel-scroll")
+            .next()
+            .unwrap();
+        for needle in [
+            "!root.scroll-visible",
+            "root.sb-repeat-action = 0;",
+            "root.sb-inside = false;",
+            "root.sb-repeat-live = false;",
+        ] {
+            assert!(
+                fit.contains(needle),
+                "Welcome content-fit clear missing: {needle}"
             );
         }
     }
