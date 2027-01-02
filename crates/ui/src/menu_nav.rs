@@ -3813,4 +3813,129 @@ mod tests {
         assert_eq!(inserts.get(), 2, "normal palette rail click must insert");
         win.hide().unwrap();
     }
+
+    /// Deactivation mid toolbar / menu-strip press must cancel
+    /// the press, like the caption-button and palette-rail
+    /// latches: those buttons take no keyboard focus, and Slint
+    /// keeps their TouchArea pressed across deactivation
+    /// (button-up in the other app), so a release over RECORD
+    /// after Alt+Tab back started recording, a release over a
+    /// caret opened its dropdown, and a release over a menu
+    /// title opened that menu — all with no fresh press. The
+    /// main window's deactivation funnel
+    /// (`dismiss-on-deactivation`) must clear these latches too.
+    #[test]
+    fn toolbar_and_menu_strip_press_do_not_survive_deactivation() {
+        crate::ui_test_harness::run_on_ui_thread(
+            toolbar_and_menu_strip_press_do_not_survive_deactivation_body,
+        );
+    }
+
+    fn toolbar_and_menu_strip_press_do_not_survive_deactivation_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        fn wait(ms: u64) {
+            let step = 20;
+            for _ in 0..(ms / step) {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(step));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let win = crate::MainWindow::new().unwrap();
+        win.on_chord_action(|_, _, _, _, _| "".into());
+        let actions: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let actions = Rc::clone(&actions);
+            win.on_toolbar_action(move |id| actions.borrow_mut().push(id.to_string()));
+        }
+        // PLAY and the carets are disabled on an empty list.
+        win.set_has_commands(true);
+        win.window()
+            .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                892.0, 698.0,
+            )));
+        win.show().unwrap();
+        wait(100);
+        win.invoke_focus_command_list();
+        wait(100);
+        // Caption 32 + menu strip 24 puts the toolbar at y 56..90
+        // (buttons centred ~y=73): RECORD x 0..96, its caret
+        // x 97..115, PLAY x 122..195, Settings x 220..299. The
+        // File title spans x 9..46 in the strip at y 32..56.
+        let record = slint::LogicalPosition::new(48.0, 73.0);
+        let caret = slint::LogicalPosition::new(106.0, 73.0);
+        let settings = slint::LogicalPosition::new(260.0, 73.0);
+        let file = slint::LogicalPosition::new(27.0, 44.0);
+        let press = |win: &crate::MainWindow, at| {
+            win.window().dispatch_event(WindowEvent::PointerPressed {
+                position: at,
+                button: PointerEventButton::Left,
+            });
+            wait(60);
+        };
+        let release = |win: &crate::MainWindow, at| {
+            win.window().dispatch_event(WindowEvent::PointerReleased {
+                position: at,
+                button: PointerEventButton::Left,
+            });
+            wait(60);
+        };
+        let stale_release = |win: &crate::MainWindow, at| {
+            press(win, at);
+            win.window()
+                .dispatch_event(WindowEvent::WindowActiveChanged(false));
+            wait(60);
+            win.window()
+                .dispatch_event(WindowEvent::WindowActiveChanged(true));
+            wait(60);
+            release(win, at);
+        };
+        // Stale releases fire nothing and open nothing.
+        stale_release(&win, record);
+        assert!(
+            actions.borrow().is_empty(),
+            "stale release after deactivation must not fire RECORD: {:?}",
+            actions.borrow()
+        );
+        stale_release(&win, settings);
+        assert!(
+            actions.borrow().is_empty(),
+            "stale release after deactivation must not fire Settings: {:?}",
+            actions.borrow()
+        );
+        stale_release(&win, caret);
+        assert_eq!(
+            win.get_open_menu(),
+            -1,
+            "stale release after deactivation must not open the caret dropdown"
+        );
+        stale_release(&win, file);
+        assert_eq!(
+            win.get_menu_open_index(),
+            -1,
+            "stale release after deactivation must not open the File menu"
+        );
+        // Fresh presses after returning still work.
+        press(&win, record);
+        release(&win, record);
+        assert_eq!(actions.borrow().as_slice(), ["record"]);
+        press(&win, caret);
+        release(&win, caret);
+        assert_eq!(
+            win.get_open_menu(),
+            0,
+            "fresh caret press after deactivation must open its dropdown"
+        );
+        press(&win, file);
+        release(&win, file);
+        assert_eq!(
+            win.get_menu_open_index(),
+            0,
+            "fresh File press after deactivation must open the menu"
+        );
+        win.hide().unwrap();
+    }
 }
