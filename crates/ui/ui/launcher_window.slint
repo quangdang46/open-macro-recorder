@@ -51,10 +51,17 @@ component LauncherToolButton inherits Rectangle {
     in property <image> icon;
     in property <bool> enabled: true;
     callback clicked();
+    // Explicit press latch, not just `ta.pressed` (DlgButton
+    // sibling): Slint keeps the TouchArea pressed across
+    // window deactivation, so the face kept painting pressed
+    // after Alt+Tab back and a stale release fired the button.
+    // Set on left press, cleared on click/cancel and on any
+    // focus loss of the key scope the press focuses.
+    private property <bool> press-live: false;
 
     background: !root.enabled ? transparent
-        : (root.high-contrast ? ((ta.pressed || ta.has-hover) ? root.hc-highlight : transparent)
-        : (ta.pressed ? #c8c8c8 : (ta.has-hover ? #e5e5e5 : transparent)));
+        : (root.high-contrast ? (((ta.pressed && root.press-live) || ta.has-hover) ? root.hc-highlight : transparent)
+        : ((ta.pressed && root.press-live) ? #c8c8c8 : (ta.has-hover ? #e5e5e5 : transparent)));
 
     // Keyboard: the launcher has no menu bar, so the toolbar must
     // be reachable without a mouse — Tab stop like DlgButton
@@ -70,6 +77,12 @@ component LauncherToolButton inherits Rectangle {
         accessible-action-default => { if (root.enabled) { root.clicked(); } }
         enter-activates: true;
         space-pressed => { if (root.enabled) { root.clicked(); } }
+        // Focus loss mid-press ends the press (see press-live).
+        changed has-focus => {
+            if (!self.has-focus) {
+                root.press-live = false;
+            }
+        }
 
     Image {
         visible: root.enabled;
@@ -85,7 +98,7 @@ component LauncherToolButton inherits Rectangle {
         y: (parent.height - 12px) / 2;
         width: parent.width - 28px;
         text: root.text;
-        color: root.high-contrast ? ((ta.pressed || ta.has-hover) ? root.hc-highlight-text : root.hc-face-text) : #000000;
+        color: root.high-contrast ? (((ta.pressed && root.press-live) || ta.has-hover) ? root.hc-highlight-text : root.hc-face-text) : #000000;
         font-size: 11px;
         overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
     }
@@ -108,9 +121,19 @@ component LauncherToolButton inherits Rectangle {
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 kb-scope.focus();
+                if (ev.button == PointerEventButton.left) {
+                    root.press-live = true;
+                }
+            } else if (ev.kind == PointerEventKind.cancel) {
+                root.press-live = false;
             }
         }
-        clicked => { root.clicked(); }
+        clicked => {
+            if (root.press-live) {
+                root.press-live = false;
+                root.clicked();
+            }
+        }
     }
 
     fr := WinFocusRect {

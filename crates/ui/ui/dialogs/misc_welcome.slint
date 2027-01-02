@@ -318,14 +318,22 @@ export component WelcomeForm inherits DialogWindow {
         y: 12px;
         width: 175px;
         height: 72px;
+        // Explicit press latch, not just `rec-touch.pressed`
+        // (DlgButton sibling): Slint keeps the TouchArea
+        // pressed across window deactivation, so the face kept
+        // painting pressed after Alt+Tab back and a stale
+        // release fired Record. Set on left press, cleared on
+        // click/cancel and on any focus loss of rec-kb, which
+        // the press focuses.
+        private property <bool> press-live: false;
         // Themed the desktop UI button face — same face as DlgButton (the
         // designer leaves UseVisualStyleBackColor at its default).
         border-radius: 3px;
         border-width: 1px;
         border-color: root.chrome-high-contrast ? root.chrome-client-hc-border : #a6a6a6;
-        background: root.chrome-high-contrast ? (rec-touch.pressed || rec-touch.has-hover
+        background: root.chrome-high-contrast ? ((rec-touch.pressed && rec-btn.press-live) || rec-touch.has-hover
                 ? root.chrome-client-hc-highlight : root.chrome-client-hc-face)
-            : (rec-touch.pressed
+            : ((rec-touch.pressed && rec-btn.press-live)
             ? @linear-gradient(180deg, #d6d6d6 0%, #c4c4c4 100%)
             : (rec-touch.has-hover
                 ? @linear-gradient(180deg, #f4f9ff 0%, #dce9f7 100%)
@@ -343,6 +351,12 @@ export component WelcomeForm inherits DialogWindow {
             accessible-action-default => { root.record(); }
             enter-activates: true;
             space-pressed => { root.record(); }
+            // Focus loss mid-press ends the press (see press-live).
+            changed has-focus => {
+                if (!self.has-focus) {
+                    rec-btn.press-live = false;
+                }
+            }
 
         // btnRecord.Image is 48x48 at ImageAlign=MiddleLeft — natural
         // size, not scaled (was wrongly rendered 32x32).
@@ -367,9 +381,19 @@ export component WelcomeForm inherits DialogWindow {
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
                     rec-kb.focus();
+                    if (ev.button == PointerEventButton.left) {
+                        rec-btn.press-live = true;
+                    }
+                } else if (ev.kind == PointerEventKind.cancel) {
+                    rec-btn.press-live = false;
                 }
             }
-            clicked => { root.record(); }
+            clicked => {
+                if (rec-btn.press-live) {
+                    rec-btn.press-live = false;
+                    root.record();
+                }
+            }
         }
 
         // Themed buttons inset the focus rectangle a few px inside the face.
