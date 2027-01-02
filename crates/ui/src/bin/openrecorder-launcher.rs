@@ -1910,6 +1910,10 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                                     st.runtime.screen_coords_physical(),
                                 );
                                 playback_strip_pos = Some((x, y));
+                                // A press held when the strip last hid must not
+                                // fire on release in this showing (no-activate
+                                // strips may get no deactivation event on hide).
+                                strip.invoke_cancel_presses();
                                 let _ = strip.show();
                                 strips::install_strip_chrome(&strip);
                             }

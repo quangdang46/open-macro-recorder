@@ -91,6 +91,42 @@ export component RecordStrip inherits Window {
     // (trim + stop + save — Rust glue).
     callback stop();
 
+    // Press-cancel epoch, like the toolbar/caption latches
+    // (main_window.slint / caption_button.slint): Slint keeps a
+    // TouchArea pressed across window deactivation and across
+    // hide/show (no pointer cancel is synthesized and the
+    // button-up lands in the other app / while the strip is
+    // gone), so a release over Pause/Stop after Alt+Tab back —
+    // or after the strip re-shows for the next recording —
+    // fired it with no fresh press. Each button records the
+    // epoch at press time and only fires while it is unchanged.
+    // The strip is a standalone window with no host funnel, so
+    // it bumps the epoch itself: the focus holder below reports
+    // deactivation, and hosts call `cancel-presses()` on every
+    // show transition — a no-activate strip may never have been
+    // the active window, so hiding it can produce no
+    // deactivation event at all, yet the press must still not
+    // carry into the next showing.
+    private property <int> press-cancel-epoch: 0;
+    public function cancel-presses() {
+        root.press-cancel-epoch += 1;
+    }
+
+    // Deactivation holder: Slint delivers window deactivation
+    // only to the current focus item and the buttons take no
+    // keyboard focus, so this scope holds it (main-window `kb`
+    // idiom). It consumes no keys and no pointer input.
+    deactivation-holder := FocusScope {
+        width: 100%;
+        height: 100%;
+        init => { self.focus(); }
+        focus-lost(reason) => {
+            if (reason == FocusReason.window-activation) {
+                root.cancel-presses();
+            }
+        }
+    }
+
     // Grip column: RecordForm leaves GripStyle at its default (Auto), so
     // the strip shows the the desktop UI grip glyph. reference_recordform.png
     // measures it as a single column of five 2x2 black dots at x3-4,
@@ -130,6 +166,10 @@ export component RecordStrip inherits Window {
         // make it a polite live region or AT never announces it.
         accessible-live-region: polite;
         accessible-action-default => { root.toggle-pause(); }
+        // Epoch at left press (-1 = no live press); a stale
+        // release after deactivation/hide must not fire (see
+        // `press-cancel-epoch` on the window).
+        private property <int> press-epoch: -1;
 
         Image {
             source: @image-url("../../../assets/recorder/Icons/rec_tbtnPause.png");
@@ -155,7 +195,21 @@ export component RecordStrip inherits Window {
         pause-touch := TouchArea {
             width: 100%;
             height: 100%;
-            clicked => { root.toggle-pause(); }
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down
+                        && ev.button == PointerEventButton.left) {
+                    btn-pause.press-epoch = root.press-cancel-epoch;
+                } else if (ev.kind == PointerEventKind.cancel) {
+                    btn-pause.press-epoch = -1;
+                }
+            }
+            clicked => {
+                if (btn-pause.press-epoch != root.press-cancel-epoch) {
+                    return;
+                }
+                btn-pause.press-epoch = -1;
+                root.toggle-pause();
+            }
         }
     }
 
@@ -196,6 +250,17 @@ export component RecordStrip inherits Window {
         accessible-label: "Stop recording";
         accessible-description: root.stop-tip;
         accessible-action-default => { root.stop(); }
+        // Epoch at left press on Stop itself. -1 = no press
+        // started here (the deliberate MouseUp-elsewhere case
+        // below still fires); -2 = a press started here but was
+        // pointer-cancelled. Any other value that no longer
+        // matches `press-cancel-epoch` is a press cancelled by
+        // deactivation/hide: its release must not stop the
+        // recording, so exactly that one release is suppressed
+        // (it is indistinguishable in-window from a fresh
+        // press-elsewhere release, and not stopping spuriously
+        // wins). A fresh press on Stop re-arms it.
+        private property <int> press-epoch: -1;
 
         Image {
             source: @image-url("../../../assets/recorder/Icons/rec_tbtnStop.png");
@@ -230,11 +295,26 @@ export component RecordStrip inherits Window {
             // release-outside drag from stopping (the grabbed
             // TouchArea still receives that up event).
             pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.up
+                if (ev.kind == PointerEventKind.down
+                        && ev.button == PointerEventButton.left) {
+                    btn-stop.press-epoch = root.press-cancel-epoch;
+                } else if (ev.kind == PointerEventKind.cancel) {
+                    btn-stop.press-epoch = -2;
+                } else if (ev.kind == PointerEventKind.up
                     && ev.button == PointerEventButton.left
                     && self.mouse-x >= 0px && self.mouse-x < self.width
                     && self.mouse-y >= 0px && self.mouse-y < self.height) {
-                    root.stop();
+                    // Suppress only the release of a press that
+                    // started here and was cancelled (stale epoch
+                    // or pointer cancel); no press here (-1) is
+                    // the MouseUp-elsewhere case and still fires.
+                    let cancelled = btn-stop.press-epoch == -2
+                        || (btn-stop.press-epoch >= 0
+                            && btn-stop.press-epoch != root.press-cancel-epoch);
+                    btn-stop.press-epoch = -1;
+                    if (!cancelled) {
+                        root.stop();
+                    }
                 }
             }
         }

@@ -4450,4 +4450,194 @@ mod tests {
         assert_eq!(st.toggle_pause(), RecordPauseAction::Resume);
         assert_eq!(st.pause_button_text(), "Pause recording");
     }
+
+    /// A press on a strip button must not survive the strip
+    /// losing activation or being hidden: Slint keeps the
+    /// TouchArea pressed across deactivation (the button-up
+    /// lands in the other app) and across hide/show (the
+    /// button-up lands while the strip is gone), so a release
+    /// over pause/stop/close after Alt+Tab back — or after the
+    /// strip re-shows for the next recording/playback — fired
+    /// it with no fresh press, pausing/stopping/closing a
+    /// session the user never touched. Same latch class as the
+    /// toolbar/caption buttons; the strips are standalone
+    /// windows with no host funnel, so each strip cancels its
+    /// own presses on deactivation and hosts cancel them on
+    /// the show transition (`cancel-presses`, mirrored below).
+    /// The record strip's stop keeps its
+    /// deliberate `tbtnStop.MouseUp` semantics (a release over
+    /// Stop whose press started elsewhere still stops) — only
+    /// a press that started on Stop and was then cancelled by
+    /// deactivation/hide is suppressed.
+    #[test]
+    fn strip_presses_do_not_survive_deactivation_or_hide() {
+        crate::ui_test_harness::run_on_ui_thread(
+            strip_presses_do_not_survive_deactivation_or_hide_body,
+        );
+    }
+
+    fn strip_presses_do_not_survive_deactivation_or_hide_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        fn wait(ms: u64) {
+            let step = 20;
+            for _ in 0..(ms / step) {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(step));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        fn press(win: &slint::Window, at: slint::LogicalPosition) {
+            win.dispatch_event(WindowEvent::PointerPressed {
+                position: at,
+                button: PointerEventButton::Left,
+            });
+            wait(60);
+        }
+        fn release(win: &slint::Window, at: slint::LogicalPosition) {
+            win.dispatch_event(WindowEvent::PointerReleased {
+                position: at,
+                button: PointerEventButton::Left,
+            });
+            wait(60);
+        }
+        fn set_active(win: &slint::Window, active: bool) {
+            win.dispatch_event(WindowEvent::WindowActiveChanged(active));
+            wait(60);
+        }
+
+        // ---- record strip: pause x 9..123, stop x 129..244 ----
+        let rec = crate::RecordStrip::new().unwrap();
+        let rec_actions: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let actions = Rc::clone(&rec_actions);
+            rec.on_toggle_pause(move || actions.borrow_mut().push("pause"));
+        }
+        {
+            let actions = Rc::clone(&rec_actions);
+            rec.on_stop(move || actions.borrow_mut().push("stop"));
+        }
+        let rec_pause = slint::LogicalPosition::new(66.0, 15.0);
+        let rec_stop = slint::LogicalPosition::new(186.0, 15.0);
+        rec.show().unwrap();
+        wait(100);
+        // Stale release after deactivation fires neither button.
+        press(rec.window(), rec_pause);
+        set_active(rec.window(), false);
+        set_active(rec.window(), true);
+        release(rec.window(), rec_pause);
+        assert!(
+            rec_actions.borrow().is_empty(),
+            "stale release after deactivation must not pause recording: {:?}",
+            rec_actions.borrow()
+        );
+        press(rec.window(), rec_stop);
+        set_active(rec.window(), false);
+        set_active(rec.window(), true);
+        release(rec.window(), rec_stop);
+        assert!(
+            rec_actions.borrow().is_empty(),
+            "stale release after deactivation must not stop recording: {:?}",
+            rec_actions.borrow()
+        );
+        // Stale release after hide/show (next recording) neither.
+        press(rec.window(), rec_pause);
+        rec.hide().unwrap();
+        wait(60);
+        // Host show transition (main.rs): hiding a no-activate
+        // strip may produce no deactivation event, so the host
+        // cancels presses as it re-shows the strip.
+        rec.invoke_cancel_presses();
+        rec.show().unwrap();
+        wait(60);
+        release(rec.window(), rec_pause);
+        assert!(
+            rec_actions.borrow().is_empty(),
+            "stale release after hide/show must not pause recording: {:?}",
+            rec_actions.borrow()
+        );
+        press(rec.window(), rec_stop);
+        rec.hide().unwrap();
+        wait(60);
+        rec.invoke_cancel_presses();
+        rec.show().unwrap();
+        wait(60);
+        release(rec.window(), rec_stop);
+        assert!(
+            rec_actions.borrow().is_empty(),
+            "stale release after hide/show must not stop recording: {:?}",
+            rec_actions.borrow()
+        );
+        // Fresh presses still work, and stop's MouseUp semantics
+        // survive: a release over Stop with no press on it (the
+        // press started elsewhere) still stops.
+        press(rec.window(), rec_pause);
+        release(rec.window(), rec_pause);
+        assert_eq!(rec_actions.borrow().as_slice(), ["pause"]);
+        release(rec.window(), rec_stop);
+        assert_eq!(rec_actions.borrow().as_slice(), ["pause", "stop"]);
+        press(rec.window(), rec_stop);
+        release(rec.window(), rec_stop);
+        assert_eq!(rec_actions.borrow().as_slice(), ["pause", "stop", "stop"]);
+        rec.hide().unwrap();
+
+        // ---- playback strip: pause x 2..30, stop x 46..74,
+        // close x 90..118 ----
+        let play = crate::PlaybackStrip::new().unwrap();
+        let play_actions: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let actions = Rc::clone(&play_actions);
+            play.on_pause_resume(move || actions.borrow_mut().push("pause"));
+        }
+        {
+            let actions = Rc::clone(&play_actions);
+            play.on_stop(move || actions.borrow_mut().push("stop"));
+        }
+        {
+            let actions = Rc::clone(&play_actions);
+            play.on_close_strip(move || actions.borrow_mut().push("close"));
+        }
+        let buttons = [
+            ("pause", slint::LogicalPosition::new(16.0, 15.0)),
+            ("stop", slint::LogicalPosition::new(60.0, 15.0)),
+            ("close", slint::LogicalPosition::new(104.0, 15.0)),
+        ];
+        play.show().unwrap();
+        wait(100);
+        for (name, at) in buttons {
+            press(play.window(), at);
+            set_active(play.window(), false);
+            set_active(play.window(), true);
+            release(play.window(), at);
+            assert!(
+                play_actions.borrow().is_empty(),
+                "stale release after deactivation must not fire playback {name}: {:?}",
+                play_actions.borrow()
+            );
+        }
+        for (name, at) in buttons {
+            press(play.window(), at);
+            play.hide().unwrap();
+            wait(60);
+            // Host show transition, as in main.rs / the launcher.
+            play.invoke_cancel_presses();
+            play.show().unwrap();
+            wait(60);
+            release(play.window(), at);
+            assert!(
+                play_actions.borrow().is_empty(),
+                "stale release after hide/show must not fire playback {name}: {:?}",
+                play_actions.borrow()
+            );
+        }
+        // Fresh presses after returning still work.
+        for (_, at) in buttons {
+            press(play.window(), at);
+            release(play.window(), at);
+        }
+        assert_eq!(play_actions.borrow().as_slice(), ["pause", "stop", "close"]);
+        play.hide().unwrap();
+    }
 }
