@@ -4704,7 +4704,7 @@ fn read_launcher_settings_from(path: &Path) -> LauncherSettingsStore {
 /// not a JSON object at all. Per-field tolerant parse
 /// (w10-settings-lenient-siblings-ftx): an `AutoStart` that is
 /// not one of the unambiguous boolean spellings the sibling
-/// stores coerce (`1`, `1.0`, `"true"`, `"1"`) falls back to
+/// stores coerce (`1`, `1.0`, `"true"`, `"1"`, `"yes"`) falls back to
 /// the `false` default instead of resetting the document. A
 /// case-variant spelling (`autostart`) loads as the
 /// key, like settings.json — the exact spelling is authoritative
@@ -9205,6 +9205,15 @@ mod tests {
             ("0.0", false),
             (r#""false""#, false),
             (r#""0""#, false),
+            // The word spellings the settings store loads:
+            // `AutoStart: "yes"` used to fall back to `false`,
+            // so a hand-enabled login item never registered.
+            (r#""yes""#, true),
+            (r#""on""#, true),
+            (r#""enabled""#, true),
+            (r#""no""#, false),
+            (r#""off""#, false),
+            (r#""disabled""#, false),
         ] {
             fs::write(&path, format!(r#"{{"AutoStart":{raw}}}"#)).unwrap();
             assert_eq!(

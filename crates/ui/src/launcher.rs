@@ -1380,8 +1380,11 @@ fn coerce_i32(value: &serde_json::Value) -> Option<i32> {
 /// a DWORD in the specified store, so hand-edits copy that
 /// spelling; dropping it to the `enabled: true` default would
 /// silently ARM a disabled hotkey), an integral float
-/// (`0.0`), or a `"true"`/`"false"`/integer string. Shared with
-/// the launcher-settings `AutoStart` load, whose store accepts
+/// (`0.0`), or a `"true"`/`"false"`/integer/word string (the
+/// word spellings — `"no"`/`"off"`/`"disabled"` and their
+/// opposites — the settings store loads, shared via
+/// `settings_store::word_bool`). Shared with the
+/// launcher-settings `AutoStart` load, whose store accepts
 /// the same spellings as every sibling boolean.
 pub(crate) fn coerce_bool(value: &serde_json::Value) -> Option<bool> {
     if let Some(b) = value.as_bool() {
@@ -1399,7 +1402,8 @@ pub(crate) fn coerce_bool(value: &serde_json::Value) -> Option<bool> {
     match value.as_str()?.trim() {
         s if s.eq_ignore_ascii_case("true") => Some(true),
         s if s.eq_ignore_ascii_case("false") => Some(false),
-        s => decimal_string_i32(s).map(|n| n != 0),
+        s => openrecorder_engine::settings_store::word_bool(s)
+            .or_else(|| decimal_string_i32(s).map(|n| n != 0)),
     }
 }
 
@@ -2691,7 +2695,7 @@ mod tests {
         fs::write(&path, r#"{"Hotkeys": [], "StartLauncherMinimized": "yes"}"#).unwrap();
         let store = LauncherStore::load_from(&path);
         assert!(store.entries.is_empty());
-        assert!(store.start_minimized); // field default is true
+        assert!(store.start_minimized); // word spelling loads as true
 
         // Non-object top level still yields pure defaults.
         fs::write(&path, r#"["Hotkeys"]"#).unwrap();
@@ -2861,6 +2865,43 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.join("launcher.json.bak")).unwrap(),
             original
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn word_bool_spellings_do_not_arm_disabled_entries() {
+        // The settings store loads the word spellings of a
+        // boolean (`"no"`/`"off"`/`"disabled"`); the launcher
+        // coercion did not, so `Enabled: "no"` fell back to
+        // the enabled default and ARMED a hotkey the user
+        // disabled, and `StartLauncherMinimized: "no"` started
+        // minimized anyway. Value-preserving on save (no
+        // `.bak`); a non-word string keeps the field fallback.
+        let dir = std::env::temp_dir().join(format!("launcher-word-bools-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        fs::write(
+            &path,
+            r#"{"Hotkeys":[
+                {"Key":88,"Modifier":2,"Path":"a.mcr","Enabled":"no"},
+                {"Key":89,"Modifier":1,"Path":"b.mcr","Enabled":" Off "},
+                {"Key":90,"Modifier":1,"Path":"c.mcr","Enabled":"disabled"},
+                {"Key":115,"Modifier":1,"Path":"d.mcr","Enabled":"yes"},
+                {"Key":116,"Modifier":1,"Path":"e.mcr","Enabled":"on"},
+                {"Key":117,"Modifier":1,"Path":"f.mcr","Enabled":"enabled"}
+            ],"StartLauncherMinimized":"no"}"#,
+        )
+        .unwrap();
+        let store = LauncherStore::load_from(&path);
+        let enabled: Vec<bool> = store.entries.iter().map(|e| e.enabled).collect();
+        assert_eq!(enabled, [false, false, false, true, true, true]);
+        assert!(!store.start_minimized);
+        store.save_to(&path).unwrap();
+        assert!(
+            !dir.join("launcher.json.bak").exists(),
+            "value-preserving spellings need no backup"
         );
         let _ = fs::remove_dir_all(&dir);
     }

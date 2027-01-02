@@ -203,10 +203,6 @@ fn parse_mod(value: &str, flag: &str) -> Result<i32> {
     Ok(v)
 }
 
-/// Parse a `--flag[=true|false]` value. Bare flags are handled by the
-/// caller (they mean `true`); only the `=value` form reaches here, and
-/// only `true`/`false` (any case) are accepted — `--hideplaybox=1`
-/// errors instead of silently meaning something else.
 /// Strip one surrounding quote pair from a non-path option
 /// value, like the path arguments do: a script or task
 /// definition that quotes every value (`--abortkey '"81"'`,
@@ -232,6 +228,16 @@ fn detached_equals_rest(value: &str) -> Option<String> {
     Some(unquote_value(rest).trim().to_string())
 }
 
+/// Parse a `--flag[=true|false]` value. Bare flags are handled
+/// by the caller (they mean `true`); only the `=value` form
+/// reaches here. The unambiguous spellings the persisted
+/// stores load name the same value: `true`/`false` (any
+/// case), `1`/`0` (this app's own settings/trailer spelling,
+/// `hideplaybox=1`), and the word forms `yes`/`no`,
+/// `on`/`off`, `enabled`/`disabled` (the shared
+/// `settings_store::word_bool` grammar). Anything else —
+/// garbage, `2`, the ambiguous single letters `y`/`n`/`t`/`f`
+/// — errors instead of silently meaning something else.
 fn parse_bool_flag(value: &str, flag: &str) -> Result<bool> {
     // Trim like the numeric parsers (`.NET bool.Parse` allows
     // surrounding whitespace): `--hideplaybox=" true "` is accepted.
@@ -240,12 +246,15 @@ fn parse_bool_flag(value: &str, flag: &str) -> Result<bool> {
         bail!("{flag} requires a non-empty value\n{USAGE}");
     }
     match value.trim().to_ascii_lowercase().as_str() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => bail!(
-            "{flag} expects true or false, got `{}`\n{USAGE}",
-            app::bounded_display_line(value)
-        ),
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        other => match eng::settings_store::word_bool(other) {
+            Some(b) => Ok(b),
+            None => bail!(
+                "{flag} expects true or false, got `{}`\n{USAGE}",
+                app::bounded_display_line(value)
+            ),
+        },
     }
 }
 
@@ -441,9 +450,8 @@ fn parse_args_from(argv: &[OsString], mut args: Args) -> Result<Parsed> {
     // own settings/trailer spelling, `hideplaybox=1`), `yes`/`no`,
     // `on`/`off`, the single-letter `y`/`n` (`y` is this
     // binary's own overwrite-prompt spelling) and `t`/`f`, and
-    // `enabled`/`disabled`/`enable`/`disable` — the `=value`
-    // forms of the latter spellings are already rejected, so
-    // their space forms must not silently become the input
+    // `enabled`/`disabled`/`enable`/`disable` — their space
+    // forms must not silently become the input
     // either (`--licensed 0` compiled a same-named file
     // licensed, `--licensed n` and `--licensed disabled`
     // likewise). The detached `=value` tail (`--licensed
@@ -1410,17 +1418,50 @@ mod tests {
     }
 
     #[test]
-    fn bool_flag_value_must_be_true_or_false() {
-        let err = parse(&["in.mcr", "-o", "out.exe", "--hideplaybox=1"]).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("--hideplaybox expects true or false"),
-            "{err:#}"
-        );
-        let err = parse(&["in.mcr", "-o", "out.exe", "--blockinput=yes"]).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("--blockinput expects true or false"),
-            "{err:#}"
-        );
+    fn bool_flag_value_spellings_load_as_denoted() {
+        // The unambiguous boolean spellings the persisted
+        // stores load (`1`/`0` — this app's own settings and
+        // trailer spelling, `hideplaybox=1` — and the word
+        // forms `yes`/`no`, `on`/`off`, `enabled`/`disabled`)
+        // name the same value here instead of failing the
+        // compile. Garbage and the ambiguous single letters
+        // still error, naming the expected spellings.
+        for (spelling, want) in [
+            ("1", true),
+            ("yes", true),
+            ("on", true),
+            ("enabled", true),
+            ("0", false),
+            ("no", false),
+            ("off", false),
+            ("disabled", false),
+        ] {
+            let a = args_of(
+                parse(&[
+                    "in.mcr",
+                    "-o",
+                    "out.exe",
+                    &format!("--hideplaybox={spelling}"),
+                    &format!("--licensed={spelling}"),
+                ])
+                .unwrap(),
+            );
+            assert_eq!(a.settings.hide_play_wnd, want, "{spelling}");
+            assert_eq!(a.licensed_override, Some(want), "{spelling}");
+        }
+        for spelling in ["2", "y", "n", "enable", "maybe"] {
+            let err = parse(&[
+                "in.mcr",
+                "-o",
+                "out.exe",
+                &format!("--hideplaybox={spelling}"),
+            ])
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("--hideplaybox expects true or false"),
+                "{spelling}: {err:#}"
+            );
+        }
         // `--force=...` is a known option that takes no value.
         let err = parse(&["in.mcr", "-o", "out.exe", "--force=true"]).unwrap_err();
         assert!(
@@ -2457,10 +2498,8 @@ mod tests {
         // the input as the only positional: `--licensed 0` compiled
         // a same-named file LICENSED (the bare flag set), the
         // opposite of what was asked, and `--force 1` compiled one
-        // with the overwrite prompt skipped. The `=value` forms of
-        // these spellings are already rejected (`--hideplaybox=1`
-        // expects true/false), so the space forms must not silently
-        // mean something else either.
+        // with the overwrite prompt skipped. The space forms
+        // must not silently mean something else either.
         for parts in [
             vec!["--licensed", "0", "-o", "out.exe"],
             vec!["--hideplaybox", "1", "-o", "out.exe"],
@@ -2567,10 +2606,8 @@ mod tests {
         // positional they became the input: `--licensed disabled`
         // compiled a same-named file LICENSED (the bare flag set),
         // the opposite of what was asked, and `--force disabled`
-        // compiled one with the overwrite prompt skipped. Their
-        // `=value` forms are already rejected
-        // (`--hideplaybox=disabled` expects true/false), so the
-        // space forms must not silently mean something else either.
+        // compiled one with the overwrite prompt skipped.
+        // The space forms must not silently mean something else either.
         for parts in [
             vec!["--licensed", "disabled", "-o", "out.exe"],
             vec!["--hideplaybox", "ENABLED", "-o", "out.exe"],
