@@ -316,7 +316,8 @@ export component WinDateTimePicker inherits Rectangle {
     // Cleared on release, pointer cancel, focus loss
     // (deactivation flips the field's has-focus and closes the
     // popup, destroying the buttons but not these timers),
-    // popup close and disable.
+    // popup close, disable, and reaching the MinDate/MaxDate
+    // bound in the held direction (see nav-step).
     private property <int> nav-repeat-action: 0;
     private property <bool> nav-inside: false;
     private property <bool> nav-repeat-live: false;
@@ -330,6 +331,18 @@ export component WinDateTimePicker inherits Rectangle {
             root.nav-month(1);
         } else if (root.nav-repeat-action == 2 && root.can-next-year) {
             root.nav-year(1);
+        }
+        // Reaching MinDate/MaxDate disables the held button's
+        // TouchArea (`enabled: ... && root.can-*`), and a disabled
+        // TouchArea receives no pointer-up/cancel — so clear the
+        // latch here once the held direction is exhausted, or it
+        // stays armed after release and resumes stepping if the
+        // view is navigated away from the bound by keyboard.
+        if ((root.nav-repeat-action == -2 && !root.can-prev-year)
+                || (root.nav-repeat-action == -1 && !root.can-prev-month)
+                || (root.nav-repeat-action == 1 && !root.can-next-month)
+                || (root.nav-repeat-action == 2 && !root.can-next-year)) {
+            root.nav-stop();
         }
     }
     function nav-arm(action: int) {
