@@ -828,7 +828,16 @@ export component MainWindow inherits Window {
         // Slint delivers window deactivation only to the current
         // focus item; this scope and the command list are the main
         // window's only focus holders, so both report it (see
-        // `dismiss-on-deactivation`).
+        // `dismiss-on-deactivation`). Take initial focus so there
+        // is always a holder to deliver it to: before the shell
+        // focuses the command list after the startup gate (or if
+        // the window is shown/restored without that call, or a
+        // dropdown is opened by an accessible action before any
+        // click) there was no focus item at all, so deactivation
+        // cleared nothing and Alt/F10 were dead keys. The shell's
+        // `focus-command-list` still moves focus to the list at
+        // startup, exactly as before.
+        init => { self.focus(); }
         focus-lost(reason) => {
             if (reason == FocusReason.window-activation) {
                 root.dismiss-on-deactivation();
