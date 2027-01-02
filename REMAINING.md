@@ -11945,6 +11945,29 @@ evidence from the named platform before it is marked done.
   Alt+Tab DOC-20; maintainer decisions, glyph/halftone
   oracle.
 
+- Two more audit slices merged 2027-01-02 (merged head
+  3b3474a1, targeted green `-j1` flock on merged head:
+  engine trailing_blank_displayed_columns 2/0, ui
+  palette_rail_press_does_not_survive_deactivation 1/0
+  Xvfb; both fail-first): text commands copied from a
+  displayed row (TYPE TEXT, MESSAGE BOX, SET/IF
+  CLIPBOARD, caption/wait commands, OPEN FILE, RUN
+  CSHARP) absorbed the padding blank columns into their
+  payload on load and baked them in on re-save; padded
+  forms now load the shown value and re-save canonical,
+  canonical text containing separators or trailing spaces
+  preserved. Palette-rail buttons kept their press latch
+  across Alt+Tab, so a stale release inserted a command
+  without a fresh press; deactivation now cancels the
+  latch. Residuals: raw last-field text commands (blank
+  columns indistinguishable from value text), FIND PIXEL /
+  IF PIXEL FOUND hex-only padded rows, stale integration
+  test pins, modal-dialog caption funnel, strip
+  stale-release on no-activate windows, toolbar/menu-strip
+  latch sibling, HotkeyControl modifier-only transient,
+  real Alt+Tab DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
