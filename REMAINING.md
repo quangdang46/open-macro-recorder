@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  e6bca503, targeted green `-j1` flock on merged head:
+  app weekday_name_day_of_week 1/0, ui
+  f2_latch_does_not_survive 1/0 Xvfb; both fail-first):
+  scheduler `DayOfWeek` hand-edited as a weekday name
+  (`"Monday"`/`"MON"`, the spelling the dialog and
+  schtasks/cron lines show) failed the whole entry into
+  unparsed so the weekly schedule never ran; full and
+  3-letter English names now load as picked and heal to
+  the canonical integer, garbage/ambiguous still
+  unparsed. The F2 pick/confirm latch in the pixel and
+  colour-picker dialogs fired on any F2 release, so a
+  release missed during Alt+Tab left it armed and a
+  later modified F2 chord fired the pick; release must
+  now be bare too. Residuals: `Tues`/`Thurs`/`Mon.`
+  weekday variants, `DayOfMonth:"15th"`, Frequency
+  synonyms, HotkeyControl modifier-only transient
+  state, button pressed paint after deactivation;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   541b7878, targeted green `-j1` flock on merged head:
   engine word_bool 2/0, app bool_flag 9/0, ui
   thumb_drag_stops_on 2/0 + word_bool 1/0 Xvfb;
