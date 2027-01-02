@@ -1485,6 +1485,11 @@ export component LauncherWindow inherits DialogWindow {
                         listview.empty-press = false;
                         listview.marquee-active = false;
                         listview.marquee-cancelled-flag = false;
+                        // Caption-button press latches too: a
+                        // release over min/max/close after
+                        // returning must not fire it with no
+                        // fresh press (see caption_button.slint).
+                        root.cancel-caption-press();
                     }
                 }
 

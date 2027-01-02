@@ -3613,4 +3613,93 @@ mod tests {
         wait(60);
         win.hide().unwrap();
     }
+
+    /// Deactivation mid caption-button press must cancel the
+    /// press, like the DlgButton latch: caption buttons have no
+    /// key scope, and Slint keeps their TouchArea pressed across
+    /// deactivation (button-up in the other app), so a release
+    /// over Close after Alt+Tab back closed the window with no
+    /// fresh press. The main window's deactivation funnel
+    /// (`dismiss-on-deactivation`, reported by the kb scope /
+    /// command list) must clear the caption press latch.
+    #[test]
+    fn caption_button_press_does_not_survive_deactivation() {
+        crate::ui_test_harness::run_on_ui_thread(
+            caption_button_press_does_not_survive_deactivation_body,
+        );
+    }
+
+    fn caption_button_press_does_not_survive_deactivation_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        fn wait(ms: u64) {
+            let step = 20;
+            for _ in 0..(ms / step) {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(step));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let win = crate::MainWindow::new().unwrap();
+        win.on_chord_action(|_, _, _, _, _| "".into());
+        let closes = Rc::new(Cell::new(0));
+        {
+            let closes = Rc::clone(&closes);
+            win.on_caption_close(move || closes.set(closes.get() + 1));
+        }
+        win.window()
+            .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                892.0, 698.0,
+            )));
+        win.show().unwrap();
+        wait(100);
+        win.invoke_focus_command_list();
+        wait(100);
+        // Close caption button: rightmost 46x32 of the caption.
+        let close = slint::LogicalPosition::new(892.0 - 23.0, 16.0);
+        let press = |win: &crate::MainWindow| {
+            win.window().dispatch_event(WindowEvent::PointerPressed {
+                position: close,
+                button: PointerEventButton::Left,
+            });
+            wait(60);
+        };
+        let release = |win: &crate::MainWindow| {
+            win.window().dispatch_event(WindowEvent::PointerReleased {
+                position: close,
+                button: PointerEventButton::Left,
+            });
+            wait(60);
+        };
+        // Press, Alt+Tab away and back, release over Close with
+        // no fresh press: must not close.
+        press(&win);
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        wait(60);
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        wait(60);
+        release(&win);
+        assert_eq!(
+            closes.get(),
+            0,
+            "stale release after deactivation must not fire caption Close"
+        );
+        // A fresh press after returning still closes once, and a
+        // normal click closes again.
+        press(&win);
+        release(&win);
+        assert_eq!(
+            closes.get(),
+            1,
+            "fresh press after deactivation must still fire caption Close"
+        );
+        press(&win);
+        release(&win);
+        assert_eq!(closes.get(), 2, "normal caption Close click must fire");
+        win.hide().unwrap();
+    }
 }
