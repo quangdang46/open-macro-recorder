@@ -2722,7 +2722,7 @@ mod tests {
                 &bare_name_app_dirs(Some(home)),
                 &|p| existing.contains(p),
                 &|p| existing.contains(p),
-                &|dir| {
+                &|dir, _limit| {
                     existing
                         .iter()
                         .filter(|p| p.parent() == Some(dir))

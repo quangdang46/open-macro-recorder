@@ -391,6 +391,16 @@ const MACOS_PATH_SEARCH_MAX_DIRS: usize = 256;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MACOS_PATH_SEARCH_MAX_ENTRIES: usize = 4096;
 
+/// Upper bound on total application-folder entries scanned by
+/// [`macos_resolve_bare_name`]'s case-folding bundle lookup,
+/// shared across every folder. Real folders hold hundreds of
+/// bundles; 16384 matches the Linux desktop-file scan budget.
+/// A folder past the remaining budget is skipped whole (so
+/// the verdict never depends on listing order) and spends the
+/// budget; the exact-case pass before it is unaffected.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_APP_SCAN_MAX_ENTRIES: usize = 16384;
+
 /// Resolve a bare-name macOS `OPEN FILE` target (no `/`, e.g.
 /// `python3` or `Safari`) to an absolute path, or `None` to hand
 /// the name to `/usr/bin/open` verbatim as before. `open` does no
@@ -418,6 +428,13 @@ const MACOS_PATH_SEARCH_MAX_ENTRIES: usize = 4096;
 /// cannot stall playback probing dir after dir; entries past
 /// the caps read as not found via `PATH`, never as a different
 /// program, and the fixed `extra_bin_dirs` still apply. The
+/// case-folding bundle scan is likewise bounded
+/// ([`MACOS_APP_SCAN_MAX_ENTRIES`] entries shared across the
+/// folders, a folder past the remaining budget skipped whole),
+/// so a stuffed user-writable `~/Applications` cannot stall
+/// playback or be retained whole on every bare-name open; the
+/// listing probe receives the remaining budget and returns at
+/// most one entry past it. The
 /// bundle lookup is case-insensitive on a
 /// case-sensitive volume too (`safari` finds `Safari.app`): an
 /// exact-case bundle anywhere in `app_dirs` wins first, then the
@@ -438,7 +455,7 @@ pub(crate) fn macos_resolve_bare_name(
     app_dirs: &[std::path::PathBuf],
     exists: &dyn Fn(&std::path::Path) -> bool,
     is_executable_file: &dyn Fn(&std::path::Path) -> bool,
-    list_app_dir: &dyn Fn(&std::path::Path) -> Vec<std::ffi::OsString>,
+    list_app_dir: &dyn Fn(&std::path::Path, usize) -> Vec<std::ffi::OsString>,
 ) -> Option<String> {
     if path.is_empty() || path.contains('/') || path == "." || path == ".." {
         return None;
@@ -516,9 +533,24 @@ pub(crate) fn macos_resolve_bare_name(
     // pass above. Non-UTF-8 entry names cannot be case-folded
     // against the typed name and are skipped.
     let wanted_folded = fold_bundle_name(&wanted);
+    let mut scan_budget = MACOS_APP_SCAN_MAX_ENTRIES;
     for dir in app_dirs {
+        if scan_budget == 0 {
+            break;
+        }
+        // One entry past the remaining budget distinguishes
+        // "exactly budget" from "oversized" without listing
+        // the rest of a stuffed folder.
+        let names = list_app_dir(dir, scan_budget);
+        if names.len() > scan_budget {
+            // Skipped whole, budget spent (see the constant):
+            // scanning only the first entries would make the
+            // verdict depend on listing order.
+            break;
+        }
+        scan_budget -= names.len();
         let mut matches: Vec<std::path::PathBuf> = Vec::new();
-        for name in list_app_dir(dir) {
+        for name in names {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
@@ -1384,7 +1416,7 @@ mod tests {
                     &apps,
                     &|p| existing.contains(p) || executable.contains(p),
                     &|p| executable.contains(p),
-                    &|dir| {
+                    &|dir, _limit| {
                         existing
                             .iter()
                             .chain(executable.iter())
@@ -1524,7 +1556,7 @@ mod tests {
                     probes.set(probes.get() + 1);
                     executable.contains(p)
                 },
-                &|_| Vec::new(),
+                &|_, _| Vec::new(),
             )
         };
 
@@ -1599,6 +1631,57 @@ mod tests {
         assert_eq!(probes.get(), 2);
     }
 
+    /// Regression: the case-folding bundle scan collected and
+    /// folded every entry of every application folder without
+    /// bound, so a stuffed user-writable `~/Applications`
+    /// (millions of entries) stalled `OPEN FILE <bare name>`
+    /// playback — and retained every name — on each launch,
+    /// while the `PATH` search beside it was already capped.
+    /// The scan shares one entry budget across folders; a
+    /// folder past the remaining budget is skipped whole (the
+    /// verdict must not depend on listing order) and spends
+    /// the budget, like the Linux desktop-file scan. The
+    /// exact-case pass runs first and is unaffected.
+    #[test]
+    fn macos_resolve_bare_name_app_scan_is_bounded() {
+        use std::path::{Path, PathBuf};
+        let apps = vec![
+            PathBuf::from("/home/u/Applications"),
+            PathBuf::from("/Applications"),
+        ];
+        let resolve = |listed: Vec<std::ffi::OsString>| {
+            macos_resolve_bare_name(
+                "safari",
+                Path::new("/work"),
+                Some(std::ffi::OsStr::new("/usr/bin")),
+                &[],
+                &apps,
+                &|p| p == Path::new("/home/u/Applications/Safari.app"),
+                &|_| false,
+                &|dir, _limit| {
+                    if dir == Path::new("/home/u/Applications") {
+                        listed.clone()
+                    } else {
+                        vec![std::ffi::OsString::from("Safari.app")]
+                    }
+                },
+            )
+        };
+        // A stuffed first folder is skipped whole and spends
+        // the budget: neither its variant nor the later
+        // folder's is reached by the folding scan.
+        let mut stuffed: Vec<std::ffi::OsString> = (0..20_000)
+            .map(|i| std::ffi::OsString::from(format!("Filler{i}.app")))
+            .collect();
+        stuffed.push(std::ffi::OsString::from("Safari.app"));
+        assert_eq!(resolve(stuffed), None, "macOS app scan unbounded");
+        // A normal folder still resolves its sole variant.
+        assert_eq!(
+            resolve(vec![std::ffi::OsString::from("Safari.app")]).as_deref(),
+            Some("/home/u/Applications/Safari.app")
+        );
+    }
+
     /// Regression: on a case-sensitive volume the bundle lookup
     /// built only the typed spelling (`safari.app`), so
     /// `OPEN FILE safari` / `terminal` resolved nowhere even
@@ -1629,7 +1712,7 @@ mod tests {
                 &apps,
                 &|p| existing.contains(p),
                 &|p| existing.contains(p),
-                &|dir| {
+                &|dir, _limit| {
                     listed
                         .iter()
                         .filter(|p| p.parent() == Some(dir))

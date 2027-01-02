@@ -1842,10 +1842,15 @@ impl PlatformHost for MacosHost {
             // Entry names for the case-insensitive bundle scan a
             // case-sensitive volume needs (`safari` ->
             // `Safari.app`); an unreadable folder scans empty.
-            &|dir| {
+            // At most one entry past the resolver's remaining
+            // scan budget is collected (error entries count, so
+            // the listing itself stays bounded), and the
+            // resolver skips an over-budget folder whole.
+            &|dir, limit| {
                 std::fs::read_dir(dir)
                     .map(|entries| {
                         entries
+                            .take(limit + 1)
                             .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
                             .collect()
                     })
