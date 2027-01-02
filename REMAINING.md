@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  cfd3454a, targeted green `-j1` flock on merged head:
+  app modifier_name_spellings 1/0, ui caption_drag_latch
+  1/0 Xvfb; both fail-first): compile CLI
+  `--abortkeymod`/`--pausekeymod` only accepted the raw
+  0-15 bitmask while every other surface takes modifier
+  names; name spellings (`Ctrl+Alt`, `control`, `win`,
+  `none`, padded) now load via the shared settings
+  grammar, numerics unchanged, unknown/contradictory
+  names still error. Main-window caption drag latch
+  survived Alt+Tab deactivation, so the first hover move
+  after returning began a window drag with no button
+  held; deactivation now clears it (spinner
+  re-enable-while-held seed verified stale, pinned).
+  Residuals: COPY/OPEN first-column separator inherent,
+  multiline scrollbar shrink-mid-hold unproven, real
+  Alt+Tab DOC-20; decisions/glyph-halftone.
+- Two more audit slices merged 2027-01-02 (merged head
   9c429620, targeted green `-j1` flock on merged head:
   engine describe 12/0, ui hold_to_repeat 4/0 Xvfb;
   both fail-first): COPY FILE with a blank destination
