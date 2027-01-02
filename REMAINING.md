@@ -11925,6 +11925,26 @@ evidence from the named platform before it is marked done.
   open dropdown panel, focus-loss pending, DOC-20;
   decisions/glyph-halftone.
 
+- Two more audit slices merged 2027-01-02 (merged head
+  1da98ec2, targeted green `-j1` flock on merged head:
+  engine trailing_blank_displayed_columns_load 1/0, ui
+  caption_button_press_does_not_survive_deactivation 1/0
+  Xvfb; both fail-first): copying a displayed row pads
+  short describe() output with blank columns, and DELAY /
+  MOVE WINDOW / IF PIXEL COLOR / FIND IMAGE / IF IMAGE
+  copies with those trailing blanks aborted the whole
+  load; padded forms now load with defaults and re-save
+  canonical, malformed neighbours still error. Caption
+  buttons (min/max/close) kept their press latch across
+  Alt+Tab, so a stale release after returning fired
+  without a fresh press; deactivation now cancels the
+  latch in main/launcher windows. Residuals: text-field
+  commands absorb trailing blanks into text (ambiguous),
+  modal-dialog caption buttons not yet wired to a
+  deactivation funnel, strip/palette stale release, real
+  Alt+Tab DOC-20; maintainer decisions, glyph/halftone
+  oracle.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
