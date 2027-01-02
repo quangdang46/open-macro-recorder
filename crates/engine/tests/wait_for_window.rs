@@ -8,8 +8,9 @@
 //! `WaitForWindowCommand.ToString` `:44-48`).
 //!
 //! Reference quirks pinned here:
-//! - `Exists = (array[2] == "appear")` — ORDINAL, case-sensitive: `Appear`
-//!   / `PRESENT` / `gone` all parse as `disappear`.
+//! - The mode word is ASCII-case-insensitive (`Appear` loads as
+//!   appear, like the dialog spelling); unknown words (`PRESENT` /
+//!   `gone`) parse as `disappear`.
 //! - The ms/regex tail is read sequentially in one guarded step: a
 //!   bad/missing ms discards BOTH tail fields (ms=0 = wait forever,
 //!   regex=false); a good ms survives a missing regex field. The
@@ -93,8 +94,8 @@ fn wait_for_window_match_fixture_parses_and_serializes() {
 }
 
 /// `85-wait-for-window-modes.mcr`: appear-vs-disappear modes and the
-/// timeout parameter edges. `Appear`/`PRESENT`/`gone` are NOT `"appear"`
-/// (ordinal compare) -> all parse as `disappear`; `-250` is `Math.Abs`'d
+/// timeout parameter edges. `Appear` loads as appear (case-insensitive
+/// mode word); `PRESENT`/`gone` are unknown -> `disappear`; `-250` is `Math.Abs`'d
 /// to 250; partial tails keep the parsed ms / default the missing tail
 /// to 0+false. 11 commands: COMMENT + 8 WAIT FOR + DELAY + WAIT FOR.
 #[test]
@@ -106,8 +107,9 @@ fn wait_for_window_modes_fixture_parses_and_serializes() {
         vec![
             "WAIT FOR : AlreadyGone : disappear : 0 : 0".to_string(),
             "WAIT FOR : NeverArrives : appear : 5000 : 0".to_string(),
-            // Case-quirk flags: `Appear`/`PRESENT`/`gone` -> disappear.
-            "WAIT FOR : CaseFlagAppear : disappear : 0 : 0".to_string(),
+            // Case-variant flag: `Appear` -> appear; unknown
+            // `PRESENT`/`gone` -> disappear.
+            "WAIT FOR : CaseFlagAppear : appear : 0 : 0".to_string(),
             "WAIT FOR : CaseFlagPresent : disappear : 250 : 0".to_string(),
             "WAIT FOR : zzz.* : disappear : 0 : 1".to_string(),
             // `Math.Abs(int.Parse)` — negative ms stored positive.
@@ -198,10 +200,15 @@ fn wait_trailing_colon_caption_survives_save_at_default_tail() {
             )
         )
     );
-    // A merely truncated line (no sacrificial ending) is still an
-    // error, not a silent appear-forever wait.
+    // A merely truncated WAIT FOR line (no sacrificial ending) is
+    // still an error, not a silent appear-forever wait. The
+    // name-only WAIT FOR PROCESS form is its displayed row and
+    // loads at the appear/0/regex-off defaults.
     assert!(mcr::parse_commands("WAIT FOR : Notepad").is_err());
-    assert!(mcr::parse_commands("WAIT FOR PROCESS : notepad").is_err());
+    assert_eq!(
+        lines(&mcr::parse_commands("WAIT FOR PROCESS : notepad").unwrap())[0].1,
+        "WAIT FOR PROCESS : notepad : appear : 0 : 0"
+    );
 }
 
 /// Reference `WinApi.WindowExists` matching semantics via the implemented

@@ -657,10 +657,11 @@ fn run_csharp_preserves_colon_colon_literal() {
 #[test]
 fn keyboard_unknown_key_serializes_as_none() {
     // Unknown key names resolve to vk 0 via `GetCodeByKey`; `key_name_by_vk(0)`
-    // emits the literal `none`, which re-parses back to 0.
+    // emits the literal `none`, which re-parses back to 0. A lowercase
+    // known name (`a`) resolves like the dialog lookup instead.
     let cmds = parse_inline("Keyboard : a : KeyPress\nKeyboard : Bogus : KeyDown\n");
     assert_eq!(cmds.len(), 2);
-    assert_eq!(line(&cmds[0]), "Keyboard : none : KeyPress");
+    assert_eq!(line(&cmds[0]), "Keyboard : A : KeyPress");
     assert_eq!(line(&cmds[1]), "Keyboard : none : KeyDown");
     // Round-trip: `none` parses to key_code 0 again -> stable.
     let again = parse_inline("Keyboard : none : KeyPress\n");

@@ -101,15 +101,15 @@ fn null_playback_speed_falls_back_per_field() {
 /// like the launcher store — `SpyMode:1` and `PauseOnMouse:"true"`
 /// below load as true, not the false default — and a decimal string
 /// coerces to the integer it denotes, so `WindowTop:"100"` loads as
-/// 100. Only ambiguous spellings such as `"yes"` or `"100px"` fall
-/// back.)
+/// 100, and a word-bool spelling such as `"yes"` loads as the boolean
+/// it denotes. Only ambiguous spellings such as `"100px"` fall back.)
 #[test]
 fn wrong_field_types_fall_back_per_field() {
     for (name, key, value) in [
         ("int-from-string", "PlaybackSpeed", r#""fast""#),
         ("int-from-float", "NumberOfPlaybacks", "2.5"),
         ("bool-from-string", "PauseOnMouse", r#""true""#),
-        ("bool-from-ambiguous-string", "PauseOnMouse", r#""yes""#),
+        ("bool-from-word-string", "PauseOnMouse", r#""yes""#),
         ("bool-from-int", "SpyMode", "1"),
         ("bool-from-null", "HidePlayWnd", "null"),
         ("mod-from-string", "AbortPlayKeyMod", r#""ctrl""#),
@@ -152,9 +152,10 @@ fn wrong_field_types_fall_back_per_field() {
             (_, "NumberOfPlaybacks") => {
                 assert_eq!(s.number_of_playbacks, d.number_of_playbacks, "case {name}")
             }
-            // String bool spelling coerces ("true" -> true); the
-            // ambiguous "yes" keeps the false default.
-            ("bool-from-string", _) => assert!(s.pause_on_mouse, "case {name}"),
+            // String bool spellings coerce ("true"/"yes" -> true).
+            ("bool-from-string" | "bool-from-word-string", _) => {
+                assert!(s.pause_on_mouse, "case {name}")
+            }
             (_, "PauseOnMouse") => assert!(!s.pause_on_mouse, "case {name}"),
             // Numeric bool spelling coerces (1 -> true).
             (_, "SpyMode") => assert!(s.spy_mode, "case {name}"),

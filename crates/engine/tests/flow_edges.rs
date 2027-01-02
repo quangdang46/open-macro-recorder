@@ -1020,10 +1020,11 @@ fn goto_label_names_match_whitespace_and_invisibles_exactly() {
 /// Empty / blank label names from a hand-edited file (the dialogs
 /// reject blank names, so these are file-only shapes): `LABEL : `
 /// loads as the empty name, `GOTO : ` targets it, and the pair is a
-/// working jump; a single-space name on both rows likewise. But
-/// the truncated spellings `LABEL :`, bare `LABEL` and `GOTO :`
-/// (no trailing space) are parse errors, so the whole macro fails
-/// to load rather than silently dropping the row.
+/// working jump; a single-space name on both rows likewise. The
+/// bare `LABEL` displayed row (blank detail column) loads as the
+/// empty name too. But the truncated spellings `LABEL :` and
+/// `GOTO :` (no trailing space) are parse errors, so the whole
+/// macro fails to load rather than silently dropping the row.
 #[test]
 fn empty_and_blank_label_names_from_file() {
     // Empty name on both rows: GOTO lands past B.
@@ -1039,7 +1040,8 @@ fn empty_and_blank_label_names_from_file() {
     assert!(f.rig.messages().is_empty());
 
     openrecorder_engine::register_command_parsers();
-    for text in ["LABEL :\n", "LABEL\n", "GOTO :\n"] {
+    assert_eq!(mcr::parse_commands("LABEL\n").unwrap().len(), 1);
+    for text in ["LABEL :\n", "GOTO :\n"] {
         assert!(
             mcr::parse_commands(text).is_err(),
             "{text:?} must be a parse error"

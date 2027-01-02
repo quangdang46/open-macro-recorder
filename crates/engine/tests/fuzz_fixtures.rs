@@ -132,7 +132,7 @@ fn fuzz_abort_fixtures_fail_at_pinned_first_line() {
         ("76-fuzz-field-counts.mcr", 1),
         ("77-fuzz-coord-prefixes.mcr", 1),
         ("78-fuzz-separators.mcr", 8),
-        ("80-fuzz-keywords.mcr", 26),
+        ("80-fuzz-keywords.mcr", 27), // bare LABEL loads; LABELX aborts
         ("81-fuzz-unknowns.mcr", 11),
         ("82-fuzz-huge.mcr", 4),
         ("83-fuzz-roundtrip.mcr", 34),
@@ -618,12 +618,11 @@ fn fuzz75_int_forms_per_line_spot_checks() {
 // aggregate counts + spot checks.
 // ---------------------------------------------------------------------------
 
-/// Per-line FILE-entry outcomes for the generated matrix: 214 lines
-/// produce commands, 144 abort with ParseError, 0 skip (every non-empty
-/// line either matches a field keyword — bare forms then fail on the
-/// first missing `array[n]`, except FIND IMAGE / IF IMAGE / RUN
-/// CSHARP, whose displayed row is the bare name alone and loads with
-/// an empty payload — or parses). VERIFY: several keyword ctors
+/// Per-line FILE-entry outcomes for the generated matrix: 248 lines
+/// produce commands, 110 abort with ParseError, 0 skip (every non-empty
+/// line either matches a field keyword or parses; bare blank-detail
+/// displayed rows load at their empty defaults, and trailing blank
+/// displayed columns no longer abort short forms). VERIFY: several keyword ctors
 /// have try/catch tails whose C# swallow-vs-port behaviour should be
 /// diffed against the reference switch.
 #[test]
@@ -643,23 +642,39 @@ fn fuzz76_field_counts_per_line_aggregates() {
             Err(_) => abort += 1,
         }
     }
-    assert_eq!((parse, skip, abort), (214, 0, 144));
+    assert_eq!((parse, skip, abort), (248, 0, 110));
 
     // Spot checks on the generated shapes (content-based, not indices —
     // the file is generated).
     let ls = lines("76-fuzz-field-counts.mcr");
     assert_eq!(ls.len(), 358);
-    // Every BARE field keyword (k=0 — the line contains no `" : "` at
-    // all) aborts on the first missing `array[n]`, except the three
-    // name-only displayed rows (FIND IMAGE / IF IMAGE / RUN CSHARP),
-    // which load with an empty payload.
+    // BARE field keywords (k=0 — the line contains no `" : "` at
+    // all): blank-detail displayed rows load at their empty
+    // defaults; only keywords whose detail column is never blank
+    // abort on the first missing `array[n]`.
     let bare = ls.iter().filter(|l| !l.contains(" : ")).count();
     assert_eq!(bare, 37, "expected 37 bare-keyword lines");
     for line in ls.iter().filter(|l| !l.contains(" : ")) {
-        if matches!(line.as_str(), "FIND IMAGE" | "IF IMAGE" | "RUN CSHARP") {
-            assert_eq!(mcr::parse_commands(line).unwrap().len(), 1, "{line:?}");
-        } else {
+        if matches!(
+            line.as_str(),
+            "DELAY"
+                | "Mouse"
+                | "Keyboard"
+                | "INCREMENT CLIPBOARD"
+                | "REPEAT"
+                | "WAIT FOR USER"
+                | "WAIT FOR"
+                | "IF CLIPBOARD EQUALS"
+                | "IF ITERATION EQUALS"
+                | "IF PIXEL COLOR EQUALS"
+                | "IF PIXEL FOUND"
+                | "SHUTDOWN"
+                | "MOVE WINDOW"
+                | "FIND PIXEL"
+        ) {
             assert!(mcr::parse_commands(line).is_err(), "{line:?} should abort");
+        } else {
+            assert_eq!(mcr::parse_commands(line).unwrap().len(), 1, "{line:?}");
         }
     }
     // `DELAY : ` / `DELAY :  : ` (empty ms field) abort on int.Parse("").
@@ -854,8 +869,10 @@ fn fuzz78_separators_per_line() {
             Outcome::Skip,               // "WAIT FOR CURSOR : x" fields[0] mismatch
             Outcome::Skip,               // "WAIT FOR CURSOR :"
             Outcome::Ok(&["DELAY : 5"]), // "DELAY : 5 :" trailing " :" strip
-            Outcome::Err,                // "DELAY : 5 : :" -> int.Parse("5 :")
-            Outcome::Err,                // "DELAY : 5 :  :  " -> int.Parse(" ")
+            // Trailing blank displayed columns after the shown
+            // milliseconds load as the plain delay.
+            Outcome::Ok(&["DELAY : 5"]), // "DELAY : 5 : :"
+            Outcome::Ok(&["DELAY : 5"]), // "DELAY : 5 :  :  "
         ],
     );
 }
@@ -950,7 +967,8 @@ fn fuzz79_escapes_command_lines() {
 // ---------------------------------------------------------------------------
 
 /// Bare-keyword exact-match matrix and the `Substring(8)`/`Substring(10)`
-/// offset quirks: `LABEL`/`LABELX`/`LABELXX` (<8 chars) abort;
+/// offset quirks: bare `LABEL`/`COMMENT` load empty (blank-detail
+/// displayed rows), `LABELX`/`LABELXX` (<8 chars) abort;
 /// `LABELXXX` (len 9 -> Substring(8) = "X"... wait len 9 gives "XX"?) —
 /// pin this implementation's actual labels: `LABELXXX` -> empty, `LABELXXXX` ->
 /// "X", `LABEL: x`/`LABELLED`/`LABEL😀 : e` produce boundary-eaten
@@ -971,15 +989,15 @@ fn fuzz80_keywords_bare_and_offsets() {
             Err(_) => abort += 1,
         }
     }
-    // 36 lines produce >=1 command, 15 skip (unknown/bare-colon-suffix),
-    // 14 abort (LABEL/COMMENT Substring OOR + bare field keywords;
-    // the bare FIND IMAGE / IF IMAGE / RUN CSHARP name-only rows load).
-    assert_eq!((parse, skip, abort), (36, 15, 14));
+    // 41 lines produce >=1 command, 15 skip (unknown/bare-colon-suffix),
+    // 9 abort (LABEL/COMMENT offset forms + never-blank bare field
+    // keywords; blank-detail bare rows load at empty defaults).
+    assert_eq!((parse, skip, abort), (41, 15, 9));
 
     // Index map (0-based `ls`): lines 1-25 are the bare/suffix matrix,
     // 26-36 LABEL offsets, 37-46 COMMENT offsets, 47-53 delay-prefix
-    // forms, 54-65 bare field keywords (abort, except the three
-    // name-only displayed rows at 63-65, which load).
+    // forms, 54-65 bare field keywords (never-blank ones abort;
+    // blank-detail rows load).
     // Bare keywords with a colon/word suffix parse to nothing — the
     // bare match precedes the `" :"` strip. (Padding/case variants
     // at 1, 2, 5, 8, 13, 16, 24 parse; see the counts above.)
@@ -998,8 +1016,12 @@ fn fuzz80_keywords_bare_and_offsets() {
         to_lines(&mcr::parse_commands(&ls[12]).unwrap()),
         ["EXIT LOOP"]
     );
-    // LABEL Substring(8) offsets: len<8 aborts.
-    assert!(mcr::parse_commands(&ls[25]).is_err()); // "LABEL"
+    // LABEL offsets: bare "LABEL" is the blank-detail displayed
+    // row and loads empty; longer short forms still abort.
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[25]).unwrap()),
+        ["LABEL : "]
+    );
     assert!(mcr::parse_commands(&ls[26]).is_err()); // "LABELX"
     assert!(mcr::parse_commands(&ls[27]).is_err()); // "LABELXX"
                                                     // Boundary-eaten payloads — VERIFY against `Substring(8)` on the
@@ -1038,8 +1060,11 @@ fn fuzz80_keywords_bare_and_offsets() {
         to_lines(&mcr::parse_commands(&ls[35]).unwrap()),
         ["LABEL : : e"]
     );
-    // COMMENT Substring(10) offsets: len<10 aborts.
-    assert!(mcr::parse_commands(&ls[36]).is_err()); // "COMMENT"
+    // COMMENT offsets: bare "COMMENT" loads empty like LABEL.
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[36]).unwrap()),
+        ["COMMENT : "]
+    );
     assert!(mcr::parse_commands(&ls[37]).is_err()); // "COMMENTX"
     assert!(mcr::parse_commands(&ls[38]).is_err()); // "COMMENTXX"
     assert_eq!(
@@ -1099,13 +1124,12 @@ fn fuzz80_keywords_bare_and_offsets() {
         to_lines(&mcr::parse_commands(&ls[52]).unwrap()),
         ["GOTO : l"] // "-0 : GOTO : l"
     );
-    // Bare field keywords (i=53..64) all abort on missing array[n] —
-    // EXCEPT i=57 `"GOTO : "` whose trailing space survives the `" :"`
-    // strip and leaves an empty label field -> PARSES, and i=62..64
-    // (bare IF IMAGE / RUN CSHARP / FIND IMAGE), the name-only
-    // displayed rows, which load with empty payloads.
+    // Bare field keywords (i=53..64): never-blank ones abort on
+    // missing array[n]; blank-detail rows (GOTO/PLAY MACRO/TYPE
+    // TEXT, i=55/58/59) and name-only rows (i=62..64) load, as
+    // does i=57 `"GOTO : "` (empty label field).
     for i in 53..ls.len() {
-        if i == 57 || i >= 62 {
+        if matches!(i, 55 | 57 | 58 | 59) || i >= 62 {
             continue;
         }
         let line = &ls[i];
@@ -1127,8 +1151,9 @@ fn fuzz80_keywords_bare_and_offsets() {
 /// Rust SKIPS unknown lines where the specified `ReadCommandsFromFile` adds the
 /// factory's null to the list and later NREs — a documented divergence
 /// (mcr.rs:303-307 area). This fixture pins which lines the PORT treats
-/// as unknown-skip vs field-keyword abort: bare field keywords abort
-/// (missing `array[n]`), everything else — including `abortkey=Esc`
+/// as unknown-skip vs field-keyword abort: never-blank bare field
+/// keywords abort (missing `array[n]`), blank-detail bare rows
+/// load empty, everything else — including `abortkey=Esc`
 /// compiled-trailer lines, empty `fields[0]`, CJK keywords, embedded
 /// NUL and over-long tails that still parse — skips.
 #[test]
@@ -1136,30 +1161,30 @@ fn fuzz81_unknowns_per_line() {
     assert_line_outcomes(
         "81-fuzz-unknowns.mcr",
         &[
-            Outcome::Skip,  // NOTACOMMAND
-            Outcome::Skip,  // notacommand (case)
-            Outcome::Skip,  // abortkey=Esc compiled-EXE trailer
-            Outcome::Skip,  // FUTURE COMMAND : x
-            Outcome::Skip,  // OPENRECORDER v2
-            Outcome::Skip,  // DELAYX : 5 (prefix but not keyword)
-            Outcome::Skip,  // " : x" empty fields[0]
-            Outcome::Skip,  // " :"
-            Outcome::Skip,  // " : "
-            Outcome::Blank, // ""
-            Outcome::Err,   // bare DELAY
-            Outcome::Err,   // bare Mouse
-            Outcome::Err,   // bare Keyboard
-            Outcome::Err,   // bare TYPE TEXT
-            Outcome::Err,   // bare GOTO
-            Outcome::Skip,  // "ENDIF extra" — bare match needs exact
-            Outcome::Err,   // bare LABEL -> Substring(8) OOR
-            Outcome::Err,   // bare COMMENT -> Substring(10) OOR
-            Outcome::Skip,  // "WAIT FOR CURSOR extra"
-            Outcome::Skip,  // "PASTE extra"
-            Outcome::Skip,  // "0x1F600"
-            Outcome::Skip,  // "中文 : 命令"
-            Outcome::Skip,  // "NULL\0BYTE"
-            Outcome::Err,   // Mouse over-long tail -> int.Parse("here")
+            Outcome::Skip,                  // NOTACOMMAND
+            Outcome::Skip,                  // notacommand (case)
+            Outcome::Skip,                  // abortkey=Esc compiled-EXE trailer
+            Outcome::Skip,                  // FUTURE COMMAND : x
+            Outcome::Skip,                  // OPENRECORDER v2
+            Outcome::Skip,                  // DELAYX : 5 (prefix but not keyword)
+            Outcome::Skip,                  // " : x" empty fields[0]
+            Outcome::Skip,                  // " :"
+            Outcome::Skip,                  // " : "
+            Outcome::Blank,                 // ""
+            Outcome::Err,                   // bare DELAY
+            Outcome::Err,                   // bare Mouse
+            Outcome::Err,                   // bare Keyboard
+            Outcome::Ok(&["TYPE TEXT : "]), // bare TYPE TEXT loads empty
+            Outcome::Ok(&["GOTO : "]),      // bare GOTO loads empty
+            Outcome::Skip,                  // "ENDIF extra" — bare match needs exact
+            Outcome::Ok(&["LABEL : "]),     // bare LABEL loads empty
+            Outcome::Ok(&["COMMENT : "]),   // bare COMMENT loads empty
+            Outcome::Skip,                  // "WAIT FOR CURSOR extra"
+            Outcome::Skip,                  // "PASTE extra"
+            Outcome::Skip,                  // "0x1F600"
+            Outcome::Skip,                  // "中文 : 命令"
+            Outcome::Skip,                  // "NULL\0BYTE"
+            Outcome::Err,                   // Mouse over-long tail -> int.Parse("here")
         ],
     );
 }
