@@ -1821,6 +1821,22 @@ fn parse_move_window_canonical(fields: &[&str]) -> Result<SharedCommand, String>
 }
 
 impl CommandParser for MiscCommandParser {
+    fn bare_keywords(&self) -> &'static [&'static str] {
+        // Blank-detail displayed rows copied bare (see
+        // `bare_name_describe_copy_of_blank_detail_commands_loads`
+        // in command_parsers).
+        &[
+            "MESSAGE BOX",
+            "OPEN WEBSITE",
+            "OPEN URL",
+            "DELETE FILE",
+            "RASCONNECT",
+            "DIAL-UP/VPN",
+            "CLOSE WINDOW",
+            "SWITCH TO WINDOW",
+        ]
+    }
+
     fn field_keywords(&self) -> &'static [&'static str] {
         &[
             "MESSAGE BOX",
@@ -1844,6 +1860,31 @@ impl CommandParser for MiscCommandParser {
     }
 
     fn build(&self, matched: MatchedLine<'_>) -> Result<SharedCommand, String> {
+        if let MatchedLine::Bare { keyword } = matched {
+            return Ok(match keyword {
+                "MESSAGE BOX" => mcr::shared_command(MessageBoxCommand {
+                    message_text: String::new(),
+                }),
+                "OPEN WEBSITE" | "OPEN URL" => {
+                    mcr::shared_command(UrlCommand { url: String::new() })
+                }
+                "DELETE FILE" => mcr::shared_command(DeleteFileCommand {
+                    filename: String::new(),
+                }),
+                "RASCONNECT" | "DIAL-UP/VPN" => mcr::shared_command(RasCommand {
+                    connection_name: String::new(),
+                }),
+                "CLOSE WINDOW" => mcr::shared_command(CloseWindowCommand {
+                    window_caption: String::new(),
+                    treat_as_regex: false,
+                }),
+                "SWITCH TO WINDOW" => mcr::shared_command(SwitchToWindowCommand {
+                    window_caption: String::new(),
+                    treat_as_regex: false,
+                }),
+                _ => return Err(format!("no parser for bare `{keyword}`")),
+            });
+        }
         let MatchedLine::Fields { keyword, fields } = matched else {
             return Err("unexpected match shape".to_string());
         };
