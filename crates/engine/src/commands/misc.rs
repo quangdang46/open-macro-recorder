@@ -1551,19 +1551,37 @@ pub(crate) fn parse_color(s: &str) -> Result<u32, String> {
 /// field of exactly six hex digits is that displayed spelling
 /// (all-digit included: `123456` displayed is `0x123456`, and no
 /// valid canonical line is a sole colour field, so no decimal
-/// reading is intercepted). Anything else — a short decimal
-/// (`255`, a truncated canonical line), a longer all-digit field
-/// (a truncated decimal colour, ambiguous with hex), garbage —
-/// is not the displayed form and keeps its parse error. Colours
-/// past `0xRRGGBB` display wider and stay errors, matching
-/// [`parse_color`]'s hex cap.
+/// reading is intercepted). The other spellings [`parse_color`]
+/// takes in canonical position — a `0x`/`0X` prefix, or a hex
+/// letter digit at any width (`FF`, `00FF0000`) — load here too
+/// at the same colour: they are unambiguous, and dropping the
+/// flag tail off a line that loaded must not abort the macro.
+/// Anything else — a short decimal (`255`, a truncated
+/// canonical line), a longer all-digit field (a truncated
+/// decimal colour, ambiguous with hex), garbage — is not a
+/// colour-only form and keeps its parse error. Colours past
+/// `0xRRGGBB` stay errors, matching [`parse_color`]'s hex cap.
 pub(crate) fn parse_describe_hex_color(s: &str) -> Option<u32> {
     let t = s.trim_matches(is_dotnet_white);
     if t.len() == 6 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
-        u32::from_str_radix(t, 16).ok()
-    } else {
-        None
+        return u32::from_str_radix(t, 16).ok();
     }
+    let (digits, prefixed) = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        Some(rest) => (rest, true),
+        None => (t, false),
+    };
+    let unambiguous_hex = prefixed
+        || digits
+            .bytes()
+            .any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'));
+    if unambiguous_hex && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(v) = u32::from_str_radix(digits, 16) {
+            if v <= 0xFF_FFFF {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 /// Normalised form for comparing a hand-authored enum-name

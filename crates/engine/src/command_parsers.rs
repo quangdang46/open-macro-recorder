@@ -3296,6 +3296,106 @@ mod tests {
     }
 
     #[test]
+    fn sole_pixel_colour_accepts_every_dialog_hex_spelling() {
+        // The colour-only form (the displayed columns, or a
+        // hand-authored line naming just the colour) only
+        // recognised exactly six hex digits, while the same
+        // colour in canonical position loads in every dialog
+        // spelling: `FIND PIXEL : 0xFF0000 : 0`, `... : FF : 0`
+        // and `... : 00FF0000 : 0` all load, but dropping the
+        // flag aborted the whole macro load. A sole field has
+        // no valid canonical reading (the flag/coordinate tail
+        // is read unguarded), and a `0x` prefix or a hex letter
+        // makes the spelling unambiguous, so the sole form now
+        // takes the same spellings at the same colour, with
+        // the unshown fields at their defaults. All-digit
+        // sole fields keep the exactly-six displayed reading
+        // only — a shorter/longer one stays the truncated
+        // decimal error it was.
+        let cases = [
+            (
+                "FIND PIXEL : 0xFF0000",
+                "FIND PIXEL : 16711680 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            (
+                "FIND PIXEL : 0X0000ff",
+                "FIND PIXEL : 255 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            // Padded colour column, like the numeric fields.
+            (
+                "FIND PIXEL :  0xFF0000 ",
+                "FIND PIXEL : 16711680 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            // Short hex, as the dialog field takes it.
+            (
+                "FIND PIXEL : FF",
+                "FIND PIXEL : 255 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            (
+                "IF PIXEL FOUND : ff00",
+                "IF PIXEL FOUND : 65280 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            // Long zero-padded hex past the displayed width.
+            (
+                "IF PIXEL FOUND : 00FF0000",
+                "IF PIXEL FOUND : 16711680 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            (
+                "IF PIXEL FOUND : 0x123456",
+                "IF PIXEL FOUND : 1193046 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            (
+                "IF PIXEL COLOR : 0xFF0000",
+                "IF PIXEL COLOR EQUALS : 0 : 0 : 16711680 : 0",
+            ),
+            // Trailing blank detail columns after the colour.
+            (
+                "IF PIXEL COLOR : 0xFF0000 :  : ",
+                "IF PIXEL COLOR EQUALS : 0 : 0 : 16711680 : 0",
+            ),
+            (
+                "IF PIXEL COLOR : FF : ",
+                "IF PIXEL COLOR EQUALS : 0 : 0 : 255 : 0",
+            ),
+            // Canonical spellings keep their exact reading.
+            (
+                "FIND PIXEL : 0xFF0000 : 0",
+                "FIND PIXEL : 16711680 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+            (
+                "FIND PIXEL : 123456 : 0",
+                "FIND PIXEL : 123456 : 0 : 0 : 0 : 0 : 0 : 0",
+            ),
+        ];
+        for (line, canonical) in cases {
+            let commands =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
+            let reloaded = crate::mcr::parse_commands(canonical)
+                .unwrap_or_else(|e| panic!("reparse `{canonical}`: {e}"));
+            assert_eq!(reloaded[0].lock().unwrap().to_line(), canonical);
+        }
+        // Spellings the canonical colour field rejects stay
+        // errors in sole position too: past `0xRRGGBB`, `#`,
+        // a sign, a bare/garbage prefix, and all-digit fields
+        // off the displayed width.
+        for line in [
+            "FIND PIXEL : 0x1000000",
+            "FIND PIXEL : FFFFFFFF",
+            "FIND PIXEL : #FF0000",
+            "FIND PIXEL : -FF0000",
+            "FIND PIXEL : 0x",
+            "FIND PIXEL : 0xGGGGGG",
+            "FIND PIXEL : 255",
+            "IF PIXEL FOUND : 1234567",
+            "IF PIXEL COLOR : 0xFF0000 : garbage",
+        ] {
+            assert!(crate::mcr::parse_commands(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
     fn wait_describe_copy_with_separator_in_name_loads() {
         // WAIT FOR PROCESS shows only the process name and WAIT
         // FOR WINDOW shows the caption plus the mode. When the
