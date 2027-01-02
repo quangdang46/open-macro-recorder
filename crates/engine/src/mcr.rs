@@ -38,6 +38,9 @@
 //!   parsed, so `100 : NOT A REAL COMMAND` still yields `DelayCommand(100)`.
 //! * Bare keywords are matched against the whole line BEFORE the trailing
 //!   `" :"` strip and field split (so `ENDIF :` parses to null, not ENDIF).
+//!   A bare name padded with two or more blank columns (`ENDIF :  :  : `,
+//!   a copied displayed row) still loads as the bare command instead of
+//!   being silently dropped; a non-blank column matches nothing.
 //!   `LABEL`/`COMMENT` are `StartsWith` + `Substring(8)`/`Substring(10)`
 //!   prefix matches checked in the same pre-split phase — no separator is
 //!   required and a too-short line is a parse **error**, not null.
@@ -784,6 +787,26 @@ fn command_from_string(
                     None => Err(e),
                 },
             };
+        }
+    }
+    // A padded bare-command row (`ENDIF :  :  : ` — the name
+    // plus the blank detail columns a copied displayed row
+    // carries) matched no field keyword and was silently
+    // dropped, breaking the surrounding IF/REPEAT structure.
+    // Two or more blank columns load as the bare command; the
+    // single-separator quirk above (`ENDIF :`, `ENDIF : `)
+    // and any non-blank column still match nothing. Keywords
+    // that are also field/prefix commands never reach here:
+    // their canonical reading already returned above.
+    if fields.len() >= 3 && fields[1..].iter().all(|f| f.trim().is_empty()) {
+        for f in factories {
+            if let Some(&keyword) = f
+                .bare_keywords()
+                .iter()
+                .find(|&&keyword| keyword_matches(keyword_candidate, keyword))
+            {
+                return build_matched(&**f, MatchedLine::Bare { keyword }, ctx).map(Some);
+            }
         }
     }
     // No canonical keyword matched: a hand-authored separator

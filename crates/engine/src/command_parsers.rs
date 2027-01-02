@@ -4119,4 +4119,63 @@ mod tests {
             assert_eq!(reloaded[0].lock().unwrap().to_line(), canonical, "{line}");
         }
     }
+
+    #[test]
+    fn padded_bare_command_rows_load() {
+        // The bare-command sibling of
+        // `trailing_blank_displayed_columns_load`: a no-argument
+        // command shows only its name, so copying its displayed
+        // row (name plus three blank detail columns) into a
+        // `.mcr` pads it to `ENDIF :  :  : `. That row matched
+        // neither the bare switch (the separators are not
+        // padding) nor any field keyword, so it was silently
+        // dropped on load — for ELSE/ENDIF/ENDREPEAT that broke
+        // the surrounding IF/REPEAT structure, and a re-save
+        // baked the loss in. Two or more blank columns load as
+        // the bare command and re-save canonically.
+        let cases = [
+            ("BREAKPOINT :  :  : ", "BREAKPOINT"),
+            ("ENDIF :  :  : ", "ENDIF"),
+            ("END IF :  :  : ", "ENDIF"),
+            ("ELSE :  :  : ", "ELSE"),
+            ("ENDREPEAT :  :  : ", "ENDREPEAT"),
+            ("END REPEAT :  :  : ", "ENDREPEAT"),
+            ("EXIT LOOP :  :  : ", "EXIT LOOP"),
+            ("PAUSE PLAYBACK :  :  : ", "PAUSE PLAYBACK"),
+            ("PASTE :  :  : ", "PASTE"),
+            ("CLEAR CLIPBOARD :  :  : ", "CLEAR CLIPBOARD"),
+            ("WAIT FOR CURSOR :  :  : ", "WAIT FOR CURSOR"),
+            // Two blank columns, and the case/padding tolerance
+            // the bare keyword itself already has.
+            ("ENDIF :  : ", "ENDIF"),
+            (" endif :  :  : ", "ENDIF"),
+        ];
+        for (line, canonical) in cases {
+            let commands =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
+        }
+        // A padded ELSE/ENDIF inside a macro keeps the IF
+        // structure instead of dropping both rows.
+        let commands =
+            crate::mcr::parse_commands("IF MESSAGE : x\nELSE :  :  : \nENDIF :  :  : ").unwrap();
+        assert_eq!(commands.len(), 3);
+        // The pinned single-separator quirk is unchanged
+        // (`ENDIF :` / `ENDIF : ` is not an ENDIF), a non-blank
+        // column is not padding, and unknown names still skip.
+        for line in [
+            "ENDIF :",
+            "ENDIF : ",
+            "PASTE : ",
+            "ENDIF :  : x",
+            "ELSE : x : ",
+            "BOGUS :  :  : ",
+        ] {
+            assert!(
+                crate::mcr::parse_commands(line).unwrap().is_empty(),
+                "{line}"
+            );
+        }
+    }
 }
