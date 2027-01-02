@@ -508,9 +508,13 @@ fn scheduled_path_from_spelling_key(key: &str) -> PathBuf {
 /// string, oversize integer clamped to the `i32` bound so the
 /// backend's own range rule applies) load as the value they
 /// denote instead of failing the whole entry — an unparsed
-/// entry never runs. Ambiguous values (`3.5`, `"Mon"`) still
-/// fail the entry and are preserved verbatim, never defaulted
-/// into a schedule the user did not pick.
+/// entry never runs. So does a weekday name for `DayOfWeek`
+/// (`"Monday"`, `"MON"` — the name the dialog/describe line
+/// shows and the schtasks/cron forms emit; see
+/// [`weekday_name_day_of_week`]). Ambiguous values (`3.5`,
+/// `"Funday"`, `"T"`) still fail the entry and are preserved
+/// verbatim, never defaulted into a schedule the user did
+/// not pick.
 fn parse_scheduled_entry(entry: &serde_json::Value) -> Result<ScheduledMacro, serde_json::Error> {
     let Some(fields) = entry.as_object() else {
         return serde_json::from_value(entry.clone());
@@ -554,6 +558,16 @@ fn parse_scheduled_entry(entry: &serde_json::Value) -> Result<ScheduledMacro, se
             normalized.insert(canonical.to_string(), value);
         }
     }
+    // A weekday name denotes its stored value exactly; the
+    // lossy predicate already `.bak`-preserves the spelling
+    // the next save heals to the integer.
+    if let Some(day) = normalized
+        .get("DayOfWeek")
+        .and_then(|value| value.as_str())
+        .and_then(weekday_name_day_of_week)
+    {
+        normalized.insert("DayOfWeek".to_string(), serde_json::json!(day));
+    }
     for key in [
         "DayOfWeek",
         "DayOfMonth",
@@ -567,6 +581,32 @@ fn parse_scheduled_entry(entry: &serde_json::Value) -> Result<ScheduledMacro, se
         }
     }
     serde_json::from_value(serde_json::Value::Object(normalized))
+}
+
+/// The stored `DayOfWeek` (0=Sunday .. 6=Saturday) a weekday
+/// name denotes: the full English name the schedule dialog
+/// and describe line show, or the 3-letter form the
+/// schtasks/cron backends emit (`MON`..`SUN`), case- and
+/// padding-insensitive like the other hand-edited spellings.
+/// Anything else (`"T"` could be Tuesday or Thursday, an
+/// unknown name) is `None` and keeps the entry unparsed.
+fn weekday_name_day_of_week(text: &str) -> Option<i32> {
+    const NAMES: [(&str, &str); 7] = [
+        ("Sunday", "Sun"),
+        ("Monday", "Mon"),
+        ("Tuesday", "Tue"),
+        ("Wednesday", "Wed"),
+        ("Thursday", "Thu"),
+        ("Friday", "Fri"),
+        ("Saturday", "Sat"),
+    ];
+    let text = text.trim();
+    NAMES
+        .iter()
+        .position(|(full, short)| {
+            text.eq_ignore_ascii_case(full) || text.eq_ignore_ascii_case(short)
+        })
+        .map(|day| day as i32)
 }
 
 /// [`parse_scheduled_entry`]'s numeric coercion: `Some` only for
@@ -18457,7 +18497,7 @@ mod tests {
         fs::write(
             &path,
             r#"[{"File":"/tmp/a.mcr","Frequency":"Weekly","DayOfWeek":2},
-                {"File":"/tmp/b.mcr","Frequency":"Daily","DayOfWeek":"Mon"},
+                {"File":"/tmp/b.mcr","Frequency":"Daily","DayOfWeek":"Funday"},
                 {"File":"/tmp/c.mcr","Frequency":"Monthly","DayOfMonth":15}]"#,
         )
         .unwrap();
@@ -18472,7 +18512,7 @@ mod tests {
         assert!(disk.contains("/tmp/a.mcr"), "{disk}");
         assert!(disk.contains("/tmp/c.mcr"), "{disk}");
         assert!(
-            disk.contains("/tmp/b.mcr") && disk.contains("\"Mon\""),
+            disk.contains("/tmp/b.mcr") && disk.contains("\"Funday\""),
             "unparsed entry preserved verbatim on save: {disk}"
         );
         // And a reload of the saved file still yields the two valid ones.
@@ -18546,7 +18586,7 @@ mod tests {
         // schedule never ran and only sat in the store as an
         // unparsed row. A padded frequency likewise fell
         // through to Daily, firing more often than picked.
-        // Ambiguous values (`3.5`, `"Mon"`) stay unparsed.
+        // Ambiguous values (`3.5`, `"Funday"`) stay unparsed.
         let dir = tmpdir("numspell");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -18556,7 +18596,7 @@ mod tests {
             r#"[{"File":"/tmp/a.mcr","Frequency":" Weekly ","DayOfWeek":3.0,"DayOfMonth":"15","IntervalHours":2.0,"IntervalMinutes":"30"},
                 {"File":"/tmp/b.mcr","Frequency":"Monthly","DayOfMonth":3000000000},
                 {"File":"/tmp/c.mcr","Frequency":"Weekly","DayOfWeek":3.5},
-                {"File":"/tmp/d.mcr","Frequency":"Weekly","DayOfWeek":"Mon"}]"#,
+                {"File":"/tmp/d.mcr","Frequency":"Weekly","DayOfWeek":"Funday"}]"#,
         )
         .unwrap();
         let mut store = ScheduledMacros::at_path(path.clone());
@@ -18657,6 +18697,53 @@ mod tests {
         assert!(disk.contains(r#""Frequency":"OneTime""#), "{disk}");
         assert!(disk.contains(r#""Frequency":"Hourly""#), "{disk}");
         assert!(!disk.contains("One time"), "label spelling healed: {disk}");
+        assert_eq!(
+            fs::read(dir.join("scheduled.json.bak")).unwrap(),
+            original.as_bytes(),
+            "lossy spelling preserved as .bak"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weekday_name_day_of_week_loads_as_picked() {
+        // `DayOfWeek` is stored as 0=Sunday..6=Saturday, but the
+        // schedule dialog and the describe line show the weekday
+        // name ("Weekly on Wednesday"), and the schtasks/cron
+        // forms this app itself emits use the 3-letter names
+        // (MON, WED). A hand editor writing that name into the
+        // store (`"DayOfWeek":"Monday"`) failed the whole-entry
+        // parse, so the weekly schedule sat unparsed and never
+        // ran. Full and 3-letter English names denote exactly
+        // one stored value; they load as picked and heal to the
+        // integer on save, `.bak`-preserved. An unknown or
+        // ambiguous name (`"Funday"`, `"T"`) stays unparsed.
+        let dir = tmpdir("downame");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        let original = r#"[{"File":"/tmp/a.mcr","Frequency":"Weekly","DayOfWeek":"Monday"},
+                {"File":"/tmp/b.mcr","Frequency":"Weekly","DayOfWeek":"WED"},
+                {"File":"/tmp/c.mcr","Frequency":"Weekly","DayOfWeek":" sun "},
+                {"File":"/tmp/d.mcr","Frequency":"Weekly","DayOfWeek":"Saturday"},
+                {"File":"/tmp/e.mcr","Frequency":"Weekly","DayOfWeek":"Funday"},
+                {"File":"/tmp/f.mcr","Frequency":"Weekly","DayOfWeek":"T"},
+                {"File":"/tmp/g.mcr","Frequency":"Weekly","DayOfWeek":3}]"#;
+        fs::write(&path, original).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 5, "weekday names load");
+        assert_eq!(store.all[0].day_of_week, 1);
+        assert_eq!(store.all[1].day_of_week, 3);
+        assert_eq!(store.all[2].day_of_week, 0);
+        assert_eq!(store.all[3].day_of_week, 6);
+        assert_eq!(store.all[4].day_of_week, 3, "canonical integer unchanged");
+        assert_eq!(store.unparsed.len(), 2, "unknown/ambiguous kept verbatim");
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""DayOfWeek":1"#), "{disk}");
+        assert!(disk.contains(r#""DayOfWeek":0"#), "{disk}");
+        assert!(disk.contains(r#""DayOfWeek":"Funday""#), "{disk}");
         assert_eq!(
             fs::read(dir.join("scheduled.json.bak")).unwrap(),
             original.as_bytes(),
@@ -18965,7 +19052,7 @@ mod tests {
         assert!(disk.contains(r#""Entries":["#), "key spelling kept: {disk}");
         assert!(disk.contains(r#""File":"/tmp/c.mcr""#), "{disk}");
 
-        fs::write(&path, r#"{"File":"/tmp/d.mcr","DayOfWeek":"Mon"}"#).unwrap();
+        fs::write(&path, r#"{"File":"/tmp/d.mcr","DayOfWeek":"Funday"}"#).unwrap();
         let mut store = ScheduledMacros::at_path(path.clone());
         store.load();
         assert!(store.all.is_empty());
@@ -18973,7 +19060,7 @@ mod tests {
         store.save().unwrap();
         let disk = fs::read_to_string(&path).unwrap();
         assert!(
-            disk.contains("/tmp/d.mcr") && disk.contains(r#""Mon""#),
+            disk.contains("/tmp/d.mcr") && disk.contains(r#""Funday""#),
             "{disk}"
         );
 
