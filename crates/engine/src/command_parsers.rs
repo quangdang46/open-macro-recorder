@@ -397,11 +397,14 @@ fn hand_authored_coord_y<'a>(ys: &'a str, prefixes: &[char]) -> &'a str {
 /// `Offset X/Y`), and `<Event> : Wheel: <delta>` for wheel events.
 /// A hand-authored line copying those columns used to abort the
 /// whole load (`int.Parse` on the event name, after the blind
-/// `C`-prefix drop turned `Click` into `lick`). No canonical line
-/// can match: its X field is numeric or `R`/`C`-prefixed numeric,
-/// never an event name followed by an `X =` column. Returns `None`
-/// for anything else, leaving the canonical parse (and its errors)
-/// exactly as before.
+/// `C`-prefix drop turned `Click` into `lick`). An undefined
+/// event code displays as its decimal number, so its copied
+/// columns put that number in the X slot (`523 : X = 10 : Y =
+/// 20`) and aborted on the `X =` column read as Y. No canonical
+/// line can match either shape: its Y field is numeric or
+/// `R`/`C`-prefixed numeric, never an `X =` column. Returns
+/// `None` for anything else, leaving the canonical parse (and
+/// its errors) exactly as before.
 fn parse_mouse_describe_columns(fields: &[&str]) -> Option<Result<MouseCommand, String>> {
     const EVENTS: [&str; 11] = [
         "LeftButtonDown",
@@ -417,7 +420,8 @@ fn parse_mouse_describe_columns(fields: &[&str]) -> Option<Result<MouseCommand, 
         "RightClick",
     ];
     let event_name = fields.get(1)?.trim();
-    if !EVENTS.iter().any(|e| event_name.eq_ignore_ascii_case(e)) {
+    if !EVENTS.iter().any(|e| event_name.eq_ignore_ascii_case(e)) && parse_int(event_name).is_err()
+    {
         return None;
     }
     let detail = fields.get(2)?.trim();
@@ -1471,6 +1475,24 @@ mod tests {
                 "MOUSE : HorizontalWheel : HorizontalWheel: 120 : ",
                 "Mouse : 0 : 0 : HorizontalWheel : 120 : 0 : 0",
             ),
+            // An undefined event code displays as its number
+            // (`MouseEventCodes::Other` renders decimal, like
+            // `Enum.ToString`), so the copied columns put that
+            // number in the X slot: `MOUSE | 523 | X = 10 |
+            // Y = 20`. That aborted the whole load on the
+            // `X =` column read as Y, even though the canonical
+            // line it came from (`Mouse : 10 : 20 : 523 …`)
+            // loads fine. No valid canonical line can match —
+            // its Y field is never an `X =` column — so the
+            // numeric event loads and re-saves canonically.
+            (
+                "MOUSE : 523 : X = 10 : Y = 20",
+                "Mouse : 10 : 20 : 523 : 0 : 0 : 0",
+            ),
+            (
+                "MOUSE : -3 : Rel X = -5 : Rel Y = 7 : ",
+                "Mouse : R-5 : R7 : -3 : 0 : 0 : 0",
+            ),
             ("KEYBOARD : KeyDown : \"A\"", "Keyboard : A : KeyDown"),
             (
                 "KEYBOARD : KeyUp : \"Enter\" : ",
@@ -1484,6 +1506,16 @@ mod tests {
             assert_eq!(commands.len(), 1, "{line}");
             assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
         }
+        // A numeric event with malformed coordinate columns
+        // still aborts, and a plain canonical line whose X
+        // happens to be an event-code number keeps its
+        // positional reading.
+        assert!(crate::mcr::parse_commands("MOUSE : 523 : X = wide : Y = 20").is_err());
+        let commands = crate::mcr::parse_commands("Mouse : 523 : 10 : 20").unwrap();
+        assert_eq!(
+            commands[0].lock().unwrap().to_line(),
+            "Mouse : 523 : 10 : 20 : 0 : 0 : 0"
+        );
     }
 
     #[test]
