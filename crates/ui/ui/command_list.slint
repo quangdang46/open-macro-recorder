@@ -194,6 +194,10 @@ export component CommandList inherits Rectangle {
     // ToolStripManager ends keyboard menu mode on a click outside the
     // menu strip, so the parent clears `menu-kb` here.
     callback pointer-down();
+    // Wheel over the list client area — intervening mouse input
+    // for the parent's bare-Alt menu-mode toggle, like
+    // `pointer-down` but without ending keyboard menu mode.
+    callback pointer-wheel();
 
     // ---- metrics ------
     private property <length> row-h: 17px;      // WinForms item height (16px image + 1px gridline, measured)
@@ -633,6 +637,12 @@ export component CommandList inherits Rectangle {
         width: root.list-w;
         height: root.view-h;
 
+        // Report the wheel, then reject it so it falls through to
+        // the Flickable below and scrolls exactly as before.
+        scroll-event(event) => {
+            root.pointer-wheel();
+            reject
+        }
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 root.pointer-down();
