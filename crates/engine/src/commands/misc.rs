@@ -1879,15 +1879,20 @@ impl CommandParser for MiscCommandParser {
                 // run-as-administrator off; arguments ending in
                 // `" :"` merge their colon into the flag field
                 // (`... : args : : 1` splits to `args`, `: 1`).
-                // Past the canonical length, when the positional
-                // flag field is not flag-like and the LAST field
-                // is, anchor the flag there and re-join the
-                // arguments between, returning a merged colon to
-                // the arguments. Canonical lines and extra
-                // trailing fields after a positional flag parse
-                // exactly as before; an arguments segment that
-                // itself looks like the flag resolves
-                // positionally, as with the clipboard anchoring.
+                // Past the canonical length, when the LAST field
+                // is flag-like (or a colon-merged flag), anchor
+                // the flag there and re-join the arguments
+                // between, returning a merged colon to the
+                // arguments — even when an arguments segment in
+                // the positional flag slot itself looks like the
+                // flag (`--count : 1 : --verbose : 0` is the
+                // writer's own line for those arguments with the
+                // flag off, and reading the segment as the flag
+                // truncated the arguments and flipped
+                // run-as-administrator on). Extra trailing fields
+                // after a positional flag still parse as before
+                // when none of them anchors a flag at the end
+                // (`args : 1 : extra`, `a : 1 : b`).
                 //
                 // The command list shows only the filename and
                 // arguments — the flag is not a displayed column
@@ -1921,11 +1926,7 @@ impl CommandParser for MiscCommandParser {
                     (fields[2..].join(" : "), false)
                 } else if fields.len() == 4 && colon_flag(last).is_some() {
                     (format!("{} :", fields[2]), colon_flag(last).unwrap())
-                } else if fields.len() > 4
-                    && !flag_like(fields[3])
-                    && colon_flag(fields[3]).is_none()
-                    && (flag_like(last) || colon_flag(last).is_some())
-                {
+                } else if fields.len() > 4 && (flag_like(last) || colon_flag(last).is_some()) {
                     let mut arguments = fields[2..fields.len() - 1].join(" : ");
                     if colon_flag(last).is_some() {
                         arguments.push_str(" :");

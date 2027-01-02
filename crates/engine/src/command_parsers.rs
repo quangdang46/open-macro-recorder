@@ -3067,7 +3067,9 @@ mod tests {
         // fixture corpus pins them in the flag slot — a
         // flag-attempt spelling (`yes`, `2`, `00`). An
         // arguments segment that itself looks like the flag
-        // likewise resolves positionally.
+        // resolves positionally only when no real flag anchors
+        // the end of the line; behind an anchored flag it is
+        // arguments text, as the writer emits it.
         let cases = [
             // Separator-bearing arguments, 1-2 separators.
             (
@@ -3119,7 +3121,11 @@ mod tests {
                 "OPEN FILE : tool.exe : args : 00",
                 "OPEN FILE : tool.exe : args : 0",
             ),
-            // A flag-like arguments segment resolves positionally.
+            // A flag-like arguments segment resolves positionally
+            // only when no flag anchors the end of the line: with
+            // no trailing flag there is no canonical tail, so the
+            // segment is indistinguishable from the flag itself
+            // (plus ignored extra fields).
             (
                 "OPEN FILE : tool.exe : a : 1",
                 "OPEN FILE : tool.exe : a : 1",
@@ -3127,6 +3133,34 @@ mod tests {
             (
                 "OPEN FILE : tool.exe : a : 1 : b",
                 "OPEN FILE : tool.exe : a : 1",
+            ),
+            // But the writer emits separator-bearing arguments
+            // raw ahead of the real flag, so a flag-like segment
+            // inside them (`--count : 1 : --verbose`, or arguments
+            // ending in ` : 1`) sits in the positional flag slot
+            // of a canonical line whose flag anchors the last
+            // field. That line must reload as written instead of
+            // truncating the arguments at the segment and
+            // flipping run-as-administrator to the segment.
+            (
+                "OPEN FILE : tool.exe : --count : 1 : --verbose : 0",
+                "OPEN FILE : tool.exe : --count : 1 : --verbose : 0",
+            ),
+            (
+                "OPEN FILE : tool.exe : a : 1 : 0",
+                "OPEN FILE : tool.exe : a : 1 : 0",
+            ),
+            (
+                "OPEN FILE : tool.exe : a : 0 : b : 1",
+                "OPEN FILE : tool.exe : a : 0 : b : 1",
+            ),
+            (
+                "OPEN FILE : tool.exe : a : 1 : : 1",
+                "OPEN FILE : tool.exe : a : 1 : : 1",
+            ),
+            (
+                "OPEN FILE : tool.exe :  : 1 : b : 0",
+                "OPEN FILE : tool.exe :  : 1 : b : 0",
             ),
         ];
         for (line, canonical) in cases {
