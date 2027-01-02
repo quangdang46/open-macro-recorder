@@ -786,6 +786,32 @@ impl CommandParser for InputParser {
 // REPEAT + WAIT family (commands_wait)
 // ---------------------------------------------------------------------------
 
+/// The canonical WAIT FOR USER key field: the stored VK number,
+/// or the key name every surface shows (`Q`, `F9`, `PageUp`,
+/// `none`, `KeyCode65`) — the same name grammar the settings
+/// store accepts for its `*Key` fields. The number is tried
+/// first, so a numeric field keeps its exact reading (`5` is
+/// VK 5, not the D5 digit key the name lookup would give).
+/// `None` for an unknown name, which keeps the caller's
+/// existing error / both-defaults behaviour.
+fn wait_for_user_key(field: &str) -> Option<i32> {
+    parse_int(field)
+        .ok()
+        .or_else(|| crate::settings_store::hotkey_key_from_name(field))
+}
+
+/// The canonical WAIT FOR USER modifiers field: the stored
+/// bitmask, or the modifier names the chord label shows
+/// (`Ctrl`, `Shift+Ctrl`, `none`) — the shared settings/compile
+/// grammar, so an unknown or contradictory name (`Ctrl+Banana`,
+/// `None+Ctrl`) is `None` rather than a partial chord. The
+/// number is tried first, stray bits included, as before.
+fn wait_for_user_modifiers(field: &str) -> Option<i32> {
+    parse_int(field)
+        .ok()
+        .or_else(|| crate::settings_store::hotkey_modifiers_from_name(field))
+}
+
 /// The `describe()` detail columns of a WAIT FOR USER command, as
 /// shown in the command list: `<chord> : <ms>`, where the chord is
 /// `any` or a `Shift+Ctrl+Alt+Windows+<key>` spelling. A
@@ -808,6 +834,16 @@ fn parse_wait_for_user_describe_columns(
     }
     let chord = fields[1].trim();
     if parse_int(chord).is_ok() {
+        return None;
+    }
+    // A modifier-name second field is a truncated canonical
+    // line (`WAIT FOR USER : Q : Ctrl`, timeout missing), not
+    // describe columns with a garbage timeout: the describe
+    // timeout is numeric, so leave it to the canonical parse
+    // like its numeric twin (`120 : 4`).
+    if parse_int(fields[2]).is_err()
+        && crate::settings_store::hotkey_modifiers_from_name(fields[2]).is_some()
+    {
         return None;
     }
     let mut c = WaitForUserCommand::new();
@@ -1025,16 +1061,26 @@ impl CommandParser for WaitParser {
                         // or missing fields keep BOTH defaults (the
                         // hand-edited-line leniency), never a mix.
                         if let (Some(key), Some(mods)) = (
-                            fields.get(1).and_then(|f| parse_int(f).ok()),
-                            fields.get(2).and_then(|f| parse_int(f).ok()),
+                            fields.get(1).and_then(|f| wait_for_user_key(f)),
+                            fields.get(2).and_then(|f| wait_for_user_modifiers(f)),
                         ) {
                             c.key = key;
                             c.modifiers = HotkeyModifiers(mods);
                         }
                     } else {
                         c.wait_for_anything = false;
-                        c.key = parse_int(field(&fields, 1)?)?;
-                        c.modifiers = HotkeyModifiers(parse_int(field(&fields, 2)?)?);
+                        // Either half may carry its displayed name
+                        // instead of the stored number (see
+                        // `wait_for_user_key`); an unknown name
+                        // keeps the numeric field's parse error.
+                        let key_field = field(&fields, 1)?;
+                        c.key = wait_for_user_key(key_field)
+                            .ok_or_else(|| format!("int.Parse(`{key_field}`)"))?;
+                        let mods_field = field(&fields, 2)?;
+                        c.modifiers = HotkeyModifiers(
+                            wait_for_user_modifiers(mods_field)
+                                .ok_or_else(|| format!("int.Parse(`{mods_field}`)"))?,
+                        );
                     }
                     mcr::shared_command(c)
                 }
@@ -2802,6 +2848,94 @@ mod tests {
             "WAIT FOR USER : 120 : 4 : 0 : 5000"
         );
         assert!(crate::mcr::parse_commands("WAIT FOR USER : garbage : 4 : 0 : 5000").is_err());
+    }
+
+    #[test]
+    fn wait_for_user_canonical_key_and_modifier_names_load() {
+        // The canonical line stores the resume chord as two
+        // numbers (`WAIT FOR USER : 81 : 2 : 0 : 5000`), but
+        // every surface the user sees names both halves — the
+        // command list shows `Ctrl+Q`, the Keyboard command
+        // takes the key name, and the settings store and the
+        // compile CLI take modifier names — so a hand-authored
+        // canonical line naming either half aborted the whole
+        // load on `int.Parse`, and in wait-for-any-input mode
+        // the named dormant chord silently reset to the
+        // X + Alt+Ctrl default. Name spellings load as the
+        // numbers they denote and re-save canonically; numeric
+        // fields keep their exact reading (`5` is VK 5, not
+        // the D5 digit key), and unknown or contradictory
+        // names keep the existing error / both-defaults
+        // behaviour.
+        let round_trip = |line: &str| -> String {
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(cmds.len(), 1, "`{line}`");
+            let line = cmds[0].lock().unwrap().to_line();
+            line
+        };
+        for (line, expected) in [
+            (
+                "WAIT FOR USER : Q : Ctrl : 0 : 5000",
+                "WAIT FOR USER : 81 : 2 : 0 : 5000",
+            ),
+            (
+                "WAIT FOR USER : F9 : Shift+Ctrl : 0 : 100",
+                "WAIT FOR USER : 120 : 6 : 0 : 100",
+            ),
+            (
+                "WAIT FOR USER : PageUp : none : 0 : 0",
+                "WAIT FOR USER : 33 : 0 : 0 : 0",
+            ),
+            (
+                "WAIT FOR USER : none : Alt : 0 : 250",
+                "WAIT FOR USER : 0 : 1 : 0 : 250",
+            ),
+            (
+                "WAIT FOR USER : KeyCode65 : control : 0 : 0",
+                "WAIT FOR USER : 65 : 2 : 0 : 0",
+            ),
+            (
+                "WAIT FOR USER :  q  :  ctrl+alt  : 0 : 5000",
+                "WAIT FOR USER : 81 : 3 : 0 : 5000",
+            ),
+            // The dormant chord in wait-for-any-input mode.
+            (
+                "WAIT FOR USER : F9 : Shift : 1 : 5000",
+                "WAIT FOR USER : 120 : 4 : 1 : 5000",
+            ),
+            // Garbage in either dormant field keeps BOTH defaults.
+            (
+                "WAIT FOR USER : F9 : Banana : 1 : 5000",
+                "WAIT FOR USER : 88 : 3 : 1 : 5000",
+            ),
+            (
+                "WAIT FOR USER : Banana : Ctrl : 1 : 5000",
+                "WAIT FOR USER : 88 : 3 : 1 : 5000",
+            ),
+            // Numeric fields are untouched, stray bits included.
+            (
+                "WAIT FOR USER : 5 : 999 : 0 : 0",
+                "WAIT FOR USER : 5 : 999 : 0 : 0",
+            ),
+            // Truncated canonical forms load like their numeric
+            // twins instead of being read as describe columns
+            // with a garbage timeout.
+            (
+                "WAIT FOR USER : Q : Ctrl : 0",
+                "WAIT FOR USER : 81 : 2 : 0 : 0",
+            ),
+            ("WAIT FOR USER : Q : Ctrl", "WAIT FOR USER : 81 : 2 : 0 : 0"),
+        ] {
+            assert_eq!(round_trip(line), expected, "`{line}`");
+        }
+        for line in [
+            "WAIT FOR USER : Banana : Ctrl : 0 : 5000",
+            "WAIT FOR USER : Q : Ctrl+Banana : 0 : 5000",
+            "WAIT FOR USER : Q : None+Ctrl : 0 : 5000",
+        ] {
+            assert!(crate::mcr::parse_commands(line).is_err(), "`{line}`");
+        }
     }
 
     #[test]
