@@ -1648,6 +1648,54 @@ pub(crate) fn flag_field(fields: &[&str], i: usize) -> bool {
     fields.get(i).and_then(|s| flag_value(s)).unwrap_or(false)
 }
 
+/// The fields of a copied displayed row without its trailing
+/// blank detail columns: the command list always shows the name
+/// plus three detail columns, padding a short `describe()` with
+/// blanks, so a command showing one detail column copies with
+/// two trailing blank fields and one showing two detail columns
+/// with one. Exactly `blanks` trailing blank fields are dropped
+/// (never more, so shown text ending in the separator or in
+/// blank segments of its own survives), and only from a row of
+/// at least the four displayed columns; anything else is
+/// returned unchanged for the caller's existing reading.
+pub(crate) fn without_trailing_blank_columns<'a>(
+    fields: &'a [&'a str],
+    blanks: usize,
+) -> &'a [&'a str] {
+    if fields.len() >= 4
+        && fields[fields.len() - blanks..]
+            .iter()
+            .all(|f| f.trim().is_empty())
+    {
+        &fields[..fields.len() - blanks]
+    } else {
+        fields
+    }
+}
+
+/// The text of a single escaped-text-field command (`TYPE TEXT`,
+/// `MESSAGE BOX`, `IF MESSAGE`): the tail re-joined and
+/// unescaped, minus the copied row's two trailing blank detail
+/// columns (see [`without_trailing_blank_columns`]), which the
+/// re-join otherwise absorbed into the text. The canonical
+/// writer escapes the separator, so a raw trailing blank-column
+/// shape is never its output for the shown text — unless the
+/// whole tail already is the writer's exact encoding of the
+/// text it unescapes to (an overlapping-separator encoding can
+/// end in literal blank segments), in which case the canonical
+/// reading stands.
+pub(crate) fn escaped_text_field(fields: &[&str]) -> Result<String, String> {
+    field(fields, 1)?;
+    let stripped = without_trailing_blank_columns(fields, 2);
+    if stripped.len() < fields.len() {
+        let tail = fields[1..].join(" : ");
+        if escape_text_last_field(&crate::unescape_text(&tail)) != tail {
+            return Ok(crate::unescape_text(&stripped[1..].join(" : ")));
+        }
+    }
+    Ok(crate::unescape_text(&fields[1..].join(" : ")))
+}
+
 /// Caption/name field 1 + regex flag field 2 (CLOSE/SWITCH/MOVE
 /// WINDOW, IF WINDOW EXISTS/IN FOCUS, IF PROCESS EXISTS). A
 /// caption ending in `" :"` with the regex flag on has no
@@ -1664,6 +1712,23 @@ pub(crate) fn caption_and_regex_flag(
     fields: &[&str],
     flag_required: bool,
 ) -> Result<(String, bool), String> {
+    // A copied displayed row carries its two trailing blank
+    // detail columns after the caption (the regex flag is not
+    // shown); drop exactly those before the readings below,
+    // which otherwise re-joined them into the caption. Only
+    // when no flag-like field remains after the caption: a
+    // canonical line's flag (or a flag-like caption segment)
+    // keeps its existing positional/anchored reading, blank
+    // columns after a real flag included.
+    let stripped = without_trailing_blank_columns(fields, 2);
+    if stripped.len() < fields.len()
+        && stripped[2..]
+            .iter()
+            .all(|f| flag_value(f).is_none() && colon_flag_value(f).is_none())
+    {
+        field(stripped, 1)?;
+        return Ok((mcr::unescape_title(&stripped[1..].join(" : ")), false));
+    }
     // The command list shows these commands as the caption/name
     // alone — the regex flag is not a displayed column. When
     // the caption itself contains `" : "`, copying the
@@ -1903,17 +1968,15 @@ impl CommandParser for MiscCommandParser {
             return Err("unexpected match shape".to_string());
         };
         Ok(match keyword {
-            // Single-text-field: re-join the tail (like TYPE TEXT)
-            // so authored text containing the raw " : " separator
-            // is shown in full instead of truncating at
-            // `fields[1]`; the escaped canonical form is a single
-            // field and parses exactly as before.
-            "MESSAGE BOX" => {
-                field(&fields, 1)?;
-                mcr::shared_command(MessageBoxCommand {
-                    message_text: crate::unescape_text(&fields[1..].join(" : ")),
-                })
-            }
+            // Single escaped text field (see
+            // `escaped_text_field`): re-join the tail so
+            // authored text containing the raw `" : "`
+            // separator is shown in full instead of truncating
+            // at `fields[1]`, minus a copied row's trailing
+            // blank detail columns.
+            "MESSAGE BOX" => mcr::shared_command(MessageBoxCommand {
+                message_text: escaped_text_field(&fields)?,
+            }),
             // Single raw text field: re-join the tail (like
             // MESSAGE BOX above) so a value containing the raw
             // `" : "` separator is not truncated at `fields[1]`
@@ -1969,6 +2032,15 @@ impl CommandParser for MiscCommandParser {
                 // reading: there it is indistinguishable from
                 // an arguments segment, and hand-authored lines
                 // carry it as the flag.
+                // The displayed row shows filename and
+                // arguments, so a copy carries one trailing
+                // blank detail column where the canonical line
+                // carries the flag; drop exactly that blank
+                // (a blank flag slot reads admin-off either
+                // way, and a blank after a real flag is an
+                // ignored extra field), instead of re-joining
+                // it into the arguments below.
+                let fields = without_trailing_blank_columns(&fields, 1);
                 let flag_like = |f: &str| flag_value(f).is_some();
                 let colon_flag = colon_flag_value;
                 let last = fields[fields.len() - 1];
@@ -1999,7 +2071,7 @@ impl CommandParser for MiscCommandParser {
                     )
                 };
                 mcr::shared_command(FileOpenCommand {
-                    filename: field(&fields, 1)?.to_string(),
+                    filename: field(fields, 1)?.to_string(),
                     arguments,
                     run_as_administrator,
                 })
@@ -2185,11 +2257,13 @@ impl CommandParser for MiscCommandParser {
             // was silently cut at the first separator on load.
             "RUN CSHARP" => {
                 // Bare-name displayed row copied into a `.mcr`,
-                // like FIND IMAGE above: load with empty code
-                // (not the dialog's template default, which
-                // would run on playback) instead of aborting
-                // the whole load.
-                if fields.len() == 1 {
+                // with or without its trailing blank detail
+                // columns, like FIND IMAGE above: load with
+                // empty code (not the dialog's template
+                // default, which would run on playback) instead
+                // of aborting the whole load or absorbing the
+                // blank columns into the code.
+                if fields.len() == 1 || fields[1..].iter().all(|f| f.trim().is_empty()) {
                     return Ok(mcr::shared_command(RunCSharpCommand {
                         csharp_code: String::new(),
                     }));

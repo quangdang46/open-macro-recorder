@@ -18,8 +18,9 @@ use crate::commands::input::{
     PasteCommand, SetClipboardCommand, TypeDateCommand, TypeEnvironmentCommand, TypeTextCommand,
 };
 use crate::commands::misc::{
-    self, caption_and_regex_flag, colon_flag_value, field, flag_field, flag_value, parse_color,
-    parse_describe_hex_color, parse_int, parse_int64_saturating,
+    self, caption_and_regex_flag, colon_flag_value, escaped_text_field, field, flag_field,
+    flag_value, parse_color, parse_describe_hex_color, parse_int, parse_int64_saturating,
+    without_trailing_blank_columns,
 };
 use crate::commands_if::{
     IfClipboardCommand, IfCurIterCommand, IfFileExistsCommand, IfImageCommand, IfMessageCommand,
@@ -146,9 +147,14 @@ fn wait_anchored_tail_valid(fields: &[&str]) -> bool {
 /// fixture-pinned unknown mode with a well-formed ms/flag
 /// tail, and a tail with a single garbage slot — keeps its
 /// existing reading, so no loadable canonical line is
-/// re-read.
+/// re-read. A mode word in the mode slot likewise keeps the
+/// canonical reading however blank or garbage the timeout/
+/// flag slots after it are: those slots read at their
+/// defaults in the guarded tail, while re-joining them into
+/// the name flipped a disappear wait to appear against a
+/// name carrying the whole tail.
 fn wait_process_describe_copy(fields: &[&str]) -> Option<String> {
-    if fields.len() < 3 {
+    if fields.len() < 3 || wait_mode_like(fields[2]) {
         return None;
     }
     let invalid = wait_tail_slots_invalid(fields);
@@ -689,16 +695,16 @@ impl CommandParser for InputParser {
                         })
                     }
                 }
-                // `TYPE TEXT : <escaped>` is a single-text-field
-                // command: re-join the tail like TYPE DATE below, so
-                // authored text containing the raw `" : "` separator
-                // (hand-edited/pasted macro text, where the escaped
-                // `" :: "` form was not used) is typed in full
-                // instead of truncating at `fields[1]`. The escaped
-                // canonical form is a single field and parses
-                // exactly as before.
+                // `TYPE TEXT : <escaped>` is a single escaped
+                // text field (see `escaped_text_field`): re-join
+                // the tail so authored text containing the raw
+                // `" : "` separator (hand-edited/pasted macro
+                // text, where the escaped `" :: "` form was not
+                // used) is typed in full instead of truncating
+                // at `fields[1]`, minus a copied row's trailing
+                // blank detail columns.
                 "TYPE TEXT" => mcr::shared_command(TypeTextCommand {
-                    text: crate::unescape_text(&joined_tail(&fields)?),
+                    text: escaped_text_field(&fields)?,
                 }),
                 // `TYPE DATE : <format>` / `TYPE ENVIRONMENT : <name>`
                 // are single-text-field commands whose `to_line` emits
@@ -741,6 +747,26 @@ impl CommandParser for InputParser {
                     // lines (flag-like positional field, prompt
                     // separators included) parse exactly as
                     // before.
+                    // A copied displayed row carries two
+                    // trailing blank detail columns after the
+                    // shown text; drop exactly those when no
+                    // flag-like field remains after the text,
+                    // instead of absorbing them into it. A
+                    // canonical line's flag — and a prompt
+                    // itself ending in blank columns behind
+                    // that flag — keeps its existing reading.
+                    let fields = {
+                        let stripped = without_trailing_blank_columns(&fields, 2);
+                        if stripped.len() < fields.len()
+                            && stripped[2..]
+                                .iter()
+                                .all(|f| flag_value(f).is_none() && colon_flag_value(f).is_none())
+                        {
+                            stripped
+                        } else {
+                            &fields[..]
+                        }
+                    };
                     let flag_like = |f: &str| flag_value(f).is_some();
                     let colon_flag = colon_flag_value;
                     let (text, flag, prompt) = if fields.len() > 2 && !flag_like(fields[2]) {
@@ -763,8 +789,8 @@ impl CommandParser for InputParser {
                         }
                     } else {
                         (
-                            field(&fields, 1)?.to_string(),
-                            flag_field(&fields, 2),
+                            field(fields, 1)?.to_string(),
+                            flag_field(fields, 2),
                             // The prompt text is the last field and
                             // is emitted raw, so re-join its tail:
                             // a prompt containing `" : "` was
@@ -1093,10 +1119,19 @@ impl CommandParser for WaitParser {
                     mcr::shared_command(c)
                 }
                 "WAIT FOR" | "WAIT FOR WINDOW" => {
+                    // The displayed row shows caption and mode,
+                    // so a copy carries one trailing blank
+                    // detail column where the canonical line
+                    // carries the timeout/flag tail; drop
+                    // exactly that blank (a blank tail field
+                    // reads at its default either way) so a
+                    // separator-bearing caption still reaches
+                    // the displayed-copy reading below.
+                    let fields = without_trailing_blank_columns(&fields, 1);
                     // Displayed caption+mode copy with a
                     // separator in the caption (see
                     // `wait_window_describe_copy`).
-                    if let Some((window_caption, exists)) = wait_window_describe_copy(&fields) {
+                    if let Some((window_caption, exists)) = wait_window_describe_copy(fields) {
                         return Ok(mcr::shared_command(WaitForWindowCommand {
                             window_caption,
                             exists,
@@ -1104,7 +1139,7 @@ impl CommandParser for WaitParser {
                             treat_as_regex: false,
                         }));
                     }
-                    let (window_caption, exists, ms, regex) = wait_tail(&fields, 2)?;
+                    let (window_caption, exists, ms, regex) = wait_tail(fields, 2)?;
                     mcr::shared_command(WaitForWindowCommand {
                         window_caption,
                         exists,
@@ -1113,6 +1148,23 @@ impl CommandParser for WaitParser {
                     })
                 }
                 "WAIT FOR PROCESS" => {
+                    // A copied displayed row carries two
+                    // trailing blank detail columns after the
+                    // shown name; drop exactly those unless the
+                    // field after the name is a mode word — a
+                    // canonical tail (a disappear wait with a
+                    // blank timeout/flag included) keeps its
+                    // existing reading.
+                    let fields = {
+                        let stripped = without_trailing_blank_columns(&fields, 2);
+                        if stripped.len() < fields.len()
+                            && fields.get(2).is_none_or(|f| !wait_mode_like(f))
+                        {
+                            stripped
+                        } else {
+                            &fields[..]
+                        }
+                    };
                     // The displayed detail column is the process
                     // name alone (`WAIT FOR PROCESS | notepad`);
                     // copied into a `.mcr` it aborted on the
@@ -1138,7 +1190,7 @@ impl CommandParser for WaitParser {
                     }
                     // The same displayed name carrying `" : "`
                     // itself (see `wait_process_describe_copy`).
-                    if let Some(process_name) = wait_process_describe_copy(&fields) {
+                    if let Some(process_name) = wait_process_describe_copy(fields) {
                         return Ok(mcr::shared_command(WaitForProcessCommand {
                             process_name,
                             exists: true,
@@ -1146,7 +1198,7 @@ impl CommandParser for WaitParser {
                             treat_as_regex: false,
                         }));
                     }
-                    let (process_name, exists, ms, regex) = wait_tail(&fields, 2)?;
+                    let (process_name, exists, ms, regex) = wait_tail(fields, 2)?;
                     mcr::shared_command(WaitForProcessCommand {
                         process_name,
                         exists,
@@ -1292,13 +1344,14 @@ impl CommandParser for IfParser {
         }
         let (keyword, fields) = fields(matched)?;
         Ok(match keyword {
-            // Single-text-field like TYPE TEXT: re-join the tail so
-            // authored text containing the raw " : " separator is
-            // shown in full instead of truncating at `fields[1]`.
-            // The escaped canonical form is a single field and
-            // parses exactly as before.
+            // Single escaped text field like TYPE TEXT (see
+            // `escaped_text_field`): re-join the tail so
+            // authored text containing the raw " : " separator
+            // is shown in full instead of truncating at
+            // `fields[1]`, minus a copied row's trailing blank
+            // detail columns.
             "IF MESSAGE" => mcr::shared_command(IfMessageCommand {
-                message_text: crate::unescape_text(&joined_tail(&fields)?),
+                message_text: escaped_text_field(&fields)?,
             }),
             // Single raw text field: re-join the tail so a
             // filename containing `" : "` is checked in full
@@ -1336,6 +1389,25 @@ impl CommandParser for IfParser {
                 // With no tail-like pair anywhere and a non-flag
                 // positional field, the whole tail is the
                 // compared text at the defaults.
+                // A copied displayed row carries two trailing
+                // blank detail columns after the shown text;
+                // drop exactly those when no flag-like field
+                // remains after the text, instead of absorbing
+                // them into it. A canonical line's
+                // notEquals/compareType tail keeps its existing
+                // reading.
+                let fields = {
+                    let stripped = without_trailing_blank_columns(&fields, 2);
+                    if stripped.len() < fields.len()
+                        && stripped[2..]
+                            .iter()
+                            .all(|f| flag_value(f).is_none() && colon_flag_value(f).is_none())
+                    {
+                        stripped
+                    } else {
+                        &fields[..]
+                    }
+                };
                 let flag_like = |f: &str| flag_value(f).is_some();
                 // The compare type may carry its dialog/enum name
                 // (`Contains`, `Greater Than`, …) instead of the
@@ -1380,7 +1452,7 @@ impl CommandParser for IfParser {
                     (fields[1..].join(" : "), None)
                 } else {
                     (
-                        field(&fields, 1)?.to_string(),
+                        field(fields, 1)?.to_string(),
                         match (fields.get(2), fields.get(3)) {
                             (Some(f2), f3) => {
                                 Some((flag_value(f2).unwrap_or(false), f3.copied().unwrap_or("")))
@@ -3828,6 +3900,123 @@ mod tests {
             "IF IMAGE : Qk1G :  : ",
         ] {
             assert!(crate::mcr::parse_commands(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn trailing_blank_displayed_columns_of_text_commands_load() {
+        // The text-detail sibling of
+        // `trailing_blank_displayed_columns_load`: a copied
+        // displayed row for a command showing one text column
+        // carries two blank detail columns after the text
+        // (`TYPE TEXT : hello :  : `), and a command showing
+        // two text columns carries one (`OPEN FILE : app.exe
+        // : --flag : `). Where the canonical line escapes the
+        // text or carries a non-blank tail after it, those
+        // blanks are not payload: absorbing them silently
+        // changed the typed/clipboard/message text (or the
+        // caption/name/arguments targeted) on load and baked
+        // the change in on re-save. The padded displayed
+        // forms load as the shown command, unshown fields at
+        // their defaults, and re-save canonically — including
+        // shown text that itself contains the separator or
+        // ends in a space, which the exact blank-column count
+        // leaves intact.
+        let cases = [
+            ("TYPE TEXT : hello :  : ", "TYPE TEXT : hello"),
+            ("TYPE TEXT : a : b :  : ", "TYPE TEXT : a :: b"),
+            ("TYPE TEXT : hello  :  : ", "TYPE TEXT : hello "),
+            ("TYPE TEXT : hello :  :  : ", "TYPE TEXT : hello :: "),
+            ("MESSAGE BOX : hello :  : ", "MESSAGE BOX : hello"),
+            ("IF MESSAGE : hello :  : ", "IF MESSAGE : hello"),
+            (
+                "SET CLIPBOARD : hello :  : ",
+                "SET CLIPBOARD : hello : 0 : Please enter the text to store in clipboard:",
+            ),
+            (
+                "SET CLIPBOARD : a : b :  : ",
+                "SET CLIPBOARD : a :: b : 0 : Please enter the text to store in clipboard:",
+            ),
+            (
+                "IF CLIPBOARD : hello :  : ",
+                "IF CLIPBOARD EQUALS : hello : 0 : 0",
+            ),
+            ("CLOSE WINDOW : Notepad :  : ", "CLOSE WINDOW : Notepad : 0"),
+            (
+                "CLOSE WINDOW : Settings : General :  : ",
+                "CLOSE WINDOW : Settings :: General : 0",
+            ),
+            (
+                "IF WINDOW EXISTS : Notepad :  : ",
+                "IF WINDOW EXISTS : Notepad : 0",
+            ),
+            (
+                "WAIT FOR PROCESS : notepad :  : ",
+                "WAIT FOR PROCESS : notepad : appear : 0 : 0",
+            ),
+            (
+                "WAIT FOR PROCESS : my : proc :  : ",
+                "WAIT FOR PROCESS : my :: proc : appear : 0 : 0",
+            ),
+            (
+                "WAIT FOR WINDOW : Settings : General : disappear : ",
+                "WAIT FOR : Settings :: General : disappear : 0 : 0",
+            ),
+            (
+                "OPEN FILE : app.exe : --flag : ",
+                "OPEN FILE : app.exe : --flag : 0",
+            ),
+            (
+                "OPEN FILE : app.exe : a : b : ",
+                "OPEN FILE : app.exe : a : b : 0",
+            ),
+            ("RUN CSHARP :  :  : ", "RUN CSHARP : "),
+            // Canonical lines keep their exact reading: escaped
+            // separator text, trailing-space text, a blank
+            // prompt, a prompt itself ending in blank columns
+            // behind its flag, a regex flag, a disappear wait
+            // with a blank tail, and raw last-field text (whose
+            // writer emits the value verbatim, so a trailing
+            // blank-column shape there is the value itself and
+            // is indistinguishable from a copied row).
+            ("TYPE TEXT : a :: b", "TYPE TEXT : a :: b"),
+            ("TYPE TEXT : hello ", "TYPE TEXT : hello "),
+            ("TYPE TEXT : hello :: ", "TYPE TEXT : hello :: "),
+            (
+                "SET CLIPBOARD : hello : 0 : ",
+                "SET CLIPBOARD : hello : 0 : ",
+            ),
+            (
+                "SET CLIPBOARD : hello : 0 : note :  : ",
+                "SET CLIPBOARD : hello : 0 : note :  : ",
+            ),
+            (
+                "IF CLIPBOARD EQUALS : hello : 1 : 1",
+                "IF CLIPBOARD EQUALS : hello : 1 : 1",
+            ),
+            ("CLOSE WINDOW : Notepad : 1", "CLOSE WINDOW : Notepad : 1"),
+            (
+                "WAIT FOR PROCESS : notepad : disappear :  : ",
+                "WAIT FOR PROCESS : notepad : disappear : 0 : 0",
+            ),
+            (
+                "OPEN FILE : app.exe : --flag : 1 : ",
+                "OPEN FILE : app.exe : --flag : 1",
+            ),
+            (
+                "OPEN WEBSITE : https://example.com :  : ",
+                "OPEN WEBSITE : https://example.com :  : ",
+            ),
+            ("COMMENT : hello :  : ", "COMMENT : hello :  : "),
+        ];
+        for (line, canonical) in cases {
+            let commands =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
+            let reloaded = crate::mcr::parse_commands(canonical)
+                .unwrap_or_else(|e| panic!("reparse `{canonical}`: {e}"));
+            assert_eq!(reloaded[0].lock().unwrap().to_line(), canonical, "{line}");
         }
     }
 }
