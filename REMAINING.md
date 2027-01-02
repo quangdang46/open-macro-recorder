@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  541b7878, targeted green `-j1` flock on merged head:
+  engine word_bool 2/0, app bool_flag 9/0, ui
+  thumb_drag_stops_on 2/0 + word_bool 1/0 Xvfb;
+  fail-first): word-bool spellings
+  (yes/no/on/off/enabled/disabled) now load in launcher
+  stores (Enabled/StartLauncherMinimized/AutoStart —
+  `"no"` previously fell back to true and armed a
+  disabled hotkey) and compile CLI bool flags
+  (`--hideplaybox=1/yes`); garbage/`2`/`y`/`n` still
+  rejected. Scrollbar thumb drag latch
+  (command-list/launcher/Welcome) now clears on window
+  deactivation instead of continuing to drag on hover
+  after Alt+Tab back. Residuals: scheduler DayOfWeek
+  weekday names, launcher Key/Modifier lossy predicate,
+  Windows reg_bool word forms DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   319c254d, targeted green `-j1` flock on merged head:
   app numeric_string_fields 1/0, engine word_bool 1/0 +
   vk_by_key_name_accepts_spaced 1/0, ui
