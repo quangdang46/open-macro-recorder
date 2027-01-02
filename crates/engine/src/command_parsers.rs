@@ -2954,6 +2954,95 @@ mod tests {
     }
 
     #[test]
+    fn caption_describe_copy_with_separator_in_name_loads() {
+        // IF WINDOW EXISTS / IF WINDOW IN FOCUS / IF PROCESS
+        // EXISTS / CLOSE WINDOW / SWITCH TO WINDOW show only
+        // the caption/name in the command list; the regex flag
+        // is not a displayed column. When the caption itself
+        // contains `" : "`, copying those columns into a `.mcr`
+        // split into extra fields and the positional flag read
+        // a caption segment as the flag: non-`0`/`1` segments
+        // loaded as regex-off against a truncated caption, so
+        // the command silently targeted the wrong window or
+        // process (and a save baked the truncation in). A copy
+        // with no flag-like field after the caption now
+        // re-joins the whole tail as the caption, with the
+        // unshown flag at its regex-off default, like the
+        // WAIT FOR PROCESS/WINDOW describe copies. Canonical
+        // readings keep their meaning: a real `0`/`1` flag
+        // (including extra trailing fields after it and the
+        // anchored overlapping-separator form), a colon-merged
+        // flag, and — at the canonical three-field length,
+        // where it is indistinguishable from a caption
+        // segment — a flag-attempt spelling (`true`, `01`)
+        // that a hand-authored line may carry in the flag
+        // slot. A caption segment that itself looks like the
+        // flag likewise resolves positionally.
+        let cases = [
+            // Separator-bearing captions/names, 1-3 separators,
+            // across all five commands sharing the shape.
+            (
+                "IF WINDOW EXISTS : Settings : General",
+                "IF WINDOW EXISTS : Settings :: General : 0",
+            ),
+            (
+                "IF WINDOW IN FOCUS : Settings : General",
+                "IF WINDOW IN FOCUS : Settings :: General : 0",
+            ),
+            (
+                "IF PROCESS EXISTS : my : proc",
+                "IF PROCESS EXISTS : my :: proc : 0",
+            ),
+            (
+                "CLOSE WINDOW : Settings : General",
+                "CLOSE WINDOW : Settings :: General : 0",
+            ),
+            (
+                "SWITCH TO WINDOW : a : b : c",
+                "SWITCH TO WINDOW : a :: b :: c : 0",
+            ),
+            (
+                "CLOSE WINDOW : a : b : c : d",
+                "CLOSE WINDOW : a :: b :: c :: d : 0",
+            ),
+            // Overlapping separator inside the caption.
+            ("CLOSE WINDOW : a : : b", "CLOSE WINDOW : a :: : b : 0"),
+            // Canonical readings kept.
+            ("CLOSE WINDOW : Notepad : 1", "CLOSE WINDOW : Notepad : 1"),
+            (
+                "CLOSE WINDOW : Notepad : 1 : extra",
+                "CLOSE WINDOW : Notepad : 1",
+            ),
+            (
+                "CLOSE WINDOW : Notepad : : 1",
+                "CLOSE WINDOW : Notepad : : 1",
+            ),
+            (
+                "IF WINDOW EXISTS : a :: : b : 1",
+                "IF WINDOW EXISTS : a :: : b : 1",
+            ),
+            (
+                "IF WINDOW EXISTS : Notepad : true",
+                "IF WINDOW EXISTS : Notepad : 0",
+            ),
+            (
+                "IF WINDOW EXISTS : Notepad : 01",
+                "IF WINDOW EXISTS : Notepad : 0",
+            ),
+            // A flag-like caption segment resolves positionally,
+            // as does a flag-like field later in the tail.
+            ("CLOSE WINDOW : a : 1 : b", "CLOSE WINDOW : a : 1"),
+            ("CLOSE WINDOW : a : b : 1", "CLOSE WINDOW : a :: b : 1"),
+        ];
+        for (line, canonical) in cases {
+            let commands =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
+        }
+    }
+
+    #[test]
     fn enum_name_spellings_load_for_numeric_enum_fields() {
         // SHUTDOWN, MOVE WINDOW state and IF CLIPBOARD compare
         // type are the remaining numeric-enum `.mcr` fields: the
