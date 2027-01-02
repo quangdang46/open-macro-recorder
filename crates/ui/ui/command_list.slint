@@ -1387,6 +1387,37 @@ export component CommandList inherits Rectangle {
         fs.focus();
     }
 
+    /// Window deactivation mid-press (Alt+Tab while holding the
+    /// scrollbar arrow / dragging a row / marquee-selecting):
+    /// Slint synthesizes no pointer cancel on deactivation and
+    /// the button-up lands in the other app, so every latch
+    /// gated only on its own state would survive — the
+    /// scrollbar hold-repeat timers kept line-scrolling while
+    /// inactive and after reactivation, and the drag ghost /
+    /// marquee stayed armed for a release that already happened
+    /// elsewhere. The desktop UI loses capture on deactivation;
+    /// mirror the pointer-cancel cleanup so a fresh press is
+    /// required. Called from MainWindow's
+    /// `dismiss-on-deactivation`, which both focus holders
+    /// report to (the scrollbar press itself takes no focus, so
+    /// this list may not be the holder Slint notifies).
+    public function cancel-pointer-latches() {
+        root.sb-repeat-action = 0;
+        root.sb-inside = false;
+        root.sb-repeat-live = false;
+        root.drag-started = false;
+        root.drop-row = -1;
+        root.drag-cancelled = true;
+        root.press-row = -1;
+        root.press-changed-selection = false;
+        if (root.marquee-active) {
+            root.marquee-cancelled();
+        }
+        root.empty-press = false;
+        root.marquee-active = false;
+        root.marquee-cancelled-flag = false;
+    }
+
     /// Right-button press forwarded by MainWindow's popup catcher —
     /// while a ToolStripDropDown popup is open the catcher sits above
     /// this list and a TouchArea can't pass the press through, so the

@@ -2211,6 +2211,12 @@ export component MainWindow inherits Window {
     /// delivered the deactivation to (`kb` or the command list).
     function dismiss-on-deactivation() {
         root.f10-down = false;
+        // Pointer latches too: a scrollbar hold-repeat / row
+        // drag / marquee in progress when the window deactivates
+        // never sees its button-up (it lands in the other app),
+        // so without this the repeat kept scrolling while
+        // inactive and the drag stayed armed after reactivation.
+        command-list.cancel-pointer-latches();
         root.dismiss-popup-chrome();
         root.context-nav-sel-top = -1;
         root.context-nav-sel-sub = -1;
