@@ -18,6 +18,22 @@ export component CaptionButton inherits Rectangle {
     in property <color> hc-hover-text: #000000;
     callback clicked();
 
+    // Explicit press latch, not just the TouchArea's own pressed
+    // state (DlgButton sibling): Slint keeps the TouchArea pressed
+    // across window deactivation (no pointer cancel is synthesized
+    // and the button-up lands in the other app), so a release over
+    // the button after Alt+Tab back fired it — Close included —
+    // with no fresh press. Caption buttons take no keyboard focus
+    // natively, so there is no key scope to receive the
+    // deactivation; the host window instead bumps
+    // `press-cancel-epoch` from its deactivation funnel (main
+    // window `dismiss-on-deactivation`, launcher list focus-lost).
+    // Set on left press, cleared on click/cancel and on an epoch
+    // bump; `clicked` gates on it, so a fresh press is required.
+    in property <int> press-cancel-epoch: 0;
+    private property <bool> press-live: false;
+    changed press-cancel-epoch => { root.press-live = false; }
+
     // Screen-reader name/action (glyph-only button otherwise).
     accessible-role: button;
     accessible-label: kind == 0 ? "Minimize" : kind == 1 ? "Maximize" : kind == 2 ? "Restore" : "Close";
@@ -31,7 +47,20 @@ export component CaptionButton inherits Rectangle {
         : #00000000;
 
     btn := TouchArea {
-        clicked => { root.clicked(); }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down
+                    && ev.button == PointerEventButton.left) {
+                root.press-live = true;
+            } else if (ev.kind == PointerEventKind.cancel) {
+                root.press-live = false;
+            }
+        }
+        clicked => {
+            if (root.press-live) {
+                root.press-live = false;
+                root.clicked();
+            }
+        }
     }
 
     // glyph color: white on red close-hover, else caption ink.

@@ -41,6 +41,15 @@ export component DialogCaption inherits Rectangle {
     callback min-pressed();
     callback max-pressed();
 
+    // Bumped by `cancel-press()` (host window deactivation) and
+    // forwarded to every caption button, clearing a press latch
+    // whose button-up landed in the other app — see
+    // caption_button.slint.
+    private property <int> press-cancel-epoch: 0;
+    public function cancel-press() {
+        root.press-cancel-epoch += 1;
+    }
+
     height: 32px;
     width: 100%;
     // Win10/11 light caption — real OpenMacroRecorder uses the native Windows
@@ -92,6 +101,7 @@ export component DialogCaption inherits Rectangle {
             hc-text: root.hc-text;
             hc-hover-bg: root.hc-hover-bg;
             hc-hover-text: root.hc-hover-text;
+            press-cancel-epoch: root.press-cancel-epoch;
             clicked => { root.min-pressed(); }
         }
         if root.show-max : cap-max := CaptionButton {
@@ -103,6 +113,7 @@ export component DialogCaption inherits Rectangle {
             hc-text: root.hc-text;
             hc-hover-bg: root.hc-hover-bg;
             hc-hover-text: root.hc-hover-text;
+            press-cancel-epoch: root.press-cancel-epoch;
             clicked => { root.max-pressed(); }
         }
         if root.show-close : cap-close := CaptionButton {
@@ -114,6 +125,7 @@ export component DialogCaption inherits Rectangle {
             hc-text: root.hc-text;
             hc-hover-bg: root.hc-hover-bg;
             hc-hover-text: root.hc-hover-text;
+            press-cancel-epoch: root.press-cancel-epoch;
             clicked => { root.close-pressed(); }
         }
     }

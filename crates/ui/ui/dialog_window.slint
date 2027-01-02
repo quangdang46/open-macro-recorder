@@ -39,6 +39,16 @@ export component DialogWindow inherits Window {
     // Client-area height (window height minus the 32px caption) — use
     // this instead of `root.height` for bottom-anchored client coords.
     out property <length> client-height: client.height;
+    // Window deactivation mid caption-button press: clear the
+    // buttons' press latches so a release after Alt+Tab back
+    // cannot fire min/max/close with no fresh press (see
+    // caption_button.slint). Hosts with a deactivation funnel
+    // call this from it (the launcher's list focus-lost); modal
+    // dialogs have no central funnel yet and keep the stale
+    // release as a residual.
+    public function cancel-caption-press() {
+        caption.cancel-press();
+    }
     // System dark mode — forwarded to the caption chrome. Set from Rust
     // (`set_dark_chrome`) at window creation; defaults to the Win10
     // light titlebar.
