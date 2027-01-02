@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  5138757e, targeted green `-j1` flock on merged head:
+  engine describe_detail 3/0, ui deactivation 4/0 Xvfb;
+  both fail-first): a MOUSE command with an undefined
+  event code displays it decimal (e.g. 523), and copying
+  those detail columns into a `.mcr` aborted the whole
+  load; the numeric event field is now accepted in
+  describe-column position, canonical positional reading
+  unchanged, malformed columns still error. Pointer
+  latches in launcher and dialogs (scrollbar/marquee,
+  spinner repeat, multiline/Welcome scrollbars, trackbar
+  and image-overlay drags) kept acting while the window
+  was inactive after Alt+Tab; window deactivation now
+  cancels them. Residuals: ambiguous positional describe
+  cases pinned, WAIT FOR USER unnamed-VK display copy
+  still aborts, real Alt+Tab DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   41e0fdb0, targeted green `-j1` flock on merged head:
   engine bare_name_describe_copy_of_image_and_csharp_commands_loads
   1/0, ui scrollbar_hold_repeat_stops_on_window_deactivation
