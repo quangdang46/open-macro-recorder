@@ -514,6 +514,11 @@ export component LauncherWindow inherits DialogWindow {
                 }
             }
             function sb-arm(action: int, press-y: length) {
+                // Scrollbar press focuses the list (row/empty-area
+                // presses already do), so list-fs is the holder
+                // Slint delivers window deactivation to and its
+                // focus-lost can cancel the repeat latch below.
+                list-fs.focus();
                 listview.sb-repeat-action = action;
                 listview.sb-inside = true;
                 listview.sb-repeat-live = false;
@@ -1419,6 +1424,30 @@ export component LauncherWindow inherits DialogWindow {
                 width: listview.list-w;
                 height: listview.view-h;
                 focus-on-click: true;
+
+                // Window deactivation mid-press (Alt+Tab while
+                // holding a scrollbar arrow / marquee-dragging):
+                // Slint synthesizes no pointer cancel and the
+                // button-up lands in the other app, so the
+                // hold-repeat timers kept line-scrolling while
+                // inactive and the marquee stayed armed after
+                // reactivation. Mirror the pointer-cancel cleanup
+                // (same fix as the command list); a fresh press
+                // is required. Scrollbar/marquee presses focus
+                // this scope, so it is the deactivation holder.
+                focus-lost(reason) => {
+                    if (reason == FocusReason.window-activation) {
+                        listview.sb-repeat-action = 0;
+                        listview.sb-inside = false;
+                        listview.sb-repeat-live = false;
+                        if (listview.marquee-active) {
+                            root.marquee-cancelled();
+                        }
+                        listview.empty-press = false;
+                        listview.marquee-active = false;
+                        listview.marquee-cancelled-flag = false;
+                    }
+                }
 
                 KeyBinding { keys: @keys(UpArrow); activated => { root.key-navigate(0, 0); } }
                 KeyBinding { keys: @keys(DownArrow); activated => { root.key-navigate(1, 0); } }

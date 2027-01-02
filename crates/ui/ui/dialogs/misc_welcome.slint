@@ -396,6 +396,18 @@ export component WelcomeForm inherits DialogWindow {
             width: 100%;
             height: 100%;
             enabled: root.has-recent;
+            // Deactivation mid-hold on the recent-list scrollbar:
+            // no pointer cancel is synthesized and the button-up
+            // lands in the other app, so the hold-repeat kept
+            // scrolling while inactive. Scrollbar presses focus
+            // this scope, so it receives the deactivation.
+            focus-lost(reason) => {
+                if (reason == FocusReason.window-activation) {
+                    root.sb-repeat-action = 0;
+                    root.sb-inside = false;
+                    root.sb-repeat-live = false;
+                }
+            }
             accessible-role: list;
             accessible-label: "Recent macros";
             accessible-item-count: root.shown-files.length;

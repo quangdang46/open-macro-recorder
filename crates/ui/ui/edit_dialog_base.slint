@@ -700,6 +700,10 @@ export component DlgEdit inherits Rectangle {
     private property <length> caret-y: 0px;
     private property <bool> sb-drag: false;
     private property <length> sb-grab: 0px;
+    // Bumped on window deactivation (ti focus-lost below); the
+    // conditional scrollbar watches it to cancel its hold-repeat
+    // latch, whose state lives inside that conditional element.
+    private property <int> sb-cancel-epoch: 0;
 
     // Multiline TextBox mouse wheel: the native edit control scrolls
     // `MouseWheelScrollLines`(=3) lines per 120-unit notch even with
@@ -750,6 +754,18 @@ export component DlgEdit inherits Rectangle {
     }
 
     ti := TextInput {
+        // Deactivation mid-hold on the multiline scrollbar (or
+        // mid thumb-drag): no pointer cancel is synthesized and
+        // the button-up lands in the other app, so the repeat
+        // kept scrolling / the drag stayed armed. Scrollbar
+        // presses focus this input, making it the deactivation
+        // holder — cancel both latches there.
+        changed has-focus => {
+            if (!self.has-focus) {
+                root.sb-drag = false;
+                root.sb-cancel-epoch += 1;
+            }
+        }
         x: 3px;
         y: root.single-line ? 0px
             : -Math.min(root.scroll-pos,
@@ -967,6 +983,13 @@ export component DlgEdit inherits Rectangle {
                 && parent.sb-page-inside && parent.sb-page-live;
             triggered => { parent.sb-page-step(); }
         }
+        // Window-deactivation cancel (see root.sb-cancel-epoch).
+        property <int> cancel-epoch: root.sb-cancel-epoch;
+        changed cancel-epoch => {
+            self.sb-page-action = 0;
+            self.sb-page-inside = false;
+            self.sb-page-live = false;
+        }
 
         // Screen-reader scroll position: slider semantics (no
         // scrollbar role in Slint) — percent scrolled,
@@ -1025,6 +1048,7 @@ export component DlgEdit inherits Rectangle {
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down
                     && ev.button == PointerEventButton.left) {
+                    ti.focus();
                     if (self.mouse-y < thumb.y) {
                         sb.sb-page-arm(-2, self.mouse-y);
                     } else if (self.mouse-y
@@ -1105,6 +1129,7 @@ export component DlgEdit inherits Rectangle {
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down
                             && ev.button == PointerEventButton.left) {
+                        ti.focus();
                         sb.sb-page-arm(-1, self.mouse-y);
                     } else if (ev.kind == PointerEventKind.move
                             && sb.sb-page-action == -1) {
@@ -1153,6 +1178,7 @@ export component DlgEdit inherits Rectangle {
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down
                             && ev.button == PointerEventButton.left) {
+                        ti.focus();
                         sb.sb-page-arm(1, sb.height
                             - sb.arrow-h + self.mouse-y);
                     } else if (ev.kind == PointerEventKind.move
@@ -2302,6 +2328,12 @@ export component EditableCombo inherits Rectangle {
             }
 
             // the desktop UI closes the dropdown when focus leaves the ComboBox.
+            // Defocus (incl. window deactivation, which flips
+            // has-focus) light-dismisses the dropdown: closing
+            // it destroys the dropdown scrollbar, whose
+            // hold-repeat latch would otherwise keep scrolling
+            // the list while inactive — no pointer cancel is
+            // synthesized on deactivation.
             changed has-focus => {
                 if (!self.has-focus && root.open) {
                     root.open = false;
