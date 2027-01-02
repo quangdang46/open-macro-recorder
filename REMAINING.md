@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  3d7993bd, targeted green `-j1` flock on merged head:
+  engine caption_describe_copy_with_separator_in_name_loads
+  1/0, ui alt_menu_mode_toggles_on_release_not_chord_or_repeat
+  1/0 Xvfb; both fail-first): IF WINDOW EXISTS/IN FOCUS,
+  IF PROCESS EXISTS, CLOSE/SWITCH WINDOW describe copies
+  truncated captions containing `" : "` at the separator
+  (flag segment read positionally), silently targeting
+  the wrong window/process; with no flag-like tail the
+  whole tail now re-joins as caption, canonical lines
+  unchanged. Alt+wheel over an open MenuStrip dropdown
+  still toggled menu mode on Alt release (Flickable ate
+  the wheel before the cancelling catcher); dropdown
+  panels/catcher now report the wheel, clearing pending.
+  Residuals: Alt release mid-press on clicked-only
+  surfaces, focus-loss menu-mode survival, COPY/OPEN FILE
+  first-field separator ambiguity, stale integration
+  pins; real AT/Wayland/Windows/macOS DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   6aea7860, targeted green `-j1` flock on merged head:
   engine preexisting_broken_lock_file_is_healed 1/0, ui
   alt_menu_mode_toggles_on_release_not_chord_or_repeat
