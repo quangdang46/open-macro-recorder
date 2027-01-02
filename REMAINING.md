@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  5bee237f, targeted green `-j1` flock on merged head:
+  engine open_file_describe_copy_with_separator_in_arguments_loads
+  1/0, ui menu_mode_state_clears_on_window_deactivation
+  1/0 Xvfb; both fail-first): OPEN FILE arguments
+  containing `" : "` copied from the displayed columns
+  (admin flag not shown) truncated at the separator,
+  an arguments segment read as the flag; with no
+  flag-like tail the whole tail now re-joins as
+  arguments, canonical lines unchanged. Menu-mode key
+  state survived window deactivation (stale Alt pending
+  toggled on Alt+Tab return, missed F10 release latched,
+  dropdowns stayed armed); deactivation now dismisses
+  popup chrome and clears the latches. Residuals:
+  flag-like/flag-attempt arguments segments, separator
+  in OPEN FILE filename / COPY FILE source (dialog-
+  refused by design), deactivation with no focus holder,
+  kb-scope path unpinned; real DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   3d7993bd, targeted green `-j1` flock on merged head:
   engine caption_describe_copy_with_separator_in_name_loads
   1/0, ui alt_menu_mode_toggles_on_release_not_chord_or_repeat
