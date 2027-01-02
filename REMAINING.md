@@ -7,6 +7,22 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  d906d482, targeted green `-j1` flock on merged head:
+  app weekday_variant_ordinal 1/0, ui
+  button_press_does_not_survive 1/0 Xvfb; both
+  fail-first): scheduler hand-edited spellings load as
+  written — `Tues`/`Thur`/`Thurs`/`Mon.` weekday
+  variants, ordinal `DayOfMonth` (`15th`/`1st`, wrong
+  suffix still unparsed), Frequency synonyms
+  (`once`/`every week|month|hour`); ambiguous `T`/`Th`
+  still unparsed. Shared dialog/Welcome/launcher
+  buttons no longer keep pressed paint or fire on a
+  stale release after window deactivation mid-press;
+  a fresh press is required. Residuals: HotkeyControl
+  modifier-only transient state, stale-release on
+  caption/checkbox/radio/link, Frequency bare nouns,
+  DOC-20; maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   e6bca503, targeted green `-j1` flock on merged head:
   app weekday_name_day_of_week 1/0, ui
   f2_latch_does_not_survive 1/0 Xvfb; both fail-first):
