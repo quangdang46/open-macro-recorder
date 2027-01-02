@@ -3043,6 +3043,101 @@ mod tests {
     }
 
     #[test]
+    fn open_file_describe_copy_with_separator_in_arguments_loads() {
+        // OPEN FILE shows the filename and arguments in the
+        // command list; the run-as-administrator flag is not a
+        // displayed column. The dialog refuses `" : "` in the
+        // filename (a raw middle field with no anchor before
+        // it, like the COPY FILE source), but accepts it in
+        // the arguments, whose canonical line anchors the flag
+        // last. Copying the displayed columns of such a command
+        // into a `.mcr` therefore splits the arguments into
+        // extra fields with no flag at all, and the positional
+        // flag read an arguments segment as the flag: the
+        // arguments silently truncated at the first separator
+        // (and a save baked the loss in). With no flag-like
+        // field after the filename there is no canonical tail
+        // to anchor, so the whole tail re-joins as the
+        // arguments with the unshown flag at its off default,
+        // like the caption describe copies. Canonical readings
+        // keep their meaning: a real `0`/`1` flag (anchored
+        // behind separator-bearing arguments, or positional
+        // with extra trailing fields), a colon-merged flag,
+        // and — at the canonical four-field length, where the
+        // fixture corpus pins them in the flag slot — a
+        // flag-attempt spelling (`yes`, `2`, `00`). An
+        // arguments segment that itself looks like the flag
+        // likewise resolves positionally.
+        let cases = [
+            // Separator-bearing arguments, 1-2 separators.
+            (
+                "OPEN FILE : tool.exe : --title a : b",
+                "OPEN FILE : tool.exe : --title a : b : 0",
+            ),
+            (
+                "OPEN FILE : tool.exe : a : b : c",
+                "OPEN FILE : tool.exe : a : b : c : 0",
+            ),
+            // Arguments starting with the separator.
+            (
+                "OPEN FILE : tool.exe :  : b",
+                "OPEN FILE : tool.exe :  : b : 0",
+            ),
+            // Past the canonical length a flag-attempt segment
+            // is arguments text, not a flag with junk after it.
+            (
+                "OPEN FILE : tool.exe : a : yes : b",
+                "OPEN FILE : tool.exe : a : yes : b : 0",
+            ),
+            // Plain displayed columns (no separator) already load.
+            (
+                "OPEN FILE : tool.exe : --flag",
+                "OPEN FILE : tool.exe : --flag : 0",
+            ),
+            // Canonical readings kept.
+            (
+                "OPEN FILE : tool.exe : a : b : 1",
+                "OPEN FILE : tool.exe : a : b : 1",
+            ),
+            (
+                "OPEN FILE : tool.exe : args : 1 : extra",
+                "OPEN FILE : tool.exe : args : 1",
+            ),
+            (
+                "OPEN FILE : tool.exe : args : : 1",
+                "OPEN FILE : tool.exe : args : : 1",
+            ),
+            (
+                "OPEN FILE : tool.exe : args : yes",
+                "OPEN FILE : tool.exe : args : 0",
+            ),
+            (
+                "OPEN FILE : tool.exe : args : 2",
+                "OPEN FILE : tool.exe : args : 0",
+            ),
+            (
+                "OPEN FILE : tool.exe : args : 00",
+                "OPEN FILE : tool.exe : args : 0",
+            ),
+            // A flag-like arguments segment resolves positionally.
+            (
+                "OPEN FILE : tool.exe : a : 1",
+                "OPEN FILE : tool.exe : a : 1",
+            ),
+            (
+                "OPEN FILE : tool.exe : a : 1 : b",
+                "OPEN FILE : tool.exe : a : 1",
+            ),
+        ];
+        for (line, canonical) in cases {
+            let commands =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
+        }
+    }
+
+    #[test]
     fn enum_name_spellings_load_for_numeric_enum_fields() {
         // SHUTDOWN, MOVE WINDOW state and IF CLIPBOARD compare
         // type are the remaining numeric-enum `.mcr` fields: the
