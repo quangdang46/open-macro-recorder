@@ -233,6 +233,13 @@ export component CommandList inherits Rectangle {
         (-flick.content-y / root.max-scroll) * root.thumb-range;
 
     // Drag state for the scrollbar thumb (content coords are negative).
+    // Explicit latch, not just `thumb-ta.pressed`: Slint keeps the
+    // TouchArea pressed across window deactivation (no pointer
+    // cancel is synthesized and the button-up lands in the other
+    // app), so plain movement after Alt+Tab back kept dragging
+    // the thumb with no button held. Cleared on release/cancel
+    // and by `cancel-pointer-latches` on deactivation.
+    private property <bool> sb-thumb-drag: false;
     private property <length> drag-start-y: 0px;
     private property <length> drag-start-scroll: 0px;
 
@@ -1106,9 +1113,9 @@ export component CommandList inherits Rectangle {
             // below the #fefefe track) with a #a4a4a4 top edge — square
             // corners, no radius, no side borders.
             border-width: 0px;
-            background: root.high-contrast ? (thumb-ta.has-hover || thumb-ta.pressed ? root.hc-highlight : root.hc-face)
+            background: root.high-contrast ? (thumb-ta.has-hover || (thumb-ta.pressed && root.sb-thumb-drag) ? root.hc-highlight : root.hc-face)
                 : (!root.scroll-enabled ? #fefefe
-                : thumb-ta.pressed ? #dcdcdc
+                : (thumb-ta.pressed && root.sb-thumb-drag) ? #dcdcdc
                 : thumb-ta.has-hover ? #e8e8e8 : #f3f3f3);
             Rectangle {
                 visible: root.scroll-enabled;
@@ -1126,9 +1133,16 @@ export component CommandList inherits Rectangle {
                 width: parent.width - 7px;
                 height: 100%;
                 pointer-event(ev) => {
+                    if ((ev.kind == PointerEventKind.up
+                                && ev.button == PointerEventButton.left)
+                            || ev.kind == PointerEventKind.cancel) {
+                        root.sb-thumb-drag = false;
+                        return;
+                    }
                     if (!root.scroll-enabled) { return; }
                     if (ev.kind == PointerEventKind.down
                         && ev.button == PointerEventButton.left) {
+                        root.sb-thumb-drag = true;
                         // Pointer y in bar coords (thumb-local
                         // mouse-y would subtract the moving
                         // thumb's own travel: half-speed drag
@@ -1137,7 +1151,7 @@ export component CommandList inherits Rectangle {
                             + thumb-ta.mouse-y;
                         root.drag-start-scroll = -flick.content-y;
                     } else if (ev.kind == PointerEventKind.move
-                               && thumb-ta.pressed) {
+                               && thumb-ta.pressed && root.sb-thumb-drag) {
                         let dy = root.arrow-h + root.thumb-y
                             + thumb-ta.mouse-y - root.drag-start-y;
                         if (root.thumb-range > 0px) {
@@ -1402,6 +1416,7 @@ export component CommandList inherits Rectangle {
     /// report to (the scrollbar press itself takes no focus, so
     /// this list may not be the holder Slint notifies).
     public function cancel-pointer-latches() {
+        root.sb-thumb-drag = false;
         root.sb-repeat-action = 0;
         root.sb-inside = false;
         root.sb-repeat-live = false;

@@ -5555,6 +5555,90 @@ mod tests {
         form.hide().unwrap();
     }
 
+    /// Deactivation mid thumb-drag on the recent-list scrollbar
+    /// must end the drag (command-list sibling): Slint keeps the
+    /// thumb TouchArea pressed across deactivation and the
+    /// button-up lands in the other app, so plain movement after
+    /// Alt+Tab back kept dragging the thumb with no button held.
+    /// The scroll row is private, so it is read back through
+    /// which file a click on the first visible row picks.
+    #[test]
+    fn welcome_scrollbar_thumb_drag_stops_on_deactivation() {
+        crate::ui_test_harness::run_on_ui_thread(
+            welcome_scrollbar_thumb_drag_stops_on_deactivation_body,
+        );
+    }
+
+    fn welcome_scrollbar_thumb_drag_stops_on_deactivation_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = WelcomeForm::new().unwrap();
+        let picked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        {
+            let picked = picked.clone();
+            form.on_recent_picked(move |i| picked.borrow_mut().push(i));
+        }
+        let files: Vec<PathBuf> = (0..5)
+            .map(|i| PathBuf::from(format!("f{i}.mcr")))
+            .collect();
+        apply_welcome_draft_to_form(&WelcomeDraft::from_recent_files(&files), &form);
+        form.show().unwrap();
+        pump();
+        // List box at client (200,28) 174x56 plus the 32px
+        // caption: window y 60..116, scrollbar x 357..374, thumb
+        // y ~77..95 at scroll row 0 (4 of 5 rows visible).
+        let press = |form: &WelcomeForm, x: f32, y: f32| {
+            form.window().dispatch_event(WindowEvent::PointerPressed {
+                position: slint::LogicalPosition::new(x, y),
+                button: PointerEventButton::Left,
+            });
+            pump();
+        };
+        let release = |form: &WelcomeForm, x: f32, y: f32| {
+            form.window().dispatch_event(WindowEvent::PointerReleased {
+                position: slint::LogicalPosition::new(x, y),
+                button: PointerEventButton::Left,
+            });
+            pump();
+        };
+        let moved = |form: &WelcomeForm, x: f32, y: f32| {
+            form.window().dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(x, y),
+            });
+            pump();
+        };
+        // Drag the thumb to the bottom: scroll row 0 -> 1.
+        press(&form, 365.0, 85.0);
+        moved(&form, 365.0, 95.0);
+        // Deactivate mid-drag; the button-up is never delivered.
+        form.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        pump();
+        form.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        pump();
+        // Plain movement back to the top must not drag the
+        // thumb (and the scroll row) back to 0.
+        moved(&form, 365.0, 78.0);
+        release(&form, 365.0, 78.0);
+        // First visible row is f1 while scrolled by one.
+        press(&form, 250.0, 67.0);
+        release(&form, 250.0, 67.0);
+        assert_eq!(
+            picked.borrow().as_slice(),
+            [1],
+            "thumb drag must not resume after deactivation"
+        );
+        form.hide().unwrap();
+    }
+
     /// The recent-files ListBox must answer native type-ahead:
     /// printable chars typed in quick succession accumulate a
     /// case-insensitive prefix and pick the matching entry

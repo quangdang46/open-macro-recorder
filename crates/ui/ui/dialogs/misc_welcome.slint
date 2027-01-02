@@ -99,6 +99,13 @@ export component WelcomeForm inherits DialogWindow {
         Math.min(Math.max(root.scroll-row, 0), root.max-scroll-row);
     private property <bool> scroll-visible: root.max-scroll-row > 0;
     private property <length> wheel-delta: 0px;
+    // Explicit thumb-drag latch, not just `thumb-ta.pressed`:
+    // Slint keeps the TouchArea pressed across window
+    // deactivation (no pointer cancel, button-up in the other
+    // app), so plain movement after Alt+Tab back kept dragging
+    // the thumb with no button held. Cleared on release/cancel,
+    // on deactivation, and on content-fit below.
+    private property <bool> sb-thumb-drag: false;
     private property <length> drag-start-y: 0px;
     private property <int> drag-start-row: 0;
 
@@ -179,6 +186,7 @@ export component WelcomeForm inherits DialogWindow {
     // window again would resume scrolling with no button held.
     changed scroll-visible => {
         if (!root.scroll-visible) {
+            root.sb-thumb-drag = false;
             root.sb-repeat-action = 0;
             root.sb-inside = false;
             root.sb-repeat-live = false;
@@ -417,6 +425,7 @@ export component WelcomeForm inherits DialogWindow {
             // this scope, so it receives the deactivation.
             focus-lost(reason) => {
                 if (reason == FocusReason.window-activation) {
+                    root.sb-thumb-drag = false;
                     root.sb-repeat-action = 0;
                     root.sb-inside = false;
                     root.sb-repeat-live = false;
@@ -670,9 +679,9 @@ export component WelcomeForm inherits DialogWindow {
                 y: root.sb-thumb-y;
                 width: parent.width - 1px;
                 height: root.sb-thumb-h;
-                background: root.chrome-high-contrast ? (thumb-ta.pressed || thumb-ta.has-hover
+                background: root.chrome-high-contrast ? ((thumb-ta.pressed && root.sb-thumb-drag) || thumb-ta.has-hover
                         ? root.chrome-client-hc-highlight : root.chrome-client-hc-face)
-                    : (thumb-ta.pressed ? #dcdcdc
+                    : ((thumb-ta.pressed && root.sb-thumb-drag) ? #dcdcdc
                     : thumb-ta.has-hover ? #e8e8e8 : #f3f3f3);
                 Rectangle {
                     x: 0px;
@@ -688,10 +697,16 @@ export component WelcomeForm inherits DialogWindow {
                         if (ev.kind == PointerEventKind.down
                                 && ev.button == PointerEventButton.left) {
                             list-kb.focus();
+                            root.sb-thumb-drag = true;
                             root.drag-start-y = thumb-ta.mouse-y + parent.y;
                             root.drag-start-row = root.eff-scroll-row;
+                        } else if ((ev.kind == PointerEventKind.up
+                                    && ev.button == PointerEventButton.left)
+                                || ev.kind == PointerEventKind.cancel) {
+                            root.sb-thumb-drag = false;
                         } else if (ev.kind == PointerEventKind.move
                                    && thumb-ta.pressed
+                                   && root.sb-thumb-drag
                                    && root.sb-thumb-range > 0px) {
                             let dy = thumb-ta.mouse-y + parent.y
                                 - root.drag-start-y;
