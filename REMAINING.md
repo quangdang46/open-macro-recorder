@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  6aea7860, targeted green `-j1` flock on merged head:
+  engine preexisting_broken_lock_file_is_healed 1/0, ui
+  alt_menu_mode_toggles_on_release_not_chord_or_repeat
+  1/0 Xvfb; both fail-first): a pre-existing lock file
+  stripped of owner-read (0000 under extreme umask or
+  later chmod) made every launch unguarded/duplicate;
+  it is now healed by restoring only 0400 for a real
+  regular file owned by euid (symlink/other-owner
+  untouched). Bare Alt toggled menu mode on key-down,
+  so Alt+Tab/hotkey chords left it stuck on and Alt
+  auto-repeat re-toggled; Alt now toggles on release
+  only when no chord intervened, and held F10 latches.
+  Residuals: mouse click while Alt held then release
+  still toggles, Alt+letter mnemonics absent per spec;
+  real AT/Wayland/Windows/macOS DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   74a87f05, targeted green `-j1` flock on merged head:
   engine wait_describe_copy_with_separator_in_name_loads
   1/0, ui shutdown_combo_nav_key_resets_type_ahead 1/0
