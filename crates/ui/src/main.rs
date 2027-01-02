@@ -2671,6 +2671,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                             strip.window().scale_factor(),
                             screen_physical,
                         );
+                        // A press held when the strip last hid must not
+                        // fire on release in this showing (no-activate
+                        // strips may get no deactivation event on hide).
+                        strip.invoke_cancel_presses();
                         let _ = strip.show();
                         // Position is re-applied every tick while shown —
                         // set_position before the winit window exists is
@@ -2705,6 +2709,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                             strip.window().scale_factor(),
                             screen_physical,
                         );
+                        // A press held when the strip last hid must not
+                        // fire on release in this showing (no-activate
+                        // strips may get no deactivation event on hide).
+                        strip.invoke_cancel_presses();
                         let _ = strip.show();
                         // Same deferred-position pattern as the record
                         // strip — see `record_strip_pos` above.
