@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  d5f3e964, targeted green `-j1` flock on merged head:
+  engine sole_pixel_colour 1/0, ui
+  toolbar_and_menu_strip_press 1/0 Xvfb; both
+  fail-first): sole-colour pixel rows (`FIND PIXEL :
+  0xFF0000`, `IF PIXEL FOUND : 00FF0000`) no longer abort
+  the whole macro load — every dialog hex spelling the
+  canonical position accepts now loads there too, while
+  all-digit non-6-digit stays an error (decimal
+  ambiguity) and `#`/sign/past-cap stay rejected.
+  Toolbar buttons (RECORD/PLAY/Settings/carets) and
+  menu-strip titles no longer fire on a stale release
+  after Alt+Tab mid-press; deactivation cancels the
+  press latch like caption/palette. Residuals:
+  HotkeyControl modifier-only transient, modal caption
+  funnel, strip no-activate stale-release, stale
+  integration pins, DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   2234c77a, targeted green `-j1` flock on merged head:
   app bare_noun_and_per_frequency 1/0, ui
   checkbox_press_does_not_survive 1/0 Xvfb; both
