@@ -7,6 +7,26 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  468851ea, targeted green `-j1` flock on merged head:
+  engine wait_for_user_canonical 1/0, ui
+  scrollbar_hold_latches 1/0 Xvfb; both fail-first):
+  canonical `WAIT FOR USER` lines naming the resume
+  chord (`Q : Ctrl`) aborted the whole macro load while
+  every other surface takes key/modifier names; name
+  spellings now load via the shared settings grammar,
+  numerics keep exact readings, unknown names still
+  error. Multiline-editor and Welcome recent-list
+  scrollbar hold latches survived content shrinking to
+  fit mid-hold (press area disabled/destroyed, no
+  pointer-up), so drag/repeat resumed on regrow with
+  no button held; content-fit now clears the latches
+  and clamps scroll position. Residuals: full chord in
+  WAIT FOR USER key field beside modifiers field
+  (deliberate error), scheduler string fields as JSON
+  numbers, spaced key aliases, TrackBar/spinner
+  enabled-flip mid-hold unproven, DOC-20;
+  decisions/glyph-halftone.
+- Two more audit slices merged 2027-01-02 (merged head
   cfd3454a, targeted green `-j1` flock on merged head:
   app modifier_name_spellings 1/0, ui caption_drag_latch
   1/0 Xvfb; both fail-first): compile CLI
