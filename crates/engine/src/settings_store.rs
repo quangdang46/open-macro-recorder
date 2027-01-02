@@ -2451,7 +2451,7 @@ fn garbage_settings_values(
 /// Whether a STRICT-parsed settings document would lose content
 /// going through load + the next save: a known key whose raw value
 /// load had to drop, clamp, reset or mask (`PlaybackSpeed: "fast"`
-/// or `1000`, `SpyMode: "yes"`, a garbage hotkey VK,
+/// or `1000`, `SpyMode: "maybe"`, a garbage hotkey VK,
 /// unmasked modifier bits, an unusable window size) is healed to
 /// the loaded value by the garbage-heal merge — destroying the
 /// original spelling silently, because [`preserve_corrupt_store`]
@@ -2836,11 +2836,31 @@ fn decimal_string_i64(text: &str) -> Option<i64> {
     })
 }
 
+/// The word spellings of a boolean a hand editor writes in a
+/// store field, beyond `true`/`false`: `yes`/`no`, `on`/`off`
+/// and `enabled`/`disabled` (trimmed, ASCII case-insensitive)
+/// — the boolean words the macro flag slots already treat as
+/// flag spellings. Single letters (`y`/`n`/`t`/`f`) stay
+/// ambiguous in a persisted field and yield `None`.
+fn word_bool(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "yes" | "on" | "enabled" => Some(true),
+        "no" | "off" | "disabled" => Some(false),
+        _ => None,
+    }
+}
+
 /// Unambiguous boolean coercion the launcher load applies: a
 /// JSON bool, a registry-DWORD-style integer, an integral
 /// float, or a true/false/integer string. The load itself
 /// coerces through `f64`; the lossy predicates judge the
-/// same spellings exactly via [`exact_coerce_bool`].
+/// same spellings exactly via [`exact_coerce_bool`]. The
+/// settings load additionally accepts the [`word_bool`]
+/// spellings, so this form — which judges whether a stored
+/// settings spelling preserved its value — accepts them too;
+/// [`exact_coerce_bool`] deliberately does not, keeping a
+/// word spelling in the launcher store (whose load does not
+/// accept one yet) lossy and `.bak`-preserved there.
 fn launcher_coerce_bool(value: &serde_json::Value) -> Option<bool> {
     if let Some(b) = value.as_bool() {
         return Some(b);
@@ -2857,7 +2877,7 @@ fn launcher_coerce_bool(value: &serde_json::Value) -> Option<bool> {
     match value.as_str()?.trim() {
         s if s.eq_ignore_ascii_case("true") => Some(true),
         s if s.eq_ignore_ascii_case("false") => Some(false),
-        s => decimal_string_i32(s).map(|n| n != 0),
+        s => word_bool(s).or_else(|| decimal_string_i32(s).map(|n| n != 0)),
     }
 }
 
@@ -3334,10 +3354,12 @@ pub fn scheduled_document_is_lossy(text: &str) -> bool {
 /// for an integer field (`RecordKey: 0.0` / `"0"` is an unbound
 /// hotkey, not the default chord; `NumberOfPlaybacks: "7"` is
 /// 7, not 1) and a numeric or string boolean for a boolean
-/// field (`EnableKeyboardRecording: 0` / `"false"` is off —
-/// dropping it to the `true` default would record the keyboard
-/// the user turned off; the launcher and scheduler stores
-/// coerce the same spellings). An integral value outside `i32`
+/// field (`EnableKeyboardRecording: 0` / `"false"` / `"no"` is
+/// off — dropping it to the `true` default would record the
+/// keyboard the user turned off; the launcher and scheduler
+/// stores coerce the same numeric spellings, and the word
+/// spellings `yes`/`no`/`on`/`off`/`enabled`/`disabled` load
+/// here too, see [`word_bool`]). An integral value outside `i32`
 /// range clamps to the nearest `i32` bound instead of failing
 /// the probe: `PlaybackSpeed: 1000` already clamps to 9 in
 /// [`sanitize_loaded_settings`], so `3000000000` (or its string
@@ -3356,7 +3378,7 @@ pub fn scheduled_document_is_lossy(text: &str) -> bool {
 /// `.bak`-preserves the precision-distinct original.)
 /// Anything ambiguous passes through untouched
 /// and keeps the per-field fallback: non-integral floats,
-/// non-decimal strings (`"700px"`, `"yes"`), booleans in
+/// non-decimal strings (`"700px"`, `"maybe"`), booleans in
 /// numeric fields, and unknown keys. The named spellings
 /// that do coerce are a hotkey field's (`*KeyMod: "Ctrl"`,
 /// see [`hotkey_modifiers_from_name`]; `*Key: "F9"`, see
@@ -3375,7 +3397,7 @@ fn coerce_stored_spelling(
             "WindowTop" | "WindowLeft" | "WindowWidth" | "WindowHeight"
         );
     if is_bool_field {
-        if let Some(b) = exact_coerce_bool(&value) {
+        if let Some(b) = exact_coerce_bool(&value).or_else(|| value.as_str().and_then(word_bool)) {
             return serde_json::json!(b);
         }
         // A fraction rounding onto a nonzero integer through
@@ -13215,7 +13237,7 @@ mod tests {
         // Ambiguous spellings still fall back per field.
         fs::write(
             &path,
-            br#"{"PlaybackSpeed":5.5,"SpyMode":"yes","WindowHeight":"700px","AbortPlayKeyMod":true,"NumberOfPlaybacks":42}"#,
+            br#"{"PlaybackSpeed":5.5,"SpyMode":"maybe","WindowHeight":"700px","AbortPlayKeyMod":true,"NumberOfPlaybacks":42}"#,
         )
         .unwrap();
         let s = load_settings_from(&path);
@@ -13285,7 +13307,7 @@ mod tests {
         // Ambiguous strings still fall back per field.
         fs::write(
             &path,
-            br#"{"PlaybackSpeed":"5.5","SpyMode":"yes","WindowHeight":"700px","AbortPlayKeyMod":"ctrl+banana","NumberOfPlaybacks":42}"#,
+            br#"{"PlaybackSpeed":"5.5","SpyMode":"maybe","WindowHeight":"700px","AbortPlayKeyMod":"ctrl+banana","NumberOfPlaybacks":42}"#,
         )
         .unwrap();
         let s = load_settings_from(&path);
@@ -13294,6 +13316,50 @@ mod tests {
         assert_eq!(s.window_height, -1);
         assert_eq!(s.abort_play_key_mod, HotkeyModifiers::CONTROL);
         assert_eq!(s.number_of_playbacks, 42);
+    }
+
+    /// The word spellings of a boolean a hand editor writes
+    /// (`"yes"`/`"no"`, `"on"`/`"off"`, `"enabled"`/
+    /// `"disabled"`) load as the value they denote, like the
+    /// `"true"`/`"false"` and integer strings: previously
+    /// `EnableKeyboardRecording: "no"` fell back to the `true`
+    /// default and recorded the keyboard the user turned off,
+    /// and `SpyMode: "yes"` silently stayed off. The same words
+    /// are the boolean grammar the macro flag slots and the
+    /// compile CLI already accept. Value-preserving on save
+    /// (no `.bak`), like `"false"`; a non-word string still
+    /// keeps the per-field fallback.
+    #[test]
+    fn word_bool_spellings_load_as_denoted() {
+        let path = temp_file("lenient-word-bools");
+        fs::write(
+            &path,
+            br#"{"EnableKeyboardRecording":"no","SpyMode":" YES ","PauseOnMouse":"on","BlockInputOnPlayback":"Off","HidePlayWnd":"enabled","RecordMouseMoves":"disabled","NumberOfPlaybacks":7}"#,
+        )
+        .unwrap();
+        let s = load_settings_from(&path);
+        assert!(!s.enable_keyboard_recording);
+        assert!(s.spy_mode);
+        assert!(s.pause_on_mouse);
+        assert!(!s.block_input_on_playback);
+        assert!(s.hide_play_wnd);
+        assert!(!s.record_mouse_moves);
+        assert_eq!(s.number_of_playbacks, 7);
+        save_settings_to(&path, &s).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["EnableKeyboardRecording"], serde_json::json!(false));
+        assert_eq!(doc["SpyMode"], serde_json::json!(true));
+        assert!(
+            !path.with_file_name("data.json.bak").exists(),
+            "value-preserving spellings need no backup"
+        );
+
+        // A non-word string still falls back per field.
+        fs::write(&path, br#"{"SpyMode":"maybe","PauseOnMouse":"y"}"#).unwrap();
+        let s = load_settings_from(&path);
+        assert!(!s.spy_mode);
+        assert!(!s.pause_on_mouse);
     }
 
     /// The modifier names the UI itself shows (`Ctrl+Q`,
@@ -13386,7 +13452,7 @@ mod tests {
         let path = temp_file("lenient-nulls");
         fs::write(
             &path,
-            br#"{"PlaybackSpeed":null,"SpyMode":"yes","AbortPlayKeyMod":true,"NumberOfPlaybacks":7}"#,
+            br#"{"PlaybackSpeed":null,"SpyMode":"maybe","AbortPlayKeyMod":true,"NumberOfPlaybacks":7}"#,
         )
         .unwrap();
         let s = load_settings_from(&path);
@@ -14416,7 +14482,7 @@ mod tests {
         let path = temp_file("garbage-matrix");
         fs::write(
             &path,
-            br#"{"WindowTop":2147483647,"WindowLeft":-99999,"WindowWidth":900.5,"WindowHeight":"700px","UiScalePercent":0,"PlaybackSpeed":"fast","SpyMode":"yes","NumberOfPlaybacks":-5,"PauseOnMouse":true,"FutureKey":{"x":1}}"#,
+            br#"{"WindowTop":2147483647,"WindowLeft":-99999,"WindowWidth":900.5,"WindowHeight":"700px","UiScalePercent":0,"PlaybackSpeed":"fast","SpyMode":"maybe","NumberOfPlaybacks":-5,"PauseOnMouse":true,"FutureKey":{"x":1}}"#,
         )
         .unwrap();
         let mut ours = load_settings_from(&path);

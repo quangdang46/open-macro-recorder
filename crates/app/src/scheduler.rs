@@ -771,13 +771,63 @@ fn scheduled_wrapper_document_is_lossy(text: &str) -> bool {
 
 /// STJ accepts `null` for reference-type fields — map it to the same
 /// value the specified consumers see for a null string (`""` file/first_run;
-/// `ParseTime` has `t ?? "09:00"` for `Time`).
+/// `ParseTime` has `t ?? "09:00"` for `Time`). An integral JSON
+/// number is the digit string it spells (`Time: 2130` is the
+/// compact `"2130"` the time parser already fires at 21:30;
+/// `FirstRun: 20990610` is the compact-date string, reaching
+/// the same shaped-date handling that spelling gets): a hand
+/// editor or a sync tool re-typing the value as a number
+/// previously failed
+/// the whole entry's parse, leaving the schedule unparsed and
+/// never running. A fractional number stays an error — `9.5`
+/// could mean 09:05 or 09:30 — as do booleans/objects/arrays,
+/// so the entry is preserved verbatim instead of guessed at.
+/// The lossy predicate already `.bak`-preserves the numeric
+/// spelling the next save heals to a string.
+fn de_string_or_integral<'de, D: serde::Deserializer<'de>>(
+    d: D,
+    default: impl FnOnce() -> String,
+) -> Result<String, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    match &value {
+        serde_json::Value::Null => Ok(default()),
+        serde_json::Value::String(text) => Ok(text.clone()),
+        serde_json::Value::Number(number) => {
+            if let Some(n) = number.as_i64() {
+                return Ok(n.to_string());
+            }
+            if let Some(n) = number.as_u64() {
+                return Ok(n.to_string());
+            }
+            match number.as_f64() {
+                // Integral float/exponent spelling (`930.0`,
+                // `2.13e3`): the integer it denotes, bounded
+                // to the exactly-representable range so the
+                // digit string is the value written.
+                Some(f)
+                    if f.is_finite()
+                        && f.fract() == 0.0
+                        && f.abs() <= 9_007_199_254_740_992.0 =>
+                {
+                    Ok(format!("{}", f as i64))
+                }
+                _ => Err(serde::de::Error::custom(
+                    "scheduled string field is not an integral number",
+                )),
+            }
+        }
+        _ => Err(serde::de::Error::custom(
+            "scheduled string field is not a string",
+        )),
+    }
+}
+
 fn de_string_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+    de_string_or_integral(d, String::new)
 }
 
 fn de_string_time<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(default_time))
+    de_string_or_integral(d, default_time)
 }
 
 fn default_time() -> String {
@@ -885,7 +935,14 @@ pub enum Frequency {
 
 impl<'de> Deserialize<'de> for Frequency {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let s = Option::<String>::deserialize(d)?;
+        // A non-string spelling (`Frequency: 2`, `true`) is an
+        // unrecognized frequency like any unknown name and
+        // falls through to Daily below — it must not fail the
+        // whole entry so the schedule never runs. There is no
+        // ordinal mapping to honour: the stored field is a
+        // plain string, so a number names no frequency.
+        let value = serde_json::Value::deserialize(d)?;
+        let s = value.as_str().map(str::to_string);
         // A case-variant or padded spelling (`weekly`,
         // ` Weekly `) is the frequency the hand editor plainly
         // meant, like a case-variant field name (see
@@ -18604,6 +18661,66 @@ mod tests {
             fs::read(dir.join("scheduled.json.bak")).unwrap(),
             original.as_bytes(),
             "lossy spelling preserved as .bak"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numeric_string_fields_load_instead_of_killing_the_entry() {
+        // A hand editor (or a sync tool that re-types values)
+        // writing a persisted string field as a JSON number —
+        // `Time: 2130`, `FirstRun: 20990610` — failed the whole
+        // entry's parse, so the schedule sat in `unparsed`
+        // preserved verbatim and never ran, even though the
+        // string spellings (`"2130"` compact time) load and
+        // fire as written, and `"20990610"` at least reaches
+        // the shaped-date refusal instead of silence. An
+        // integral
+        // number denotes exactly that digit string. A
+        // non-string `Frequency` likewise failed the entry,
+        // despite every unrecognized frequency spelling falling
+        // through to Daily. A fractional `Time` (`9.5` could be
+        // 09:05 or 09:30) and a numeric `File` stay ambiguous:
+        // those entries remain unparsed and preserved, never
+        // guessed into a schedule.
+        let dir = tmpdir("numericstrings");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scheduled.json");
+        let original = r#"[{"File":"/tmp/a.mcr","Time":2130,"Frequency":"Daily"},
+                {"File":"/tmp/b.mcr","Time":930.0,"Frequency":"Weekly","DayOfWeek":3},
+                {"File":"/tmp/c.mcr","Time":"07:15","Frequency":"OneTime","FirstRun":20990610},
+                {"File":"/tmp/d.mcr","Time":"08:00","Frequency":2},
+                {"File":"/tmp/e.mcr","Time":"08:30","Frequency":true},
+                {"File":"/tmp/f.mcr","Time":9.5,"Frequency":"Daily"},
+                {"File":123,"Time":"08:45","Frequency":"Daily"}]"#;
+        fs::write(&path, original).unwrap();
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load();
+        assert_eq!(store.all.len(), 5, "unparsed: {:?}", store.unparsed);
+        assert_eq!(store.all[0].time, "2130");
+        assert_eq!(parse_time(&store.all[0].time), (21, 30));
+        assert_eq!(store.all[1].time, "930");
+        assert_eq!(parse_time(&store.all[1].time), (9, 30));
+        assert_eq!(store.all[1].frequency, Frequency::Weekly);
+        assert_eq!(store.all[2].first_run, "20990610");
+        // Parity with the string spelling: the compact date is
+        // shaped-but-unsupported, so apply refuses it loudly
+        // (`invalid_first_run`) instead of the entry silently
+        // never running as unparsed.
+        assert!(invalid_first_run(&store.all[2]).is_some());
+        assert_eq!(store.all[3].frequency, Frequency::Daily);
+        assert_eq!(store.all[4].frequency, Frequency::Daily);
+        assert_eq!(store.unparsed.len(), 2, "ambiguous entries preserved");
+        store.save().unwrap();
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains(r#""Time":"2130""#), "{disk}");
+        assert!(disk.contains(r#""FirstRun":"20990610""#), "{disk}");
+        assert!(disk.contains(r#""Time":9.5"#), "unparsed kept verbatim: {disk}");
+        assert_eq!(
+            fs::read(dir.join("scheduled.json.bak")).unwrap(),
+            original.as_bytes(),
+            "healed spelling preserved as .bak"
         );
         let _ = fs::remove_dir_all(&dir);
     }

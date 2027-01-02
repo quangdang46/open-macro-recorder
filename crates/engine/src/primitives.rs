@@ -1116,9 +1116,34 @@ pub fn is_unbound_key_name(key: &str) -> bool {
 /// dialog, `--abortkey`/`--pausekey`) accepts the same names; saving
 /// and display keep the canonical table spelling.
 /// The `KeyCode<n>` escape tolerates ASCII case and leading
-/// padding like the names (see [`keycode_escape_tail`]).
-/// Unknown names return 0.
+/// padding like the names (see [`keycode_escape_tail`]), and a
+/// multi-word name may carry its word separators (`Page Up`,
+/// `Print Screen`, `Caps Lock`, `page-down` — the spellings
+/// keycaps and OS dialogs use) instead of the squashed table
+/// form. Unknown names return 0.
 pub fn vk_by_key_name(key: &str) -> i32 {
+    let vk = vk_by_key_name_unseparated(key);
+    if vk != 0 {
+        return vk;
+    }
+    // Separator retry: no table/alias name contains a space,
+    // underscore or hyphen, so removing them can only turn a
+    // spaced spelling of a known name into that name — never
+    // one known name into another. A lone separator squashes
+    // to nothing and keeps its exact reading above (`-` is
+    // the OEM-minus glyph, `_` stays unknown).
+    let squashed: String = key
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '_' | '-'))
+        .collect();
+    if squashed.is_empty() || squashed == key.trim() {
+        return 0;
+    }
+    vk_by_key_name_unseparated(&squashed)
+}
+
+/// [`vk_by_key_name`] without the spaced-spelling retry.
+fn vk_by_key_name_unseparated(key: &str) -> i32 {
     // `GetCodeByKey`: `key.IndexOf("KeyCode") > -1` (ANY position, not
     // a prefix; culture-sensitive — `Key\u{AD}Code` and `\u{212A}eyCode`
     // match) then `int.Parse(key.Substring(7))` — an absolute UTF-16
@@ -1782,6 +1807,42 @@ mod tests {
         // stored spelling of key 0 on purpose).
         assert_eq!(vk_by_key_name("ZZZ_UNKNOWN_KEY"), 0);
         assert_eq!(vk_by_key_name("none"), 0);
+    }
+
+    #[test]
+    fn vk_by_key_name_accepts_spaced_key_names() {
+        // The multi-word key names are written spaced everywhere
+        // outside the stored tables — keycaps and OS dialogs say
+        // `Page Up`, `Print Screen`, `Caps Lock`, `Num Lock` —
+        // so a hand-authored Keyboard/WAIT FOR USER line, a
+        // settings `*Key` name or `--abortkey "Page Up"` naming
+        // one degraded to key 0 / the field default / a load
+        // error, while the squashed table spelling (`PageUp`)
+        // loaded. Word separators (space, underscore, hyphen,
+        // repeats) between the words of a known name denote the
+        // same key; unknown spaced names still return 0, and a
+        // lone separator keeps its glyph/unknown reading.
+        for (name, vk) in [
+            ("Page Up", 33),
+            ("Page Down", 34),
+            ("Print Screen", 44),
+            ("Caps Lock", 20),
+            ("Num Lock", 144),
+            ("Scroll Lock", 145),
+            ("Back Space", 8),
+            ("page-up", 33),
+            ("PAGE_DOWN", 34),
+            ("Print  Screen", 44),
+            (" Caps\tLock ", 20),
+            ("Space Bar", 32),
+        ] {
+            assert_eq!(vk_by_key_name(name), vk, "{name:?}");
+        }
+        assert_eq!(vk_by_key_name("Page Sideways"), 0);
+        assert_eq!(vk_by_key_name("Banana Split"), 0);
+        assert_eq!(vk_by_key_name("-"), 189);
+        assert_eq!(vk_by_key_name("_"), 0);
+        assert_eq!(vk_by_key_name(" - "), 189);
     }
 
     #[test]
