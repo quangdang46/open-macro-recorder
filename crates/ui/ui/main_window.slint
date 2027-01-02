@@ -102,9 +102,10 @@ export component MainWindow inherits Window {
     in property <color> client-hc-border: #ffffff;
     private property <bool> cap-press-armed: false;
     // Bumped on window deactivation and forwarded to the caption
-    // buttons, clearing a press latch whose button-up landed in
-    // the other app (see caption_button.slint).
-    private property <int> cap-press-cancel-epoch: 0;
+    // buttons and the palette rail, clearing a press latch whose
+    // button-up landed in the other app (see
+    // caption_button.slint / palette_rail.slint).
+    private property <int> press-cancel-epoch: 0;
     callback caption-minimize();
     callback caption-maximize-toggle();
     callback caption-close();
@@ -1256,7 +1257,7 @@ export component MainWindow inherits Window {
                         hc-text: root.caption-hc-text;
                         hc-hover-bg: root.caption-hc-hover-bg;
                         hc-hover-text: root.caption-hc-hover-text;
-                        press-cancel-epoch: root.cap-press-cancel-epoch;
+                        press-cancel-epoch: root.press-cancel-epoch;
                         clicked => {
                             root.caption-minimize();
                             root.dismiss-popup-chrome();
@@ -1271,7 +1272,7 @@ export component MainWindow inherits Window {
                         hc-text: root.caption-hc-text;
                         hc-hover-bg: root.caption-hc-hover-bg;
                         hc-hover-text: root.caption-hc-hover-text;
-                        press-cancel-epoch: root.cap-press-cancel-epoch;
+                        press-cancel-epoch: root.press-cancel-epoch;
                         clicked => {
                             root.caption-maximize-toggle();
                             root.dismiss-popup-chrome();
@@ -1286,7 +1287,7 @@ export component MainWindow inherits Window {
                         hc-text: root.caption-hc-text;
                         hc-hover-bg: root.caption-hc-hover-bg;
                         hc-hover-text: root.caption-hc-hover-text;
-                        press-cancel-epoch: root.cap-press-cancel-epoch;
+                        press-cancel-epoch: root.press-cancel-epoch;
                         clicked => {
                             root.caption-close();
                             root.dismiss-popup-chrome();
@@ -1674,6 +1675,7 @@ export component MainWindow inherits Window {
                     hc-border: root.client-hc-border;
                     entries: root.palette-entries;
                     entries-height: root.palette-entries-height;
+                    press-cancel-epoch: root.press-cancel-epoch;
                     insert-toolbar-visible: root.insert-toolbar-visible;
                     open-index <=> root.palette-open-index;
                     open-y <=> root.palette-open-y;
@@ -2224,10 +2226,11 @@ export component MainWindow inherits Window {
         // the first plain hover move over the caption after
         // returning began a window drag with no button held.
         root.cap-press-armed = false;
-        // Caption-button press latches likewise: a release over
-        // min/max/close after returning must not fire it with no
-        // fresh press (see caption_button.slint).
-        root.cap-press-cancel-epoch += 1;
+        // Caption-button and palette-rail press latches likewise:
+        // a release over min/max/close or a rail button after
+        // returning must not fire it with no fresh press (see
+        // caption_button.slint / palette_rail.slint).
+        root.press-cancel-epoch += 1;
         // Pointer latches too: a scrollbar hold-repeat / row
         // drag / marquee in progress when the window deactivates
         // never sees its button-up (it lands in the other app),
