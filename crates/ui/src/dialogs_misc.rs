@@ -2615,6 +2615,134 @@ mod tests {
         form.hide().unwrap();
     }
 
+    /// Disabling or hiding the playback-speed TrackBar
+    /// mid-drag must end the drag latch. Disable/re-enable
+    /// already ended it (focus/cancel side effects), but
+    /// hiding the dialog (or its tab page) mid-drag did
+    /// not: the button-up lands outside the hidden window
+    /// and is never delivered, so plain pointer movement
+    /// after re-show kept moving the value with no button
+    /// held. (The spinner sibling already ends its
+    /// hold-repeat on disable; see
+    /// `spinner_hold_repeat_stops_on_disable`.)
+    #[test]
+    fn trackbar_drag_stops_on_disable_and_hide() {
+        crate::ui_test_harness::run_on_ui_thread(trackbar_drag_stops_on_disable_and_hide_body);
+    }
+
+    fn trackbar_drag_stops_on_disable_and_hide_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        // TrackBar client (163,56) 156x45 plus the 32px
+        // caption: window x 163..319, y 88..133.
+        let press = |form: &SettingsForm, x: f32| {
+            form.window().dispatch_event(WindowEvent::PointerPressed {
+                position: slint::LogicalPosition::new(x, 110.0),
+                button: PointerEventButton::Left,
+            });
+            pump();
+        };
+        let release = |form: &SettingsForm, x: f32| {
+            form.window().dispatch_event(WindowEvent::PointerReleased {
+                position: slint::LogicalPosition::new(x, 110.0),
+                button: PointerEventButton::Left,
+            });
+            pump();
+        };
+        let moved = |form: &SettingsForm, x: f32| {
+            form.window().dispatch_event(WindowEvent::PointerMoved {
+                position: slint::LogicalPosition::new(x, 110.0),
+            });
+            pump();
+        };
+        let form = SettingsForm::new().unwrap();
+        apply_settings_draft_to_form(&SettingsDraft::from_settings(&Settings::default()), &form);
+        form.set_current_tab(2);
+        form.set_playback_ignore_timeouts(false);
+        form.show().unwrap();
+        pump();
+
+        // Disable mid-drag and re-enable before any release:
+        // the drag must not resume on movement (a grabbed
+        // release-while-disabled happens to clear the latch,
+        // so probe the no-release path), nor after the
+        // eventual release with no button held.
+        press(&form, 241.0);
+        let held = form.get_speed_position();
+        form.set_playback_ignore_timeouts(true);
+        pump();
+        moved(&form, 310.0);
+        form.set_playback_ignore_timeouts(false);
+        pump();
+        moved(&form, 170.0);
+        assert_eq!(
+            form.get_speed_position(),
+            held,
+            "trackbar drag must not resume after disable/re-enable"
+        );
+        release(&form, 170.0);
+
+        // Hide the whole dialog mid-drag (Esc/OK with the
+        // other hand): the button-up lands outside the
+        // hidden window and is never delivered, so re-showing
+        // must not resume the drag on plain movement.
+        press(&form, 241.0);
+        let held = form.get_speed_position();
+        form.hide().unwrap();
+        // Hiding a focused window deactivates it (the OS
+        // event the harness must dispatch explicitly, as in
+        // the spinner deactivation test).
+        form.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        pump();
+        form.show().unwrap();
+        form.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        pump();
+        moved(&form, 170.0);
+        assert_eq!(
+            form.get_speed_position(),
+            held,
+            "trackbar drag must not resume after dialog hide/show"
+        );
+        release(&form, 170.0);
+
+        // Hide the tab page mid-drag and re-show before any
+        // release: movement must not drag either.
+        press(&form, 241.0);
+        let held = form.get_speed_position();
+        form.set_current_tab(0);
+        pump();
+        form.set_current_tab(2);
+        pump();
+        moved(&form, 170.0);
+        assert_eq!(
+            form.get_speed_position(),
+            held,
+            "trackbar drag must not resume after tab hide/re-show"
+        );
+        release(&form, 170.0);
+
+        // A fresh drag still moves the value, and releasing
+        // ends it.
+        press(&form, 170.0);
+        let low = form.get_speed_position();
+        moved(&form, 310.0);
+        let high = form.get_speed_position();
+        assert!(high > low, "fresh drag must move value {low} -> {high}");
+        release(&form, 310.0);
+        moved(&form, 170.0);
+        assert_eq!(form.get_speed_position(), high);
+        form.hide().unwrap();
+    }
+
     /// Bare-key dialog actions are exact bare chords, like the
     /// settings-tab and radio-group arrows: a modified chord is
     /// not the bare key and must fall through. The spin field

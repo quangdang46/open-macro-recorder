@@ -217,6 +217,15 @@ export component WinSpinInt inherits Rectangle {
     // \u00b11 repeating up/down, \u00b12 captured-but-paused.
     private property <int> spin-state: 0;
     private property <int> spin-interval-ms: 500;
+    // Disabling mid-hold ends the repeat latch outright
+    // (the timer is gated on `enabled`, so without this a
+    // re-enable would resume stepping with no button held
+    // whenever the field-focus loss below did not fire).
+    changed enabled => {
+        if (!root.enabled) {
+            root.spin-state = 0;
+        }
+    }
     spin-repeat-timer := Timer {
         interval: root.spin-interval-ms * 1ms;
         running: (root.spin-state == 1 || root.spin-state == -1)
@@ -895,6 +904,14 @@ export component WinTrackBar inherits Rectangle {
     private property <length> groove-h: 5px;
     private property <int> tick-count: Math.round(root.maximum - root.minimum) + 1;
     private property <bool> dragging: false;
+    // Disabling mid-drag ends the drag outright, like the
+    // spinner's repeat latch above: a re-enable must not
+    // resume dragging on plain pointer movement.
+    changed enabled => {
+        if (!root.enabled) {
+            root.dragging = false;
+        }
+    }
     // `TrackBar.OnMouseWheel` accumulates `_cumulativeWheelData`
     // exactly like `UpDownBase` (120 wheel units = 60 slint px per
     // winit LineDelta notch; Shift/Alt/mouse-down suppresses BEFORE
@@ -917,15 +934,18 @@ export component WinTrackBar inherits Rectangle {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
-        // Deactivation mid-drag: the button-up lands in the
-        // other app, so `dragging` stayed latched and plain
-        // pointer movement after reactivation kept moving the
-        // value. The press focuses this scope, so it receives
-        // the deactivation — end the drag there.
+        // Focus loss mid-drag ends the drag, whatever the
+        // reason: on deactivation the button-up lands in the
+        // other app, and on dialog/tab-page hide it lands
+        // outside the hidden window — either way it is never
+        // delivered here, so `dragging` stayed latched and
+        // plain pointer movement after reactivation/re-show
+        // kept moving the value with no button held. The
+        // press focuses this scope, so every such transition
+        // is delivered here (the spinner above likewise
+        // clears its latch on any field focus loss).
         focus-lost(reason) => {
-            if (reason == FocusReason.window-activation) {
-                root.dragging = false;
-            }
+            root.dragging = false;
         }
         accessible-role: slider;
         accessible-label: root.field-label;

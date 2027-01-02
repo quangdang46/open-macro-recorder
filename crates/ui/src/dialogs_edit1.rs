@@ -6281,4 +6281,85 @@ mod tests {
         assert_eq!(form.get_randomize_ms_text().parse::<i64>().unwrap(), held);
         form.hide().unwrap();
     }
+    /// Hiding the dialog mid-hold on a spinner half (Esc/OK
+    /// with the other hand) must end the hold-to-repeat:
+    /// the button-up lands outside the hidden window, so
+    /// without clearing the latch the accelerating repeat
+    /// kept stepping while hidden and after re-show.
+    #[test]
+    fn spinner_hold_repeat_stops_on_dialog_hide() {
+        crate::ui_test_harness::run_on_ui_thread(
+            spinner_hold_repeat_stops_on_dialog_hide_body,
+        );
+    }
+
+    fn spinner_hold_repeat_stops_on_dialog_hide_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn wait(ms: u64) {
+            let step = 20;
+            for _ in 0..(ms / step) {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(step));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = EditDelayForm::new().unwrap();
+        form.set_poll_active(false);
+        form.set_ms_text("1000".into());
+        form.show().unwrap();
+        wait(100);
+        // Milliseconds spinner up-half (see the deactivation
+        // test above for the geometry).
+        let up = slint::LogicalPosition::new(295.0, 98.0);
+        let press = |form: &EditDelayForm| {
+            form.window().dispatch_event(WindowEvent::PointerPressed {
+                position: up,
+                button: PointerEventButton::Left,
+            });
+        };
+        let release = |form: &EditDelayForm| {
+            form.window().dispatch_event(WindowEvent::PointerReleased {
+                position: up,
+                button: PointerEventButton::Left,
+            });
+        };
+        press(&form);
+        wait(60);
+        assert_eq!(form.get_ms_text().as_str(), "1001", "press steps once");
+        form.hide().unwrap();
+        // Hiding a focused window deactivates it (the OS
+        // event the harness must dispatch explicitly, as in
+        // the deactivation test above).
+        form.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        // Well past the 500ms first repeat + accelerating ticks.
+        wait(1000);
+        assert_eq!(
+            form.get_ms_text().as_str(),
+            "1001",
+            "spinner repeat must stop while dialog hidden"
+        );
+        form.show().unwrap();
+        form.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        wait(600);
+        assert_eq!(
+            form.get_ms_text().as_str(),
+            "1001",
+            "spinner repeat must not resume after dialog re-show"
+        );
+        release(&form);
+        wait(60);
+        // A fresh hold still repeats, and releasing stops it.
+        press(&form);
+        wait(1200);
+        let held: i64 = form.get_ms_text().parse().unwrap();
+        assert!(held > 1003, "fresh hold must repeat, ms={held}");
+        release(&form);
+        wait(600);
+        assert_eq!(form.get_ms_text().parse::<i64>().unwrap(), held);
+        form.hide().unwrap();
+    }
+
 }
