@@ -48,7 +48,11 @@ fn fields<'a>(matched: MatchedLine<'a>) -> Result<(&'a str, Vec<&'a str>), Strin
 
 /// Tail of a single-text-field line (`fields[1..]`) re-joined with the
 /// `" : "` separator the line was split on, so authored text containing
-/// the separator round-trips. Missing tail keeps the `array[1]` error.
+/// the separator round-trips. Missing tail keeps the `array[1]` error;
+/// the bare keyword alone is claimed by each parser's
+/// `bare_keywords` instead (blank-detail displayed rows, see
+/// `bare_name_describe_copy_of_blank_detail_commands_loads`), so a
+/// separator with its payload missing (`GOTO :`) stays an error.
 fn joined_tail(fields: &[&str]) -> Result<String, String> {
     field(fields, 1)?;
     Ok(fields[1..].join(" : "))
@@ -289,6 +293,15 @@ impl CommandParser for FlowParser {
             "END REPEAT",
             "EXIT LOOP",
             "PAUSE PLAYBACK",
+            // Blank-detail displayed rows copied bare (see
+            // `bare_name_describe_copy_of_blank_detail_commands_loads`):
+            // an empty label/comment shows no detail text, so the
+            // copy is the name alone and must not hit the prefix
+            // `Substring` error.
+            "LABEL",
+            "COMMENT",
+            "GOTO",
+            "PLAY MACRO",
         ]
     }
 
@@ -311,6 +324,18 @@ impl CommandParser for FlowParser {
                 "ENDREPEAT" | "END REPEAT" => mcr::shared_command(EndRepeatCommand),
                 "EXIT LOOP" => mcr::shared_command(ExitLoopCommand),
                 "PAUSE PLAYBACK" => mcr::shared_command(PausePlaybackCommand),
+                "LABEL" => mcr::shared_command(LabelCommand {
+                    label_name: String::new(),
+                }),
+                "COMMENT" => mcr::shared_command(CommentCommand {
+                    text: String::new(),
+                }),
+                "GOTO" => mcr::shared_command(GotoCommand {
+                    label_name: String::new(),
+                }),
+                "PLAY MACRO" => mcr::shared_command(PlayMacroCommand {
+                    filename: String::new(),
+                }),
                 _ => return Err(format!("no parser for bare `{keyword}`")),
             },
             MatchedLine::Prefixed { keyword, payload } => match keyword {
@@ -568,7 +593,15 @@ fn parse_mouse(fields: &[&str]) -> Result<MouseCommand, String> {
 
 impl CommandParser for InputParser {
     fn bare_keywords(&self) -> &'static [&'static str] {
-        &["PASTE", "CLEAR CLIPBOARD"]
+        &[
+            "PASTE",
+            "CLEAR CLIPBOARD",
+            // Blank-detail displayed rows copied bare.
+            "TYPE TEXT",
+            "TYPE DATE",
+            "TYPE ENVIRONMENT",
+            "SET CLIPBOARD",
+        ]
     }
 
     fn field_keywords(&self) -> &'static [&'static str] {
@@ -589,6 +622,16 @@ impl CommandParser for InputParser {
             MatchedLine::Bare { keyword } => match keyword {
                 "PASTE" => mcr::shared_command(PasteCommand),
                 "CLEAR CLIPBOARD" => mcr::shared_command(ClearClipboardCommand),
+                "TYPE TEXT" => mcr::shared_command(TypeTextCommand {
+                    text: String::new(),
+                }),
+                "TYPE DATE" => mcr::shared_command(TypeDateCommand {
+                    format_string: String::new(),
+                }),
+                "TYPE ENVIRONMENT" => mcr::shared_command(TypeEnvironmentCommand {
+                    var_name: String::new(),
+                }),
+                "SET CLIPBOARD" => mcr::shared_command(SetClipboardCommand::new("")),
                 _ => return Err(format!("no parser for bare `{keyword}`")),
             },
             MatchedLine::Fields { keyword, fields } => match keyword {
@@ -813,7 +856,8 @@ pub struct WaitParser;
 
 impl CommandParser for WaitParser {
     fn bare_keywords(&self) -> &'static [&'static str] {
-        &["WAIT FOR CURSOR"]
+        // WAIT FOR PROCESS: blank-detail displayed row copied bare.
+        &["WAIT FOR CURSOR", "WAIT FOR PROCESS"]
     }
 
     fn field_keywords(&self) -> &'static [&'static str] {
@@ -832,6 +876,12 @@ impl CommandParser for WaitParser {
         Ok(match matched {
             MatchedLine::Bare { keyword } => match keyword {
                 "WAIT FOR CURSOR" => mcr::shared_command(WaitForCursorCommand::new()),
+                "WAIT FOR PROCESS" => mcr::shared_command(WaitForProcessCommand {
+                    process_name: String::new(),
+                    exists: true,
+                    pause_in_milliseconds: 0,
+                    treat_as_regex: false,
+                }),
                 _ => return Err(format!("no parser for bare `{keyword}`")),
             },
             MatchedLine::Fields { keyword, fields } => match keyword {
@@ -1107,6 +1157,18 @@ fn search_region(field_text: &str) -> Result<Option<Rect>, String> {
 }
 
 impl CommandParser for IfParser {
+    fn bare_keywords(&self) -> &'static [&'static str] {
+        // Blank-detail displayed rows copied bare.
+        &[
+            "IF MESSAGE",
+            "IF FILE EXISTS",
+            "IF CLIPBOARD",
+            "IF WINDOW EXISTS",
+            "IF WINDOW IN FOCUS",
+            "IF PROCESS EXISTS",
+        ]
+    }
+
     fn field_keywords(&self) -> &'static [&'static str] {
         &[
             "IF MESSAGE",
@@ -1129,6 +1191,35 @@ impl CommandParser for IfParser {
     }
 
     fn build(&self, matched: MatchedLine<'_>) -> Result<SharedCommand, String> {
+        if let MatchedLine::Bare { keyword } = matched {
+            return Ok(match keyword {
+                "IF MESSAGE" => mcr::shared_command(IfMessageCommand {
+                    message_text: String::new(),
+                }),
+                "IF FILE EXISTS" => mcr::shared_command(IfFileExistsCommand {
+                    filename: String::new(),
+                }),
+                "IF CLIPBOARD" => mcr::shared_command(IfClipboardCommand {
+                    compared_text: String::new(),
+                    contains: false,
+                    not_equals: false,
+                    compare_type: ClipboardCompareType::Equals,
+                }),
+                "IF WINDOW EXISTS" => mcr::shared_command(IfWindowExistsCommand {
+                    window_name: String::new(),
+                    treat_as_regex: false,
+                }),
+                "IF WINDOW IN FOCUS" => mcr::shared_command(IfWindowInFocusCommand {
+                    window_name: String::new(),
+                    treat_as_regex: false,
+                }),
+                "IF PROCESS EXISTS" => mcr::shared_command(IfProcessExistsCommand {
+                    process_name: String::new(),
+                    treat_as_regex: false,
+                }),
+                _ => return Err(format!("no parser for bare `{keyword}`")),
+            });
+        }
         let (keyword, fields) = fields(matched)?;
         Ok(match keyword {
             // Single-text-field like TYPE TEXT: re-join the tail so
@@ -1933,8 +2024,8 @@ mod tests {
         // while payload colons stay verbatim and unknown lines
         // still skip.
         let round_trip = |line: &str| -> String {
-            let cmds = crate::mcr::parse_commands(line)
-                .unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            let cmds =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
             assert_eq!(cmds.len(), 1, "`{line}`");
             let saved = cmds[0].lock().unwrap().to_line();
             let cmds = crate::mcr::parse_commands(&saved).unwrap();
@@ -3347,5 +3438,83 @@ mod tests {
         // A present but malformed payload still errors.
         assert!(crate::mcr::parse_commands("FIND IMAGE : Qk1G").is_err());
         assert!(crate::mcr::parse_commands("IF IMAGE : Qk1G").is_err());
+    }
+
+    #[test]
+    fn bare_name_describe_copy_of_blank_detail_commands_loads() {
+        // The single-text-detail commands show one detail column
+        // that is legitimately blank — an empty COMMENT/MESSAGE
+        // BOX/TYPE TEXT, a prompt-mode SET CLIPBOARD (its stored
+        // text is masked blank), an Empty-compare IF CLIPBOARD, an
+        // unnamed window/process wait. Copying that displayed row
+        // into a `.mcr` produces the bare keyword, which aborted
+        // the whole macro load on the missing text field, even
+        // though the same state written with the separator
+        // (`TYPE TEXT : `) loads and re-saves canonically — the
+        // blank-detail sibling of the FIND IMAGE/IF IMAGE/RUN
+        // CSHARP bare-name rescue above. Only the bare name is
+        // rescued, at the empty-text defaults; commands whose
+        // detail column is never blank (numeric, chord, mode,
+        // rect) keep their truncated-line errors.
+        let cases = [
+            ("LABEL", "LABEL : "),
+            ("comment", "COMMENT : "),
+            ("GOTO", "GOTO : "),
+            ("PLAY MACRO", "PLAY MACRO : "),
+            ("TYPE TEXT", "TYPE TEXT : "),
+            ("TYPE DATE", "TYPE DATE : "),
+            ("TYPE ENVIRONMENT", "TYPE ENVIRONMENT : "),
+            (
+                "SET CLIPBOARD",
+                "SET CLIPBOARD :  : 0 : Please enter the text to store in clipboard:",
+            ),
+            ("WAIT FOR PROCESS", "WAIT FOR PROCESS :  : appear : 0 : 0"),
+            ("IF MESSAGE", "IF MESSAGE : "),
+            ("IF FILE EXISTS", "IF FILE EXISTS : "),
+            ("IF CLIPBOARD", "IF CLIPBOARD EQUALS :  : 0 : 0"),
+            ("IF WINDOW EXISTS", "IF WINDOW EXISTS :  : 0"),
+            ("IF WINDOW IN FOCUS", "IF WINDOW IN FOCUS :  : 0"),
+            ("IF PROCESS EXISTS", "IF PROCESS EXISTS :  : 0"),
+            ("MESSAGE BOX", "MESSAGE BOX : "),
+            ("OPEN URL", "OPEN WEBSITE : "),
+            ("DELETE FILE", "DELETE FILE : "),
+            ("DIAL-UP/VPN", "RASCONNECT : "),
+            ("CLOSE WINDOW", "CLOSE WINDOW :  : 0"),
+            ("SWITCH TO WINDOW", "SWITCH TO WINDOW :  : 0"),
+        ];
+        for (line, canonical) in cases {
+            let commands =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
+            // The re-saved canonical line reloads as itself.
+            let reloaded = crate::mcr::parse_commands(canonical)
+                .unwrap_or_else(|e| panic!("reparse `{canonical}`: {e}"));
+            assert_eq!(reloaded[0].lock().unwrap().to_line(), canonical);
+        }
+        // A bare name inside a macro no longer aborts the load
+        // of the commands around it.
+        let commands = crate::mcr::parse_commands("DELAY : 5\nCOMMENT\nDELAY : 6").unwrap();
+        assert_eq!(commands.len(), 3);
+        // Detail columns that are never blank keep their
+        // truncated-line errors.
+        for line in [
+            "REPEAT",
+            "SHUTDOWN",
+            "INCREMENT CLIPBOARD",
+            "IF ITERATION",
+            "WAIT FOR WINDOW",
+            "WAIT FOR USER",
+            "MOUSE",
+            "KEYBOARD",
+            "MOVE WINDOW",
+            "FIND PIXEL",
+            // A separator with its payload missing is not the
+            // bare displayed row.
+            "GOTO :",
+            "TYPE TEXT :",
+        ] {
+            assert!(crate::mcr::parse_commands(line).is_err(), "{line}");
+        }
     }
 }
