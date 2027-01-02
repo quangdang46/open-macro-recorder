@@ -7,6 +7,25 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  9c429620, targeted green `-j1` flock on merged head:
+  engine describe 12/0, ui hold_to_repeat 4/0 Xvfb;
+  both fail-first): COPY FILE with a blank destination
+  copied as `COPY FILE : from.txt`, bare COPY/OPEN FILE
+  rows, and WAIT FOR USER chords with an unnamed key
+  (displayed as bare modifiers or blank) aborted the
+  whole macro load; they now load empty destination /
+  empty defaults / key 0 keeping modifiers, mode and
+  timeout, re-save canonical, malformed neighbours
+  still error. Calendar nav hold-repeat latched when
+  the held direction reached the MinDate/MaxDate bound
+  and its TouchArea disabled itself, swallowing the
+  release; nav-step now clears the latch once the held
+  direction is exhausted. Residuals: unnamed VK code
+  unrecoverable from display (inherent), separator in
+  COPY/OPEN first column still ambiguous, spinner
+  re-enable-while-held not demonstrated, real mouse/
+  MonthCalendar DOC-20; decisions/glyph-halftone.
+- Two more audit slices merged 2027-01-02 (merged head
   2d35d22b, targeted green `-j1` flock on merged head:
   engine bare_name 7/0, ui hold_to_repeat 3/0 Xvfb;
   both fail-first): single-text-detail commands whose
