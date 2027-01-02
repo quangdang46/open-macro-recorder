@@ -7,6 +7,24 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  f8871264, targeted green `-j1` flock on merged head:
+  engine open_file_describe_copy_with_separator_in_arguments_loads
+  1/0, ui menu_mode_state_clears 2/0 Xvfb; both
+  fail-first): OPEN FILE arguments containing a flag-like
+  `0`/`1` separator segment (e.g. `--count : 1 : --verbose`)
+  reloaded truncated with run-as-administrator flipped;
+  a flag anchoring the last field now wins past canonical
+  length, pinned extra-field readings unchanged. Menu-mode
+  state survived deactivation with no focus holder (Slint
+  delivers WindowActiveChanged only to the focus item, bare
+  Alt dead); kb scope now takes initial focus, shell still
+  moves focus to the command list at startup. Residuals:
+  describe copies with no anchored flag stay positional
+  (`a : 1`, `a : yes` fixture-pinned), deactivation
+  mid-drag pointer latch, separator in OPEN FILE filename /
+  COPY FILE source (dialog-refused by design); real DOC-20;
+  maintainer decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   5bee237f, targeted green `-j1` flock on merged head:
   engine open_file_describe_copy_with_separator_in_arguments_loads
   1/0, ui menu_mode_state_clears_on_window_deactivation
