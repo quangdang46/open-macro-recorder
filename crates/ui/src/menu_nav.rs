@@ -3291,4 +3291,123 @@ mod tests {
         assert_eq!(codes.borrow().as_slice(), &[7, 7, 6]);
         win.hide().unwrap();
     }
+
+    /// Deactivation mid-press on the command-list scrollbar arrow
+    /// must end the hold-to-repeat: Slint synthesizes no pointer
+    /// cancel on deactivation, and the button-up lands in the
+    /// other app, so the repeat timers (gated only on the latched
+    /// action) kept line-scrolling the list while the window was
+    /// inactive — and kept going after Alt+Tab back until the
+    /// scrollbar was clicked again. The desktop UI loses capture
+    /// on deactivation and the repeat stops; a fresh press is
+    /// required to scroll again.
+    #[test]
+    fn scrollbar_hold_repeat_stops_on_window_deactivation() {
+        crate::ui_test_harness::run_on_ui_thread(
+            scrollbar_hold_repeat_stops_on_window_deactivation_body,
+        );
+    }
+
+    fn scrollbar_hold_repeat_stops_on_window_deactivation_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn wait(ms: u64) {
+            let step = 20;
+            for _ in 0..(ms / step) {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(step));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let win = crate::MainWindow::new().unwrap();
+        win.on_chord_action(|_, _, _, _, _| "".into());
+        let rows: Vec<crate::CommandRow> = (0..200)
+            .map(|i| crate::CommandRow {
+                name: format!("DELAY {i}").into(),
+                col2: Default::default(),
+                col3: Default::default(),
+                col4: Default::default(),
+                icon: slint::Image::default(),
+                color: slint::Color::from_rgb_u8(0, 0, 0),
+                detail_color: slint::Color::from_rgb_u8(0, 0, 0),
+                indent: 0,
+                selected: false,
+            })
+            .collect();
+        win.set_command_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+        win.window()
+            .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                892.0, 698.0,
+            )));
+        win.show().unwrap();
+        wait(100);
+        win.invoke_focus_command_list();
+        wait(100);
+        // Scroll-down arrow at the preferred 892x698 size: caption
+        // 32 + menu 24 + toolbar 34, list inset y+5, header 21,
+        // viewport 579 — the arrow occupies y 678..695; the track
+        // is x 867..884 with the press zone clear of the 8px
+        // resize borders (x < 884, y < 690).
+        let arrow = slint::LogicalPosition::new(871.0, 686.0);
+        let press_arrow = |win: &crate::MainWindow| {
+            win.window().dispatch_event(WindowEvent::PointerPressed {
+                position: arrow,
+                button: PointerEventButton::Left,
+            });
+        };
+        let release_arrow = |win: &crate::MainWindow| {
+            win.window().dispatch_event(WindowEvent::PointerReleased {
+                position: arrow,
+                button: PointerEventButton::Left,
+            });
+        };
+        press_arrow(&win);
+        wait(60);
+        let stepped = win.get_command_list_scroll_y();
+        assert!(
+            stepped > 0.0,
+            "arrow press must line-scroll once, scroll-y={stepped}"
+        );
+        // Deactivate mid-hold (Alt+Tab while holding); the
+        // button-up is never delivered here. Well past the 200ms
+        // repeat delay + several 50ms repeats, the scroll offset
+        // must not have moved again.
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        wait(700);
+        assert_eq!(
+            win.get_command_list_scroll_y(),
+            stepped,
+            "hold-repeat must stop on deactivation, not keep scrolling"
+        );
+        // Reactivation must not resume the latched repeat either.
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        wait(400);
+        assert_eq!(
+            win.get_command_list_scroll_y(),
+            stepped,
+            "hold-repeat must not resume after reactivation"
+        );
+        release_arrow(&win);
+        wait(60);
+        // A fresh press still repeats while held, and releasing
+        // still stops it (the clear must not break the normal
+        // hold path).
+        press_arrow(&win);
+        wait(700);
+        let held = win.get_command_list_scroll_y();
+        assert!(
+            held > stepped + 17.0,
+            "fresh hold must repeat past one line, scroll-y={held} stepped={stepped}"
+        );
+        release_arrow(&win);
+        wait(400);
+        assert_eq!(
+            win.get_command_list_scroll_y(),
+            held,
+            "release must stop the repeat"
+        );
+        win.hide().unwrap();
+    }
 }
