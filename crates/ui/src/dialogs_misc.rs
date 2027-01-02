@@ -5855,6 +5855,84 @@ mod tests {
         form.hide().unwrap();
     }
 
+    /// Deactivation mid checkbox-press must cancel the press,
+    /// like the button latch above: checkbox/radio/link have
+    /// no pressed paint, but their TouchArea still considers
+    /// a release after Alt+Tab back a click, so the box
+    /// toggled (radio selected / link fired) with no fresh
+    /// press. The press focuses the control's key scope, so
+    /// deactivation is delivered there. Covers the shared
+    /// DlgCheckBox (Welcome "Don't show this at startup");
+    /// DlgRadioButton/QuestionLink and the Win* copies in
+    /// misc_widgets share the same latch shape.
+    #[test]
+    fn checkbox_press_does_not_survive_deactivation() {
+        crate::ui_test_harness::run_on_ui_thread(
+            checkbox_press_does_not_survive_deactivation_body,
+        );
+    }
+
+    fn checkbox_press_does_not_survive_deactivation_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = WelcomeForm::new().unwrap();
+        form.show().unwrap();
+        pump();
+        // cbDisable client (12,106) 17px tall; +32px caption.
+        let press = |form: &WelcomeForm| {
+            form.window().dispatch_event(WindowEvent::PointerPressed {
+                position: slint::LogicalPosition::new(20.0, 146.0),
+                button: PointerEventButton::Left,
+            });
+            pump();
+        };
+        let release = |form: &WelcomeForm| {
+            form.window().dispatch_event(WindowEvent::PointerReleased {
+                position: slint::LogicalPosition::new(20.0, 146.0),
+                button: PointerEventButton::Left,
+            });
+            pump();
+        };
+        assert!(!form.get_disable_startup());
+        // Press, Alt+Tab away and back, release over it with
+        // no fresh press: must not toggle.
+        press(&form);
+        form.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        pump();
+        form.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        pump();
+        release(&form);
+        assert!(
+            !form.get_disable_startup(),
+            "stale release after deactivation must not toggle the checkbox"
+        );
+        // A fresh press after returning (no intervening
+        // release was needed above; this press is new) still
+        // toggles once, and a normal click toggles back.
+        press(&form);
+        release(&form);
+        assert!(
+            form.get_disable_startup(),
+            "fresh press after deactivation must still toggle the checkbox"
+        );
+        press(&form);
+        release(&form);
+        assert!(
+            !form.get_disable_startup(),
+            "normal checkbox click must toggle back"
+        );
+        form.hide().unwrap();
+    }
+
     /// The recent-files ListBox must answer native type-ahead:
     /// printable chars typed in quick succession accumulate a
     /// case-insensitive prefix and pick the matching entry

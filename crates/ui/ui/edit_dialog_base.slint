@@ -1285,6 +1285,12 @@ export component DlgCheckBox inherits Rectangle {
     in-out property <bool> checked: false;
     in property <bool> enabled: true;
     in property <string> text: "";
+    // Explicit press latch (DlgButton sibling): Slint keeps the
+    // TouchArea pressed across window deactivation, so a stale
+    // release after Alt+Tab back fired this control with no
+    // fresh press. Set on left press, cleared on click/cancel
+    // and on focus loss of the key scope the press focuses.
+    private property <bool> press-live: false;
     height: 17px;
     width: 16px + lbl.preferred-width;
 
@@ -1329,6 +1335,13 @@ export component DlgCheckBox inherits Rectangle {
             }
         }
 
+        // Focus loss mid-press ends the press (see press-live).
+        changed has-focus => {
+            if (!self.has-focus) {
+                root.press-live = false;
+            }
+        }
+
         lbl := Text {
             x: 18px;
             y: (parent.height - self.height) / 2;
@@ -1342,12 +1355,20 @@ export component DlgCheckBox inherits Rectangle {
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
                     kb-scope.focus();
+                    if (ev.button == PointerEventButton.left) {
+                        root.press-live = true;
+                    }
+                } else if (ev.kind == PointerEventKind.cancel) {
+                    root.press-live = false;
                 }
             }
             clicked => {
-                if (root.enabled) {
-                    root.checked = !root.checked;
-                    root.toggled();
+                if (root.press-live) {
+                    root.press-live = false;
+                    if (root.enabled) {
+                        root.checked = !root.checked;
+                        root.toggled();
+                    }
                 }
             }
         }
@@ -1393,6 +1414,12 @@ export component DlgRadioButton inherits Rectangle {
     /// checked radio. Bind this to the same expression as `checked` so
     /// exactly one radio per group stays in the Tab order.
     in property <bool> tab-stop: true;
+    // Explicit press latch (DlgButton sibling): Slint keeps the
+    // TouchArea pressed across window deactivation, so a stale
+    // release after Alt+Tab back fired this control with no
+    // fresh press. Set on left press, cleared on click/cancel
+    // and on focus loss of the key scope the press focuses.
+    private property <bool> press-live: false;
     height: 17px;
     width: 18px + lbl.preferred-width;
 
@@ -1442,6 +1469,13 @@ export component DlgRadioButton inherits Rectangle {
         arrow-prev => { root.arrow-prev(); }
         arrow-next => { root.arrow-next(); }
 
+        // Focus loss mid-press ends the press (see press-live).
+        changed has-focus => {
+            if (!self.has-focus) {
+                root.press-live = false;
+            }
+        }
+
         lbl := Text {
             x: 18px;
             y: (parent.height - self.height) / 2;
@@ -1455,9 +1489,19 @@ export component DlgRadioButton inherits Rectangle {
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
                     kb-scope.focus();
+                    if (ev.button == PointerEventButton.left) {
+                        root.press-live = true;
+                    }
+                } else if (ev.kind == PointerEventKind.cancel) {
+                    root.press-live = false;
                 }
             }
-            clicked => { root.clicked(); }
+            clicked => {
+                if (root.press-live) {
+                    root.press-live = false;
+                    root.clicked();
+                }
+            }
         }
 
         fr := WinFocusRect {
@@ -2778,6 +2822,12 @@ export component QuestionLink inherits Rectangle {
     /// field it explains, and a dialog can carry two of them (the
     /// Mouse dialog's offset vs randomize links). Empty keeps "Help".
     in property <string> accessible-name: "";
+    // Explicit press latch (DlgButton sibling): Slint keeps the
+    // TouchArea pressed across window deactivation, so a stale
+    // release after Alt+Tab back fired this control with no
+    // fresh press. Set on left press, cleared on click/cancel
+    // and on focus loss of the key scope the press focuses.
+    private property <bool> press-live: false;
 
     // the desktop UI keyboard focus: LinkLabel is a tab stop, Space "clicks" the
     // link, and the dotted focus rectangle shows while focused.
@@ -2792,6 +2842,13 @@ export component QuestionLink inherits Rectangle {
         // LinkLabel activates on Enter as well as Space.
         enter-activates: true;
         space-pressed => { if (root.enabled) { root.clicked(); } }
+
+        // Focus loss mid-press ends the press (see press-live).
+        changed has-focus => {
+            if (!self.has-focus) {
+                root.press-live = false;
+            }
+        }
 
         link-text := Text {
             width: 100%;
@@ -2824,9 +2881,19 @@ export component QuestionLink inherits Rectangle {
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
                     kb-scope.focus();
+                    if (ev.button == PointerEventButton.left) {
+                        root.press-live = true;
+                    }
+                } else if (ev.kind == PointerEventKind.cancel) {
+                    root.press-live = false;
                 }
             }
-            clicked => { root.clicked(); }
+            clicked => {
+                if (root.press-live) {
+                    root.press-live = false;
+                    root.clicked();
+                }
+            }
         }
 
         fr := WinFocusRect {
