@@ -2211,6 +2211,12 @@ export component MainWindow inherits Window {
     /// delivered the deactivation to (`kb` or the command list).
     function dismiss-on-deactivation() {
         root.f10-down = false;
+        // Caption press latch too: a press on the caption arms
+        // the first-move window-drag handoff, and its button-up
+        // lands in the other app on deactivation — without this
+        // the first plain hover move over the caption after
+        // returning began a window drag with no button held.
+        root.cap-press-armed = false;
         // Pointer latches too: a scrollbar hold-repeat / row
         // drag / marquee in progress when the window deactivates
         // never sees its button-up (it lands in the other app),

@@ -3410,4 +3410,94 @@ mod tests {
         );
         win.hide().unwrap();
     }
+
+    /// Caption drag latch on deactivation: a left press on the
+    /// caption arms `cap-press-armed`, and the first move while
+    /// armed hands the window drag to the platform. Alt+Tab
+    /// while holding the caption means the button-up lands in
+    /// the other app and is never delivered here, so without a
+    /// deactivation clear the latch stayed armed and the first
+    /// plain hover move over the caption after returning
+    /// started a window drag with no button held.
+    #[test]
+    fn caption_drag_latch_stops_on_window_deactivation() {
+        crate::ui_test_harness::run_on_ui_thread(
+            caption_drag_latch_stops_on_window_deactivation_body,
+        );
+    }
+
+    fn caption_drag_latch_stops_on_window_deactivation_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        fn wait(ms: u64) {
+            let step = 20;
+            for _ in 0..(ms / step) {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(step));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let win = crate::MainWindow::new().unwrap();
+        win.on_chord_action(|_, _, _, _, _| "".into());
+        let drags = Rc::new(Cell::new(0));
+        {
+            let drags = Rc::clone(&drags);
+            win.on_caption_drag_begin(move || drags.set(drags.get() + 1));
+        }
+        win.window()
+            .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                892.0, 698.0,
+            )));
+        win.show().unwrap();
+        wait(100);
+        win.invoke_focus_command_list();
+        wait(100);
+        // Caption bar (32px tall), clear of the caption buttons.
+        // Moves are 2px: a larger move crosses WindowMoveArea's
+        // own drag threshold on Linux and is consumed by the
+        // native window move before the TouchArea sees it.
+        let caption = slint::LogicalPosition::new(400.0, 16.0);
+        win.window().dispatch_event(WindowEvent::PointerPressed {
+            position: caption,
+            button: PointerEventButton::Left,
+        });
+        wait(60);
+        // Deactivate mid-press; the button-up is never delivered
+        // to this window. Reactivate and hover-move over the
+        // caption: no drag may begin without a fresh press.
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(false));
+        wait(60);
+        win.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        wait(60);
+        win.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(402.0, 16.0),
+        });
+        wait(60);
+        assert_eq!(
+            drags.get(),
+            0,
+            "plain hover after deactivation must not begin a caption drag"
+        );
+        // A fresh press + move still begins the drag exactly once.
+        win.window().dispatch_event(WindowEvent::PointerPressed {
+            position: caption,
+            button: PointerEventButton::Left,
+        });
+        wait(60);
+        win.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(402.0, 16.0),
+        });
+        wait(60);
+        assert_eq!(drags.get(), 1, "fresh caption press+move must drag");
+        win.window().dispatch_event(WindowEvent::PointerReleased {
+            position: slint::LogicalPosition::new(402.0, 16.0),
+            button: PointerEventButton::Left,
+        });
+        wait(60);
+        win.hide().unwrap();
+    }
 }

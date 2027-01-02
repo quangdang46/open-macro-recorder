@@ -6202,4 +6202,83 @@ mod tests {
         assert_eq!(form.get_ms_text().parse::<i64>().unwrap(), held);
         form.hide().unwrap();
     }
+
+    /// Disabling a NumericUpDown mid-hold must end the
+    /// hold-to-repeat latch: the spinner halves' TouchAreas are
+    /// `enabled: root.enabled`, so a pointer-up delivered while
+    /// disabled is swallowed, and the repeat timer is gated on
+    /// `enabled` — without clearing the latch, re-enabling the
+    /// control (here the Randomize checkbox toggling the
+    /// random-ms spinner) resumes stepping with no button held.
+    #[test]
+    fn spinner_hold_repeat_stops_on_disable() {
+        crate::ui_test_harness::run_on_ui_thread(
+            spinner_hold_repeat_stops_on_disable_body,
+        );
+    }
+
+    fn spinner_hold_repeat_stops_on_disable_body() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn wait(ms: u64) {
+            let step = 20;
+            for _ in 0..(ms / step) {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(step));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let form = EditDelayForm::new().unwrap();
+        form.set_poll_active(false);
+        form.set_randomize(true);
+        form.set_randomize_ms_text("100".into());
+        form.show().unwrap();
+        wait(100);
+        // Random-ms spinner up-half: field at client (334,277)
+        // 110 wide, caption 32 — spinner column x 425..443,
+        // up half y 309..319.
+        let up = slint::LogicalPosition::new(434.0, 314.0);
+        let press = |form: &EditDelayForm| {
+            form.window().dispatch_event(WindowEvent::PointerPressed {
+                position: up,
+                button: PointerEventButton::Left,
+            });
+        };
+        let release = |form: &EditDelayForm| {
+            form.window().dispatch_event(WindowEvent::PointerReleased {
+                position: up,
+                button: PointerEventButton::Left,
+            });
+        };
+        press(&form);
+        wait(60);
+        assert_eq!(
+            form.get_randomize_ms_text().as_str(),
+            "101",
+            "press steps once"
+        );
+        // Disable mid-hold, release while disabled (the up is
+        // swallowed by the disabled TouchArea), then re-enable:
+        // the repeat must not resume on its own.
+        form.set_randomize(false);
+        wait(60);
+        release(&form);
+        wait(60);
+        form.set_randomize(true);
+        wait(1200);
+        assert_eq!(
+            form.get_randomize_ms_text().as_str(),
+            "101",
+            "spinner repeat must not resume after disable/release/re-enable"
+        );
+        // A fresh hold still repeats, and releasing stops it.
+        press(&form);
+        wait(1200);
+        let held: i64 = form.get_randomize_ms_text().parse().unwrap();
+        assert!(held > 103, "fresh hold must repeat, ms={held}");
+        release(&form);
+        wait(600);
+        assert_eq!(form.get_randomize_ms_text().parse::<i64>().unwrap(), held);
+        form.hide().unwrap();
+    }
 }
