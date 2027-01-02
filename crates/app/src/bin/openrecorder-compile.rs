@@ -4,8 +4,8 @@
 //! ```text
 //! openrecorder-compile <input.mcr> -o <output.exe>
 //!     [--runner <path/to/openrecorder-run>]
-//!     [--abortkey <vk|name>] [--abortkeymod <0-15>]
-//!     [--pausekey <vk|name>] [--pausekeymod <0-15>]
+//!     [--abortkey <vk|name>] [--abortkeymod <0-15|names>]
+//!     [--pausekey <vk|name>] [--pausekeymod <0-15|names>]
 //!     [--hideplaybox[=true|false]] [--blockinput[=true|false]]
 //!     [--licensed[=true|false]] [--force]
 //! ```
@@ -68,8 +68,8 @@ struct Args {
 }
 
 const USAGE: &str = "usage: openrecorder-compile <input.mcr> -o|--output <output.exe> \
-     [--runner <path>] [--abortkey <vk|name>] [--abortkeymod <n>] \
-     [--pausekey <vk|name>] [--pausekeymod <n>] \
+     [--runner <path>] [--abortkey <vk|name>] [--abortkeymod <n|names>] \
+     [--pausekey <vk|name>] [--pausekeymod <n|names>] \
      [--hideplaybox[=true|false]] [--blockinput[=true|false]] \
      [--licensed[=true|false]] [--force]\n\
      (long options also accept --name=value; use -- before a dash-leading \
@@ -175,17 +175,30 @@ fn parse_mod(value: &str, flag: &str) -> Result<i32> {
     if value.trim().is_empty() {
         bail!("{flag} requires a non-empty value");
     }
+    // The modifier names from the chord label (`Ctrl+Alt`) load
+    // as the bitmask they denote, like the settings/launcher
+    // stores accept and like `parse_key` accepts the key name:
+    // only the raw number worked here, so the spelling every
+    // other surface shows failed. Unknown or contradictory
+    // names (`Ctrl+Banana`, `None+Ctrl`) stay errors below.
+    if let Some(v) = eng::settings_store::hotkey_modifiers_from_name(value.trim()) {
+        return Ok(v);
+    }
     // Name the flag the user actually typed (like `parse_bool_flag`
     // does) instead of a generic `--*mod`, and keep the message to
     // the expected shape rather than a raw integer-parse error.
     let v: i32 = value.trim().parse().map_err(|_| {
         anyhow::anyhow!(
-            "{flag} expects a HotkeyModifiers bitmask 0-15, got `{}`",
+            "{flag} expects a HotkeyModifiers bitmask 0-15 or modifier names \
+             (e.g. Ctrl+Alt), got `{}`",
             app::bounded_display_line(value)
         )
     })?;
     if !(0..=15).contains(&v) {
-        bail!("{flag} expects a HotkeyModifiers bitmask 0-15, got {v}");
+        bail!(
+            "{flag} expects a HotkeyModifiers bitmask 0-15 or modifier names \
+             (e.g. Ctrl+Alt), got {v}"
+        );
     }
     Ok(v)
 }
@@ -2061,7 +2074,7 @@ mod tests {
             let msg = format!("{err:#}");
             assert!(
                 msg.contains(&format!(
-                    "{flag} expects a HotkeyModifiers bitmask 0-15, got"
+                    "{flag} expects a HotkeyModifiers bitmask 0-15 or modifier names"
                 )),
                 "{flag} {bad}: {msg}"
             );
@@ -2076,6 +2089,59 @@ mod tests {
             format!("{err:#}").contains("--licensed expects true or false, got `1`"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn modifier_name_spellings_load_as_named() {
+        // The key options accept the key name the chord label
+        // shows (`--abortkey Q`), and the settings/launcher
+        // stores accept the modifier names from that same label
+        // (`Ctrl+Alt`), but the modifier options only took the
+        // raw bitmask: `--abortkeymod Ctrl+Alt` failed even
+        // though it names the chord plainly. The named forms
+        // load as the bitmask they denote, for both hotkeys;
+        // numeric values and unknown/contradictory names keep
+        // their existing readings and errors.
+        for (spelling, expected) in [
+            ("Ctrl", 2),
+            ("control", 2),
+            ("Ctrl+Alt", 3),
+            ("Shift+Ctrl+Alt+Windows", 15),
+            ("win", 8),
+            ("none", 0),
+            (" Ctrl + Alt ", 3),
+            ("2", 2),
+            ("0", 0),
+        ] {
+            let a = args_of(
+                parse(&["in.mcr", "-o", "out.exe", "--abortkeymod", spelling])
+                    .unwrap_or_else(|e| panic!("--abortkeymod {spelling:?}: {e:#}")),
+            );
+            assert_eq!(
+                a.settings.abort_play_key_mod.0, expected,
+                "--abortkeymod {spelling:?}"
+            );
+            let a = args_of(
+                parse(&[
+                    "in.mcr",
+                    "-o",
+                    "out.exe",
+                    &format!("--pausekeymod={spelling}"),
+                ])
+                .unwrap_or_else(|e| panic!("--pausekeymod={spelling:?}: {e:#}")),
+            );
+            assert_eq!(
+                a.settings.pause_play_key_mod.0, expected,
+                "--pausekeymod={spelling:?}"
+            );
+        }
+        for bad in ["bogus", "Ctrl+Banana", "None+Ctrl", "16", "-1"] {
+            let err = parse(&["in.mcr", "-o", "out.exe", "--abortkeymod", bad]).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("--abortkeymod expects"),
+                "{bad}: {err:#}"
+            );
+        }
     }
 
     #[test]
