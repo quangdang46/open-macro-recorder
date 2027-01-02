@@ -1326,6 +1326,15 @@ impl CommandParser for IfParser {
             // `IF IMAGE : <b64> : <posMouse> : <similarity> : <notFound> :
             //  <L;T;W;H region>` — base64 payload passes through raw.
             "IF IMAGE" => {
+                // Bare-name displayed row copied into a `.mcr`
+                // (no detail columns are shown for this
+                // command): load with the unshown payload at
+                // its empty default instead of aborting the
+                // whole load, like FIND IMAGE; a present but
+                // malformed payload keeps its parse error.
+                if fields.len() == 1 {
+                    return Ok(mcr::shared_command(IfImageCommand::try_from_base64("")?));
+                }
                 let mut c = IfImageCommand::try_from_base64(field(&fields, 1)?)?;
                 c.position_mouse_to_img = flag_field(&fields, 2);
                 if let Some(s) = fields.get(3) {
@@ -3258,5 +3267,53 @@ mod tests {
             round_trip("IF CLIPBOARD EQUALS : hello : 0 : Bogus"),
             "IF CLIPBOARD EQUALS : hello : 0 : 0"
         );
+    }
+
+    #[test]
+    fn bare_name_describe_copy_of_image_and_csharp_commands_loads() {
+        // FIND IMAGE, IF IMAGE and RUN CSHARP show no detail
+        // columns in the command list — `describe()` is the name
+        // alone, unlike every sibling whose displayed columns
+        // already load (FIND PIXEL's hex colour, WAIT FOR
+        // PROCESS's name, MOVE WINDOW's caption + rect).
+        // Copying that displayed name into a `.mcr` therefore
+        // produced a bare keyword line, which aborted the whole
+        // macro load on the missing payload field instead of
+        // loading the command with the unshown payload at its
+        // empty default — the same state the canonical
+        // empty-payload lines (`FIND IMAGE :  : 0`,
+        // `IF IMAGE : `, `RUN CSHARP : `) already load, and
+        // which re-saves in canonical form. Only the bare name
+        // is rescued: a present but malformed payload keeps its
+        // parse error, and canonical lines are unchanged.
+        let cases = [
+            ("FIND IMAGE", "FIND IMAGE :  : 0 : 0 : "),
+            ("find image", "FIND IMAGE :  : 0 : 0 : "),
+            ("IF IMAGE", "IF IMAGE :  : 0 : 0 : 0 : "),
+            ("RUN CSHARP", "RUN CSHARP : "),
+            // Canonical empty-payload forms load identically.
+            ("FIND IMAGE :  : 0", "FIND IMAGE :  : 0 : 0 : "),
+            ("IF IMAGE : ", "IF IMAGE :  : 0 : 0 : 0 : "),
+            ("RUN CSHARP : ", "RUN CSHARP : "),
+            // Canonical lines with payloads are unchanged.
+            ("RUN CSHARP : var x = 1 + 1;", "RUN CSHARP : var x = 1 + 1;"),
+        ];
+        for (line, canonical) in cases {
+            let commands =
+                crate::mcr::parse_commands(line).unwrap_or_else(|e| panic!("parse `{line}`: {e}"));
+            assert_eq!(commands.len(), 1, "{line}");
+            assert_eq!(commands[0].lock().unwrap().to_line(), canonical, "{line}");
+            // The re-saved canonical line reloads as itself.
+            let reloaded = crate::mcr::parse_commands(canonical)
+                .unwrap_or_else(|e| panic!("reparse `{canonical}`: {e}"));
+            assert_eq!(reloaded[0].lock().unwrap().to_line(), canonical);
+        }
+        // A bare name inside a macro no longer aborts the load
+        // of the commands around it.
+        let commands = crate::mcr::parse_commands("DELAY : 5\nFIND IMAGE\nDELAY : 6").unwrap();
+        assert_eq!(commands.len(), 3);
+        // A present but malformed payload still errors.
+        assert!(crate::mcr::parse_commands("FIND IMAGE : Qk1G").is_err());
+        assert!(crate::mcr::parse_commands("IF IMAGE : Qk1G").is_err());
     }
 }

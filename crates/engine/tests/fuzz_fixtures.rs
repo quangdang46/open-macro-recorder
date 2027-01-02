@@ -618,10 +618,12 @@ fn fuzz75_int_forms_per_line_spot_checks() {
 // aggregate counts + spot checks.
 // ---------------------------------------------------------------------------
 
-/// Per-line FILE-entry outcomes for the generated matrix: 210 lines
-/// produce commands, 148 abort with ParseError, 0 skip (every non-empty
+/// Per-line FILE-entry outcomes for the generated matrix: 214 lines
+/// produce commands, 144 abort with ParseError, 0 skip (every non-empty
 /// line either matches a field keyword — bare forms then fail on the
-/// first missing `array[n]` — or parses). VERIFY: several keyword ctors
+/// first missing `array[n]`, except FIND IMAGE / IF IMAGE / RUN
+/// CSHARP, whose displayed row is the bare name alone and loads with
+/// an empty payload — or parses). VERIFY: several keyword ctors
 /// have try/catch tails whose C# swallow-vs-port behaviour should be
 /// diffed against the reference switch.
 #[test]
@@ -641,18 +643,24 @@ fn fuzz76_field_counts_per_line_aggregates() {
             Err(_) => abort += 1,
         }
     }
-    assert_eq!((parse, skip, abort), (210, 0, 148));
+    assert_eq!((parse, skip, abort), (214, 0, 144));
 
     // Spot checks on the generated shapes (content-based, not indices —
     // the file is generated).
     let ls = lines("76-fuzz-field-counts.mcr");
     assert_eq!(ls.len(), 358);
     // Every BARE field keyword (k=0 — the line contains no `" : "` at
-    // all) aborts on the first missing `array[n]`.
+    // all) aborts on the first missing `array[n]`, except the three
+    // name-only displayed rows (FIND IMAGE / IF IMAGE / RUN CSHARP),
+    // which load with an empty payload.
     let bare = ls.iter().filter(|l| !l.contains(" : ")).count();
     assert_eq!(bare, 37, "expected 37 bare-keyword lines");
     for line in ls.iter().filter(|l| !l.contains(" : ")) {
-        assert!(mcr::parse_commands(line).is_err(), "{line:?} should abort");
+        if matches!(line.as_str(), "FIND IMAGE" | "IF IMAGE" | "RUN CSHARP") {
+            assert_eq!(mcr::parse_commands(line).unwrap().len(), 1, "{line:?}");
+        } else {
+            assert!(mcr::parse_commands(line).is_err(), "{line:?} should abort");
+        }
     }
     // `DELAY : ` / `DELAY :  : ` (empty ms field) abort on int.Parse("").
     for line in ["DELAY : ", "DELAY :  : "] {
@@ -963,13 +971,15 @@ fn fuzz80_keywords_bare_and_offsets() {
             Err(_) => abort += 1,
         }
     }
-    // 33 lines produce >=1 command, 15 skip (unknown/bare-colon-suffix),
-    // 17 abort (LABEL/COMMENT Substring OOR + bare field keywords).
-    assert_eq!((parse, skip, abort), (33, 15, 17));
+    // 36 lines produce >=1 command, 15 skip (unknown/bare-colon-suffix),
+    // 14 abort (LABEL/COMMENT Substring OOR + bare field keywords;
+    // the bare FIND IMAGE / IF IMAGE / RUN CSHARP name-only rows load).
+    assert_eq!((parse, skip, abort), (36, 15, 14));
 
     // Index map (0-based `ls`): lines 1-25 are the bare/suffix matrix,
     // 26-36 LABEL offsets, 37-46 COMMENT offsets, 47-53 delay-prefix
-    // forms, 54-65 bare field keywords (all abort).
+    // forms, 54-65 bare field keywords (abort, except the three
+    // name-only displayed rows at 63-65, which load).
     // Bare keywords with a colon/word suffix parse to nothing — the
     // bare match precedes the `" :"` strip. (Padding/case variants
     // at 1, 2, 5, 8, 13, 16, 24 parse; see the counts above.)
@@ -1091,9 +1101,11 @@ fn fuzz80_keywords_bare_and_offsets() {
     );
     // Bare field keywords (i=53..64) all abort on missing array[n] —
     // EXCEPT i=57 `"GOTO : "` whose trailing space survives the `" :"`
-    // strip and leaves an empty label field -> PARSES.
+    // strip and leaves an empty label field -> PARSES, and i=62..64
+    // (bare IF IMAGE / RUN CSHARP / FIND IMAGE), the name-only
+    // displayed rows, which load with empty payloads.
     for i in 53..ls.len() {
-        if i == 57 {
+        if i == 57 || i >= 62 {
             continue;
         }
         let line = &ls[i];
