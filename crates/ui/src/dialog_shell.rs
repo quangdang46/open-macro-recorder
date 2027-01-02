@@ -14160,6 +14160,44 @@ mod tests {
         );
     }
 
+    /// Calendar nav disabling mid-hold: each nav TouchArea is
+    /// `enabled: root.enabled && root.can-*`, so the step that
+    /// reaches MinDate/MaxDate (Jan 1753 / Dec 9998, or the year
+    /// bounds) disables the very area holding the press. A
+    /// disabled TouchArea receives no pointer-up/cancel, so
+    /// without an exhaustion clear the repeat latch stays armed
+    /// (timers firing no-op steps) after the button is released,
+    /// and navigating the view away from the bound by keyboard
+    /// would resume stepping with no button held. `nav-step`
+    /// must therefore clear the latch once the held direction
+    /// can no longer move.
+    #[test]
+    fn hold_to_repeat_calendar_nav_stops_at_date_bounds() {
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+        let picker =
+            std::fs::read_to_string(ui.join("dialogs/win_datetime_picker.slint")).unwrap();
+        let step = picker
+            .split("function nav-step()")
+            .nth(1)
+            .unwrap()
+            .split("function nav-arm(")
+            .next()
+            .unwrap();
+        for needle in [
+            "root.nav-repeat-action == -2 && !root.can-prev-year",
+            "root.nav-repeat-action == -1 && !root.can-prev-month",
+            "root.nav-repeat-action == 1 && !root.can-next-month",
+            "root.nav-repeat-action == 2 && !root.can-next-year",
+            "root.nav-stop();",
+        ] {
+            assert!(
+                step.contains(needle),
+                "nav-step must clear the hold latch when the held \
+                 direction reaches its date bound, missing: {needle}"
+            );
+        }
+    }
+
     #[test]
     #[should_panic(expected = "startup trial dialog")]
     fn startup_gate_form_failure_is_fatal() {
