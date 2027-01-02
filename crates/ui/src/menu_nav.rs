@@ -3072,4 +3072,112 @@ mod tests {
         );
         win.hide().unwrap();
     }
+
+    /// Window deactivation (Alt+Tab / click into another app) must
+    /// not leave menu-mode state latched: a bare Alt pressed here,
+    /// released in the other app, then Alt+Tab back (Alt release
+    /// lands here with no Alt press here) must not toggle menu
+    /// mode; an F10 release missed while inactive must not swallow
+    /// the next F10 press; and an open dropdown / menu mode /
+    /// context menu light-dismisses like the desktop UI instead of
+    /// staying armed under the other app.
+    #[test]
+    fn menu_mode_state_clears_on_window_deactivation() {
+        crate::ui_test_harness::run_on_ui_thread(
+            menu_mode_state_clears_on_window_deactivation_body,
+        );
+    }
+
+    fn menu_mode_state_clears_on_window_deactivation_body() {
+        use slint::platform::{Key, WindowEvent};
+        use slint::ComponentHandle as _;
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        let win = crate::MainWindow::new().unwrap();
+        let codes = std::rc::Rc::new(std::cell::RefCell::new(Vec::<i32>::new()));
+        {
+            let codes = codes.clone();
+            win.on_menu_nav_key(move |code| codes.borrow_mut().push(code));
+        }
+        win.on_chord_action(|_, _, _, _, _| "".into());
+        win.show().unwrap();
+        pump();
+        win.invoke_focus_command_list();
+        pump();
+        fn press(win: &crate::MainWindow, text: slint::SharedString) {
+            win.window()
+                .dispatch_event(WindowEvent::KeyPressed { text });
+        }
+        fn release(win: &crate::MainWindow, text: slint::SharedString) {
+            win.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+        }
+        fn set_active(win: &crate::MainWindow, active: bool) {
+            win.window()
+                .dispatch_event(WindowEvent::WindowActiveChanged(active));
+        }
+        // Bare Alt armed here, window deactivated before the
+        // release, reactivated while Alt is held again (Alt+Tab
+        // back): the Alt release that lands here is not a bare
+        // Alt press+release in this window.
+        press(&win, Key::Alt.into());
+        set_active(&win, false);
+        pump();
+        set_active(&win, true);
+        release(&win, Key::Alt.into());
+        pump();
+        assert_eq!(
+            codes.borrow().as_slice(),
+            &[] as &[i32],
+            "stale Alt pending must not toggle menu mode after refocus"
+        );
+        // F10 latch: release missed while inactive must not
+        // swallow the next F10 press after refocus.
+        press(&win, Key::F10.into());
+        pump();
+        assert_eq!(codes.borrow().as_slice(), &[7]);
+        set_active(&win, false);
+        pump();
+        set_active(&win, true);
+        press(&win, Key::F10.into());
+        release(&win, Key::F10.into());
+        pump();
+        assert_eq!(
+            codes.borrow().as_slice(),
+            &[7, 7],
+            "F10 after refocus must toggle, not be swallowed by a stale latch"
+        );
+        // Open dropdown + menu mode + context menu dismiss on
+        // deactivation instead of staying armed.
+        win.set_menu_kb(true);
+        win.set_menu_open_index(1);
+        win.set_context_menu_visible(true);
+        pump();
+        set_active(&win, false);
+        pump();
+        assert!(!win.get_menu_kb(), "menu mode must end on deactivation");
+        assert_eq!(
+            win.get_menu_open_index(),
+            -1,
+            "open dropdown must close on deactivation"
+        );
+        assert!(
+            !win.get_context_menu_visible(),
+            "context menu must close on deactivation"
+        );
+        set_active(&win, true);
+        pump();
+        // Bare Alt still toggles after a deactivate/reactivate
+        // cycle (the clear must not break the normal path).
+        press(&win, Key::Alt.into());
+        release(&win, Key::Alt.into());
+        pump();
+        assert_eq!(codes.borrow().as_slice(), &[7, 7, 6]);
+        win.hide().unwrap();
+    }
 }

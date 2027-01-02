@@ -610,6 +610,11 @@ export component MainWindow inherits Window {
     // key, and the desktop UI only activates the menu bar on a bare
     // Alt press+release with nothing in between.
     private property <bool> alt-menu-pending: false;
+    // F10 held latch (press-side toggle, auto-repeat guard) — also
+    // root-level so window deactivation can clear it: an F10
+    // release missed while another app is active would otherwise
+    // swallow the next F10 press after refocus.
+    private property <bool> f10-down: false;
     // Bumped by Rust on every menu/context navigation key and
     // type-ahead character so the open panel reveals its
     // highlighted row even when the key was clamped at an edge
@@ -820,7 +825,15 @@ export component MainWindow inherits Window {
         // holding Alt must not auto-repeat the toggle. F10 keeps
         // its press-side toggle but latches until release for the
         // same repeat reason.
-        private property <bool> f10-down: false;
+        // Slint delivers window deactivation only to the current
+        // focus item; this scope and the command list are the main
+        // window's only focus holders, so both report it (see
+        // `dismiss-on-deactivation`).
+        focus-lost(reason) => {
+            if (reason == FocusReason.window-activation) {
+                root.dismiss-on-deactivation();
+            }
+        }
         key-pressed(event) => {
             if (event.text != Key.Alt) {
                 root.alt-menu-pending = false;
@@ -859,10 +872,10 @@ export component MainWindow inherits Window {
                 && event.text == Key.F10
                 && !event.modifiers.control && !event.modifiers.alt
                 && !event.modifiers.meta) {
-                if (self.f10-down) {
+                if (root.f10-down) {
                     return accept;
                 }
-                self.f10-down = true;
+                root.f10-down = true;
                 // Shift+F10 opens the focused control's ContextMenuStrip
                 // (lstContextMenu when the command list has focus);
                 // bare F10 activates the menu bar.
@@ -1082,8 +1095,8 @@ export component MainWindow inherits Window {
             reject
         }
         key-released(event) => {
-            if (event.text == Key.F10 && self.f10-down) {
-                self.f10-down = false;
+            if (event.text == Key.F10 && root.f10-down) {
+                root.f10-down = false;
                 return accept;
             }
             if (event.text == Key.Alt && root.alt-menu-pending) {
@@ -1735,6 +1748,9 @@ export component MainWindow inherits Window {
                         focus-changed(i) => {
                             root.command-focus-changed(i);
                         }
+                        window-deactivated() => {
+                            root.dismiss-on-deactivation();
+                        }
                         activate(i) => {
                             // An open menu/popup is modal-ish in the desktop UI —
                             // don't let Enter/double-click fire through it.
@@ -2173,6 +2189,26 @@ export component MainWindow inherits Window {
         root.palette-overflow-open = false;
         root.overflow-hl = -1;
         root.reset-menu-mode();
+    }
+
+    /// Window deactivation (Alt+Tab / click into another app)
+    /// light-dismisses every menu surface and clears the latched
+    /// menu-mode key state, like the desktop UI: a bare Alt armed
+    /// here and released in the other app must not toggle menu
+    /// mode when Alt is released here after Alt+Tab back, an F10
+    /// release missed while inactive must not swallow the next
+    /// F10 press, and no dropdown/context menu stays armed under
+    /// the other app. Reported by whichever focus holder Slint
+    /// delivered the deactivation to (`kb` or the command list).
+    function dismiss-on-deactivation() {
+        root.f10-down = false;
+        root.dismiss-popup-chrome();
+        root.context-nav-sel-top = -1;
+        root.context-nav-sel-sub = -1;
+        root.context-nav-sel-leaf = -1;
+        root.context-nav-sub1 = -1;
+        root.context-nav-sub2 = -1;
+        root.context-menu-visible = false;
     }
 
     /// Any pointer-driven popup open/close or context-menu open ends
