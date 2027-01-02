@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  41e0fdb0, targeted green `-j1` flock on merged head:
+  engine bare_name_describe_copy_of_image_and_csharp_commands_loads
+  1/0, ui scrollbar_hold_repeat_stops_on_window_deactivation
+  1/0 Xvfb; both fail-first): FIND IMAGE / IF IMAGE /
+  RUN CSHARP show no detail columns, so copying the displayed
+  bare-name row into a .mcr aborted the whole macro load;
+  bare names now load with empty payload/code and re-save
+  canonical, malformed payloads still error. Holding the
+  command-list scrollbar arrow and switching away left the
+  hold-to-repeat latched scrolling an inactive window;
+  deactivation now cancels command-list pointer latches
+  (scrollbar repeat, row drag, marquee). Residuals: launcher
+  and edit-dialog hold-repeat latches in separate windows,
+  scrollbar thumb-drag resume, positional describe-copy
+  ambiguities; real DOC-20; maintainer decisions,
+  glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   f8871264, targeted green `-j1` flock on merged head:
   engine open_file_describe_copy_with_separator_in_arguments_loads
   1/0, ui menu_mode_state_clears 2/0 Xvfb; both
