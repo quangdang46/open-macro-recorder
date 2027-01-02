@@ -11660,6 +11660,23 @@ evidence from the named platform before it is marked done.
   WINDOW, WAIT FOR USER), real DOC-20;
   decisions/glyph-halftone.
 
+- Two more audit slices merged 2027-01-02 (merged head
+  07660fcd, targeted green `-j1` flock on merged head:
+  engine macos_resolve_bare_name 4/0, ui alt_menu_mode
+  1/0 Xvfb; both fail-first): the macOS `OPEN FILE`
+  bare-name case-folding scan collected every entry of
+  every application folder unbounded, so a stuffed
+  user-writable `~/Applications` stalled playback; it
+  now shares a 16384-entry budget, over-budget folders
+  skipped whole. Holding Alt and clicking/wheeling
+  still entered menu mode on Alt release; intervening
+  pointer/wheel input now cancels the pending toggle
+  (bare Alt and F10 latch unchanged). Residuals:
+  macOS production closure not compile-verified on
+  this Linux VM, Alt release mid-press / wheel over
+  open dropdown panel, focus-loss pending, DOC-20;
+  decisions/glyph-halftone.
+
 ## Hard platform limits (documented, not bugs)
 
 - Wayland: window operations, `block_input`, any-input and
