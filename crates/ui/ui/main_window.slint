@@ -102,8 +102,9 @@ export component MainWindow inherits Window {
     in property <color> client-hc-border: #ffffff;
     private property <bool> cap-press-armed: false;
     // Bumped on window deactivation and forwarded to the caption
-    // buttons and the palette rail, clearing a press latch whose
-    // button-up landed in the other app (see
+    // buttons, the palette rail and the menu strip (the toolbar
+    // buttons below read it directly), clearing a press latch
+    // whose button-up landed in the other app (see
     // caption_button.slint / palette_rail.slint).
     private property <int> press-cancel-epoch: 0;
     callback caption-minimize();
@@ -1301,6 +1302,7 @@ export component MainWindow inherits Window {
             // menu_strip.slint. `open-index`/`open-x` feed the dropdown
             // overlay below; body content starts right under it.
             menu-strip := MenuStrip {
+                press-cancel-epoch: root.press-cancel-epoch;
                 high-contrast: root.caption-high-contrast;
                 hc-face: root.client-hc-face;
                 hc-face-text: root.client-hc-face-text;
@@ -1376,6 +1378,10 @@ export component MainWindow inherits Window {
                     width: 96px;
                     height: 32px;
                     background: rec-touch.has-hover ? (root.caption-high-contrast ? root.client-hc-highlight : #d6d6d6) : transparent;
+                    // Epoch at left press (-1 = no live press); a stale
+                    // release after deactivation must not fire (see
+                    // `press-cancel-epoch` on the window).
+                    private property <int> press-epoch: -1;
 
                     Image {
                         source: @image-url("../../../assets/recorder/Icons/main_btnStartRec.png");
@@ -1406,7 +1412,19 @@ export component MainWindow inherits Window {
                     rec-touch := TouchArea {
                         width: 100%;
                         height: 100%;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down
+                                    && ev.button == PointerEventButton.left) {
+                                rec-btn.press-epoch = root.press-cancel-epoch;
+                            } else if (ev.kind == PointerEventKind.cancel) {
+                                rec-btn.press-epoch = -1;
+                            }
+                        }
                         clicked => {
+                            if (rec-btn.press-epoch != root.press-cancel-epoch) {
+                                return;
+                            }
+                            rec-btn.press-epoch = -1;
                             // the desktop UI ToolStripManager: activating a
                             // plain ToolStripButton closes every open
                             // dropdown before the action runs.
@@ -1423,6 +1441,10 @@ export component MainWindow inherits Window {
                     width: 18px;
                     height: 32px;
                     background: caret-rec-touch.has-hover && root.has-commands ? (root.caption-high-contrast ? root.client-hc-highlight : #d6d6d6) : transparent;
+                    // Epoch at left press (-1 = no live press); a stale
+                    // release after deactivation must not fire (see
+                    // `press-cancel-epoch` on the window).
+                    private property <int> press-epoch: -1;
 
                     Text {
                         // C# ToolStripDropDownButton arrow: 5x3px,
@@ -1461,7 +1483,19 @@ export component MainWindow inherits Window {
                         width: 100%;
                         height: 100%;
                         enabled: root.has-commands;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down
+                                    && ev.button == PointerEventButton.left) {
+                                rec-caret.press-epoch = root.press-cancel-epoch;
+                            } else if (ev.kind == PointerEventKind.cancel) {
+                                rec-caret.press-epoch = -1;
+                            }
+                        }
                         clicked => {
+                            if (rec-caret.press-epoch != root.press-cancel-epoch) {
+                                return;
+                            }
+                            rec-caret.press-epoch = -1;
                             root.open-menu = root.open-menu == 0 ? -1 : 0;
                             // Mouse open/close: no keyboard selection
                             // (the desktop UI mouse-opened dropdowns start
@@ -1493,6 +1527,10 @@ export component MainWindow inherits Window {
                     width: 73px;
                     height: 32px;
                     background: play-touch.has-hover && root.has-commands ? (root.caption-high-contrast ? root.client-hc-highlight : #d6d6d6) : transparent;
+                    // Epoch at left press (-1 = no live press); a stale
+                    // release after deactivation must not fire (see
+                    // `press-cancel-epoch` on the window).
+                    private property <int> press-epoch: -1;
 
                     Image {
                         source: @image-url("../../../assets/recorder/Icons/main_playAllToolStripButton7.png");
@@ -1530,7 +1568,19 @@ export component MainWindow inherits Window {
                         width: 100%;
                         height: 100%;
                         enabled: root.has-commands;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down
+                                    && ev.button == PointerEventButton.left) {
+                                play-btn.press-epoch = root.press-cancel-epoch;
+                            } else if (ev.kind == PointerEventKind.cancel) {
+                                play-btn.press-epoch = -1;
+                            }
+                        }
                         clicked => {
+                            if (play-btn.press-epoch != root.press-cancel-epoch) {
+                                return;
+                            }
+                            play-btn.press-epoch = -1;
                             // the desktop UI ToolStripManager: activating a
                             // plain ToolStripButton closes every open
                             // dropdown before the action runs.
@@ -1546,6 +1596,10 @@ export component MainWindow inherits Window {
                     width: 18px;
                     height: 32px;
                     background: caret-play-touch.has-hover && root.has-commands ? (root.caption-high-contrast ? root.client-hc-highlight : #d6d6d6) : transparent;
+                    // Epoch at left press (-1 = no live press); a stale
+                    // release after deactivation must not fire (see
+                    // `press-cancel-epoch` on the window).
+                    private property <int> press-epoch: -1;
 
                     Text {
                         // C# ToolStripDropDownButton arrow: 5x3px,
@@ -1584,7 +1638,19 @@ export component MainWindow inherits Window {
                         width: 100%;
                         height: 100%;
                         enabled: root.has-commands;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down
+                                    && ev.button == PointerEventButton.left) {
+                                play-caret.press-epoch = root.press-cancel-epoch;
+                            } else if (ev.kind == PointerEventKind.cancel) {
+                                play-caret.press-epoch = -1;
+                            }
+                        }
                         clicked => {
+                            if (play-caret.press-epoch != root.press-cancel-epoch) {
+                                return;
+                            }
+                            play-caret.press-epoch = -1;
                             root.open-menu = root.open-menu == 1 ? -1 : 1;
                             // Mouse open/close: no keyboard selection.
                             root.caret-hl = -1;
@@ -1614,6 +1680,10 @@ export component MainWindow inherits Window {
                     width: 79px;
                     height: 32px;
                     background: settings-touch.has-hover ? (root.caption-high-contrast ? root.client-hc-highlight : #d6d6d6) : transparent;
+                    // Epoch at left press (-1 = no live press); a stale
+                    // release after deactivation must not fire (see
+                    // `press-cancel-epoch` on the window).
+                    private property <int> press-epoch: -1;
 
                     Image {
                         source: @image-url("../../../assets/recorder/Icons/main_toolStripButton8.png");
@@ -1644,7 +1714,19 @@ export component MainWindow inherits Window {
                     settings-touch := TouchArea {
                         width: 100%;
                         height: 100%;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down
+                                    && ev.button == PointerEventButton.left) {
+                                settings-btn.press-epoch = root.press-cancel-epoch;
+                            } else if (ev.kind == PointerEventKind.cancel) {
+                                settings-btn.press-epoch = -1;
+                            }
+                        }
                         clicked => {
+                            if (settings-btn.press-epoch != root.press-cancel-epoch) {
+                                return;
+                            }
+                            settings-btn.press-epoch = -1;
                             // the desktop UI ToolStripManager: activating a
                             // plain ToolStripButton closes every open
                             // dropdown before the action runs.
@@ -2226,9 +2308,10 @@ export component MainWindow inherits Window {
         // the first plain hover move over the caption after
         // returning began a window drag with no button held.
         root.cap-press-armed = false;
-        // Caption-button and palette-rail press latches likewise:
-        // a release over min/max/close or a rail button after
-        // returning must not fire it with no fresh press (see
+        // Caption-button, palette-rail, toolbar and menu-strip
+        // press latches likewise: a release over min/max/close,
+        // a rail/toolbar button or a menu title after returning
+        // must not fire it with no fresh press (see
         // caption_button.slint / palette_rail.slint).
         root.press-cancel-epoch += 1;
         // Pointer latches too: a scrollbar hold-repeat / row
