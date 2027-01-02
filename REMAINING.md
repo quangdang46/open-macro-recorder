@@ -7,6 +7,22 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  2234c77a, targeted green `-j1` flock on merged head:
+  app bare_noun_and_per_frequency 1/0, ui
+  checkbox_press_does_not_survive 1/0 Xvfb; both
+  fail-first): scheduler Frequency bare nouns and
+  per/each spellings (`week`/`per week`/`each month`,
+  collapsed inner spacing) load as picked and heal
+  canonical instead of falling back to Daily and firing
+  a weekly/monthly/hourly macro every day; plurals and
+  `biweekly` keep the unknown-frequency Daily fallback.
+  Checkbox/radio/link press latch now clears on
+  deactivation, so a stale release after Alt+Tab cannot
+  toggle/select/fire without a fresh press. Residuals:
+  HotkeyControl modifier-only transient, stale-release
+  caption/strip/palette buttons, DOC-20; maintainer
+  decisions, glyph/halftone oracle.
+- Two more audit slices merged 2027-01-02 (merged head
   d906d482, targeted green `-j1` flock on merged head:
   app weekday_variant_ordinal 1/0, ui
   button_press_does_not_survive 1/0 Xvfb; both
