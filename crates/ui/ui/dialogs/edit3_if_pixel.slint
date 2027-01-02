@@ -96,8 +96,19 @@ export component EditIfPixelForm inherits EditDialogBase {
         key-released(event) => {
             if (event.text == Key.F2 && root.f2-down) {
                 root.f2-down = false;
-                root.f2-pick();
-                return accept;
+                // The release must be bare too: if the bare
+                // press's release landed elsewhere (Alt+Tab /
+                // dialog close mid-hold) the latch stayed
+                // armed, and a later modified F2 chord — whose
+                // press deliberately does not latch — fired
+                // here. A modified release just clears it,
+                // like EditMouseForm's F2/F3 release check.
+                if (!event.modifiers.control && !event.modifiers.alt
+                        && !event.modifiers.shift
+                        && !event.modifiers.meta) {
+                    root.f2-pick();
+                    return accept;
+                }
             }
             reject
         }
