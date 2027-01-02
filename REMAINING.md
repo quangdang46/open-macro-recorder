@@ -7,6 +7,23 @@ verified on the target platform.
 ## Snapshot (2026-12-17)
 
 - Two more audit slices merged 2027-01-02 (merged head
+  2d35d22b, targeted green `-j1` flock on merged head:
+  engine bare_name 7/0, ui hold_to_repeat 3/0 Xvfb;
+  both fail-first): single-text-detail commands whose
+  detail column is legitimately blank (empty COMMENT/
+  TYPE TEXT/LABEL/GOTO/IF WINDOW EXISTS etc., prompt-mode
+  SET CLIPBOARD) copied as the bare keyword aborted the
+  whole macro load; bare names now load empty defaults
+  and re-save canonical, never-blank details and
+  `GOTO :`-style truncated lines still error. Calendar
+  popup nav arrows were click-only (native MonthCalendar
+  repeats at 350ms) and TrackBar/image-overlay drags had
+  no pointer-cancel branch; nav now hold-repeats and
+  drags clear on cancel. Residuals: COPY FILE/OPEN FILE
+  blank-second-column forms, WAIT FOR USER unnamed-VK
+  copy, nav button disabling mid-hold, real mouse/
+  MonthCalendar DOC-20; decisions/glyph-halftone.
+- Two more audit slices merged 2027-01-02 (merged head
   5138757e, targeted green `-j1` flock on merged head:
   engine describe_detail 3/0, ui deactivation 4/0 Xvfb;
   both fail-first): a MOUSE command with an undefined
