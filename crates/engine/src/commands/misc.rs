@@ -2079,8 +2079,15 @@ impl CommandParser for MiscCommandParser {
                 // height) keeps its parse error instead of
                 // becoming a separator-bearing caption. A
                 // non-integer tail likewise keeps the canonical
-                // parse and its error.
-                let n = fields.len();
+                // parse and its error. Trailing blank fields are
+                // the copied row's blank detail columns past the
+                // displayed rect, so the rect is read before
+                // them; a blank rect field itself is not
+                // trimmed away.
+                let mut n = fields.len();
+                while n > 6 && fields[n - 1].trim().is_empty() {
+                    n -= 1;
+                }
                 let describe_rect = if n >= 6 {
                     match (
                         parse_int(fields[n - 4]),
@@ -2150,12 +2157,13 @@ impl CommandParser for MiscCommandParser {
                 // The command list shows no detail columns for
                 // this command — the name alone — so copying the
                 // displayed row into a `.mcr` yields the bare
-                // keyword, which aborted the whole load on the
-                // missing payload. Load it with the unshown
-                // payload at its empty default, like the
+                // keyword, with or without its trailing blank
+                // detail columns, which aborted the whole load
+                // on the missing payload. Load it with the
+                // unshown payload at its empty default, like the
                 // canonical empty-payload line; a present but
                 // malformed payload keeps its parse error.
-                if fields.len() == 1 {
+                if fields.len() == 1 || fields[1..].iter().all(|f| f.trim().is_empty()) {
                     return Ok(mcr::shared_command(FindImageCommand::default()));
                 }
                 let mut c = FindImageCommand::try_from_base64(field(&fields, 1)?)?;
