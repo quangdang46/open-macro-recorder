@@ -2930,6 +2930,129 @@ mod tests {
         picker.hide().unwrap();
     }
 
+    /// The F2 pick/confirm latch (`f2-down`) is armed by a bare
+    /// F2 press and fired by the release. If the release lands
+    /// elsewhere — Alt+Tab mid-hold, Esc closing the dialog, a
+    /// modal picker opening under the held key — the latch
+    /// stayed armed, and a later *modified* F2 chord (whose
+    /// press deliberately does not latch) fired the pick on
+    /// its release, overwriting the colour / confirming the
+    /// picker with no bare F2 tap. The release must be bare
+    /// too, like EditMouseForm's F2/F3 release check.
+    #[test]
+    fn f2_latch_does_not_survive_missed_release() {
+        crate::ui_test_harness::run_on_ui_thread(
+            f2_latch_does_not_survive_missed_release_body,
+        );
+    }
+
+    fn f2_latch_does_not_survive_missed_release_body() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use slint::platform::{Key, WindowEvent};
+        use slint::ComponentHandle as _;
+
+        fn pump() {
+            for _ in 0..5 {
+                slint::platform::update_timers_and_animations();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            slint::platform::update_timers_and_animations();
+        }
+        fn press<W: slint::ComponentHandle>(form: &W, k: Key) {
+            form.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+            pump();
+        }
+        fn release<W: slint::ComponentHandle>(form: &W, k: Key) {
+            form.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+            pump();
+        }
+        // Arm the latch with a bare F2 press, deactivate (the
+        // release lands in the other app and is never
+        // delivered), reactivate, then tap a modified F2: it
+        // must not fire. A fresh bare tap still must.
+        macro_rules! check {
+            ($form:expr, $count:expr, $what:expr) => {{
+                press(&$form, Key::F2);
+                $form
+                    .window()
+                    .dispatch_event(WindowEvent::WindowActiveChanged(false));
+                pump();
+                $form
+                    .window()
+                    .dispatch_event(WindowEvent::WindowActiveChanged(true));
+                pump();
+                press(&$form, Key::Control);
+                press(&$form, Key::F2);
+                release(&$form, Key::F2);
+                release(&$form, Key::Control);
+                assert_eq!(
+                    $count.get(),
+                    0,
+                    concat!($what, ": modified F2 after missed release must not fire")
+                );
+                press(&$form, Key::F2);
+                release(&$form, Key::F2);
+                assert_eq!(
+                    $count.get(),
+                    1,
+                    concat!($what, ": fresh bare F2 must still fire")
+                );
+                $form.hide().unwrap();
+            }};
+        }
+
+        let find = crate::EditFindPixelForm::new().unwrap();
+        let picks = Rc::new(Cell::new(0));
+        {
+            let picks = Rc::clone(&picks);
+            find.on_f2_pick(move || picks.set(picks.get() + 1));
+        }
+        find.show().unwrap();
+        pump();
+        find.invoke_focus_primary();
+        pump();
+        check!(find, picks, "EditFindPixelForm");
+
+        let if_pixel = crate::EditIfPixelForm::new().unwrap();
+        let picks = Rc::new(Cell::new(0));
+        {
+            let picks = Rc::clone(&picks);
+            if_pixel.on_f2_pick(move || picks.set(picks.get() + 1));
+        }
+        if_pixel.show().unwrap();
+        pump();
+        if_pixel.invoke_focus_primary();
+        pump();
+        check!(if_pixel, picks, "EditIfPixelForm");
+
+        let if_found = crate::EditIfPixelFoundForm::new().unwrap();
+        let picks = Rc::new(Cell::new(0));
+        {
+            let picks = Rc::clone(&picks);
+            if_found.on_f2_pick(move || picks.set(picks.get() + 1));
+        }
+        if_found.show().unwrap();
+        pump();
+        if_found.invoke_focus_primary();
+        pump();
+        check!(if_found, picks, "EditIfPixelFoundForm");
+
+        let picker = crate::ColorPickerForm::new().unwrap();
+        picker.set_poll_active(false);
+        let confirms = Rc::new(Cell::new(0));
+        {
+            let confirms = Rc::clone(&confirms);
+            picker.on_confirm(move || confirms.set(confirms.get() + 1));
+        }
+        picker.show().unwrap();
+        pump();
+        check!(picker, confirms, "ColorPickerForm");
+    }
+
     #[test]
     fn settings_round_trip_preserves_all_fields() {
         let s = Settings {
